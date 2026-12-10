@@ -57,14 +57,16 @@ flowchart TD
 ## 2. Milestone Catalog
 
 ### CA-001 — Project Foundation and Technical Feasibility
+- **Status**: `CLOSED` (`ACCEPTED` at `f5445d4eb3efba3423c1f56b2420e134cbaade71` per `CA-001-R3` and merged into `develop` via [PR #2](https://github.com/This-Is-Not-Flag/colony-autonomy/pull/2)).
 - **Execution Mode**: Remote (`REMOTE_VERIFIED` for audits, architecture, schemas, and validation tools).
 - **Scope**: Repository governance (`AGENTS.md`, `PROJECT_STATUS.md`, human-readable Git naming & CI alignment), Port17 source audit (`26f3d5876eccc6f9ebf00a38dc9ed9f41ce2e3ac`), RimWorld EULA and third-party license audit, AI reference audit, modular system architecture, 26 strategic profiles (`CA-G01`..`CA-G26`), terminal objectives specification, benchmark protocol and JSON schema v1.1.0, synthetic benchmark fixtures, `CA Device Lab` specification, public-safe CI workflow, and fail-closed executable validation tooling.
-- **Exit Gate**: Clean local checks, restricted-content scan pass, PR review by owner and ChatGPT coordinator.
+- **Exit Gate**: Clean local checks, restricted-content scan pass, `CA-001-R3` technical review pass, and owner acceptance.
 
 ### CA-002 — Reproducible Build and Performance Baseline
-- **Execution Mode**: Hybrid (Remote `CA Device Lab` harness & parser scripts + Local Windows/Linux Port17 build & physical ARM64 Android execution).
+- **Status**: `PLANNED` (Recommended parallel branch from accepted `develop`: `perf/android-performance-baseline`; requires separate explicit owner authorization).
+- **Execution Mode**: Hybrid (Remote-safe `CA Device Lab` harness & parser scripts + Local Windows/Linux Port17 build & physical ARM64 Android execution).
 - **Prerequisites**: `CA-001` accepted; owner's local RimWorld 1.7 (`1.7.4995` / `1.7.4998`), Workshop `0Harmony.dll` (`2009463077`), and physical ARM64 Vulkan Android device.
-- **Scope**: Reproducible local Port17 APK build verification against `upstream/port17.lock.json`, minimal C# RimWorld 1.7 mod skeleton (`ColonyAutonomy.Mod`) loaded cleanly via Port17 `ModPrep`, `CA Device Lab` CLI foundation (build, install, `perftest.txt`/`Agent` runner, redactor, JSON schema emitter), and initial `LOCAL_VERIFIED` baseline measurements across 3/10/30/50/100-pawn controlled saves.
+- **Scope**: Reproducible local Port17 APK build verification against `upstream/port17.lock.json`, minimal C# RimWorld 1.7 mod skeleton (`ColonyAutonomy.Mod`) loaded cleanly via Port17 `ModPrep`, `CA Device Lab` CLI foundation (build, install, `perftest.txt`/`Agent` runner, redactor, JSON schema emitter), and initial `LOCAL_VERIFIED` baseline measurements across 3/10/30/50/100-pawn controlled saves. Maintain disjoint file ownership when executed in parallel with `CA-004`.
 
 ### CA-003 — Initial Verified Performance Improvements
 - **Execution Mode**: Hybrid (Remote analysis & reversible Harmony/adapter patches + Local `CA Device Lab` profiling & A/B benchmarks).
@@ -72,13 +74,14 @@ flowchart TD
 - **Scope**: Profile actual RimWorld 1.7 + Port17 workloads from `docs/performance/OPTIMIZATION_BACKLOG.md`; implement only measured, reversible, semantics-preserving optimizations with baseline vs. post-change evidence and rollback switches.
 
 ### CA-004 — Lightweight AI Core
-- **Execution Mode**: Remote-first (`REMOTE_VERIFIED` on `.NET 10` SDK with xUnit/NUnit and synthetic colony state fixtures).
+- **Status**: `PLANNED` (Recommended parallel branch from accepted `develop`: `ai/lightweight-colony-planner`; requires separate explicit owner authorization).
+- **Execution Mode**: Remote-first (`REMOTE_VERIFIED` on `.NET 10` SDK with xUnit/NUnit and synthetic colony state fixtures; synthetic core tests never claim Android hardware performance).
 - **Prerequisites**: `CA-001` accepted (`ADR-0003`, `ADR-0004`).
-- **Scope**: Pure `.NET 10` `ColonyAutonomy.Core` library with zero proprietary assembly references: immutable/cached `ColonyStateSnapshot` contract, multi-frequency tick scheduler, hard per-tick microsecond budgeter, policy & permission gate engine, data-driven Utility AI scorer, bounded shallow HTN task decomposer, failure/backoff tracker, compact structured `DecisionExplanation` ring buffer, and deterministic synthetic algorithm benchmarks.
+- **Scope**: Pure `.NET 10` `ColonyAutonomy.Core` library with zero proprietary assembly references: immutable/cached `ColonyStateSnapshot` contract, multi-frequency tick scheduler, hard per-tick microsecond budgeter, policy & permission gate engine, data-driven Utility AI scorer, bounded shallow HTN task decomposer, failure/backoff tracker, compact structured `DecisionExplanation` ring buffer, and deterministic synthetic algorithm benchmarks. Maintain disjoint file ownership when executed in parallel with `CA-002`.
 
 ### CA-005 — Autonomous Survival
 - **Execution Mode**: Hybrid (Remote C# adapter logic against verified stub contracts + Local RimWorld 1.7 & Android verification).
-- **Prerequisites**: `CA-002` and `CA-004` accepted.
+- **Prerequisites**: **Both** `CA-002` and `CA-004` accepted.
 - **Scope**: `ColonyAutonomy.Game` main-thread `GameComponent`/`MapComponent` integration, `Scribe` save/load persistence with clean deactivation, and end-to-end `CA-G01 — Survival` execution covering legitimate work priorities, schedules, food/growing/hunting/cooking bills, basic shelter/beds, medical tending priorities, and immediate fire/bleeding emergency interrupts within `<= 5%` TPS and `<= 50 MiB` memory overhead targets.
 
 ### CA-006 — Goal Registry and Strategic Planning

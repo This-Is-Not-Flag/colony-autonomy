@@ -1,6 +1,6 @@
 # ADR-0005: Versioned Benchmark Schema v1.1.0, Fail-Closed Paired Gates, and Side-by-Side `CA Device Lab` Isolation
 
-- **Status**: Proposed (`CA-001` Review / `CA-001-R1` / `CA-001-R2`)
+- **Status**: Accepted (`CA-001` / `CA-001-R3`)
 - **Date**: `2026-12-10`
 - **Milestone**: `CA-001`
 

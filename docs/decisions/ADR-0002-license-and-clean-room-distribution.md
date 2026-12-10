@@ -1,6 +1,6 @@
 # ADR-0002: MIT License and Zero-Proprietary Clean-Room Public Distribution
 
-- **Status**: Proposed (`CA-001` Review)
+- **Status**: Accepted (`CA-001` / `CA-001-R3`)
 - **Date**: `2026-12-10`
 - **Milestone**: `CA-001`
 

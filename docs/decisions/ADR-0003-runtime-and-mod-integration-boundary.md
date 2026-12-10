@@ -1,6 +1,6 @@
 # ADR-0003: Dual-Layer `.NET 10` C# Architecture (`ColonyAutonomy.Core` + Standard 1.7 Mod Adapter)
 
-- **Status**: Proposed (`CA-001` Review)
+- **Status**: Accepted (`CA-001` / `CA-001-R3`)
 - **Date**: `2026-12-10`
 - **Milestone**: `CA-001`
 

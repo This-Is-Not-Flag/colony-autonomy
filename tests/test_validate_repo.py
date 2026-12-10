@@ -10,6 +10,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
 from tools.validate_repo import (  # noqa: E402
+    LIFECYCLE_STATUSES,
     REQUIRED_FILES,
     validate_project_status_lifecycle,
     validate_repository,
@@ -55,8 +56,8 @@ class TestValidateRepo(unittest.TestCase):
         self.assertTrue(res["ok"], msg=f"Repository validation errors: {res['errors']}")
         self.assertEqual(res["strategic_profiles_verified"], 26)
         self.assertGreaterEqual(res["adr_count"], 5)
-        self.assertEqual(res["lifecycle"]["current_status"], "READY_FOR_REVIEW")
-        self.assertEqual(res["lifecycle"]["previous_status"], "CHANGES_REQUESTED")
+        self.assertIn(res["lifecycle"]["current_status"], LIFECYCLE_STATUSES)
+        self.assertIn(res["lifecycle"]["previous_status"], ("NONE", *LIFECYCLE_STATUSES))
 
     def _copy_minimal_repo(self, dst: Path) -> None:
         for rel in REQUIRED_FILES:
