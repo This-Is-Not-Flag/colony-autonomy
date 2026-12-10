@@ -8,9 +8,9 @@
 ## 1. Current Checkpoint Summary
 
 - **Current Milestone**: `CA-001` — *Project Foundation, Upstream Audit, Performance Architecture and Technical Feasibility*
-- **Current Status**: `BLOCKED` *(All in-scope technical research, architecture, ADRs, schemas, tooling, tests, and local Git branch commits are completed and `REMOTE_VERIFIED`; transitioning to `READY_FOR_REVIEW` on GitHub is blocked solely on connecting the Antigravity GitHub OAuth plugin to push `develop` + `infra/ca-001-bootstrap` and create the `CA-001` GitHub Issue and Draft Pull Request.)*
+- **Current Status**: `BLOCKED` *(All in-scope technical research, architecture, ADRs, schemas, tooling, tests, and local Git branch commits are completed and `REMOTE_VERIFIED`, preserving implementation commit `04c8199e922ad69205b428f1edbd105435b83ced`; publication to GitHub is blocked on fine-grained PAT write scopes `BLK-GH-PAT-01` described below.)*
 - **Active Branch**: `infra/ca-001-bootstrap` (branched from `develop` @ `770e51b94ffb3f4f9265042321a042028ab90346`)
-- **Pull Request Reference**: Pending GitHub OAuth write authorization (target: Draft PR `infra/ca-001-bootstrap` → `develop` on `https://github.com/This-Is-Not-Flag/colony-autonomy`)
+- **Pull Request Reference**: Pending PAT write permissions (target: Draft PR `infra/ca-001-bootstrap` → `develop` on `https://github.com/This-Is-Not-Flag/colony-autonomy`)
 - **Pinned Upstream Revision**: `https://github.com/samilry/rimworld-android-port` @ `26f3d5876eccc6f9ebf00a38dc9ed9f41ce2e3ac` (`v2026.11.06`, [`upstream/port17.lock.json`](upstream/port17.lock.json))
 - **Final Milestone Report**: [`docs/reports/CA-001.md`](docs/reports/CA-001.md)
 
@@ -37,8 +37,12 @@
 
 ## 4. Known Blockers
 
-1. **`BLK-GH-AUTH-01` (Active — GitHub Push, Issue & Draft PR Creation)**:
-   - The Antigravity `github` OAuth plugin is not yet connected in this remote session (`Connected plugins: none`). Unauthenticated HTTPS read/clone of `https://github.com/This-Is-Not-Flag/colony-autonomy` (`main` @ `770e51b94ffb3f4f9265042321a042028ab90346`) succeeded, and `develop` + `infra/ca-001-bootstrap` are committed locally in `/home/antigravity/colony-autonomy`, but pushing branches and opening the `CA-001` Issue and Draft PR require the owner to connect the GitHub plugin (or push from the workspace).
+1. **`BLK-GH-PAT-01` (Active — Fine-Grained PAT Missing Repository Write Scopes & Network Secret Configuration)**:
+   - Authenticated `GET` requests to `https://api.github.com/repos/This-Is-Not-Flag/colony-autonomy` (`/issues`, `/pulls`, `/actions/runs`, `/branches`) succeed (`HTTP 200`, proxy substitution verified on `api.github.com`), **but** all write operations fail:
+     - `POST /git/refs` & `POST /git/blobs` → `HTTP 403 Resource not accessible by personal access token` (requires fine-grained repository permissions **`Contents: Read and write`** and **`Workflows: Read and write`** for `.github/workflows/ci.yml`).
+     - `POST /issues` → `HTTP 403 Resource not accessible by personal access token` (requires **`Issues: Read and write`**).
+     - `POST /pulls` → `HTTP 403 Resource not accessible by personal access token` (requires **`Pull requests: Read and write`**).
+     - `git push` over Smart HTTP to `https://github.com/This-Is-Not-Flag/colony-autonomy.git` → `HTTP 401` because `github.com` is not yet included alongside `api.github.com` in the Network Secret's `allowed-hosts`, and the secret's environment variable name should be set to the literal name `GITHUB_TOKEN`.
 2. **`BLK-HW-RIM17-01` (Expected Roadmap Gate for `CA-002`, Not a `CA-001` Blocker)**:
    - Proprietary RimWorld 1.7 assemblies and physical ARM64 Android hardware are absent in the remote environment by design (`CA-001` Section 4.3).
 3. **`BLK-GPU-MALI-01` (Tracked Upstream Hardware Risk for `CA-002`/`CA-012`)**:
@@ -48,12 +52,12 @@
 
 ## 5. Outstanding Reviews
 
-- **Project Owner (`This-Is-Not-Flag`)**: Connect GitHub integration so `develop` and `infra/ca-001-bootstrap` can be pushed and the Draft PR opened; review strategic profile catalog and local `CA-002` workstation readiness checklist.
+- **Project Owner (`This-Is-Not-Flag`)**: Rotate and save a repository-scoped fine-grained PAT under `GITHUB_TOKEN` (`allowed-hosts="api.github.com,github.com"`) with `Contents: Read and write`, `Workflows: Read and write`, `Issues: Read and write`, `Pull requests: Read and write`, and `Actions: Read-only` so branches, Issue, and Draft PR can be published; review strategic profile catalog and local `CA-002` workstation checklist.
 - **External Architectural Coordinator (`ChatGPT`)**: Technical review of `CA-001` deliverables, ADRs (`ADR-0001`..`ADR-0005`), benchmark schema `v1.0.0`, and [`docs/reports/CA-001.md`](docs/reports/CA-001.md) once published to GitHub.
 
 ---
 
 ## 6. Next Permitted Action
 
-1. **Immediate (`CA-001` Publication Completion)**: Once the project owner connects the GitHub plugin in chat and sends a confirmation message, push `develop` and `infra/ca-001-bootstrap` (without force-pushing or modifying `main`), create the `CA-001` GitHub Issue and Draft Pull Request (`infra/ca-001-bootstrap` → `develop`), post the public-safe `CA-001` summary on the PR, update `PROJECT_STATUS.md` to `READY_FOR_REVIEW` with live Issue/PR URLs, and stop at the external review boundary.
+1. **Immediate (`CA-001` Publication Completion)**: Once the fine-grained PAT with write scopes (`contents`, `workflows`, `issues`, `pull_requests`) is saved under `GITHUB_TOKEN` (`allowed-hosts="api.github.com,github.com"`), push `develop` and `infra/ca-001-bootstrap` (without force-pushing or modifying `main`), create the `CA-001` GitHub Issue and Draft Pull Request (`infra/ca-001-bootstrap` → `develop`), verify actual GitHub Actions CI results, post the public-safe `CA-001` summary on the PR, update `PROJECT_STATUS.md` to `READY_FOR_REVIEW`, and stop at the external review boundary.
 2. **Prohibited Actions**: Do **not** merge the `CA-001` PR into `develop` or `main`, do **not** mark `CA-001` as `ACCEPTED`, and do **not** start `CA-002` or `CA-004` until explicit post-review authorization is granted.

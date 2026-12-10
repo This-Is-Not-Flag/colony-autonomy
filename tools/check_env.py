@@ -137,8 +137,9 @@ def collect_environment_report(mode: str = "auto", public_safe: bool = True) -> 
 
     git_bin = shutil.which("git")
     gh_bin = shutil.which("gh")
-    # Never invoke /opt/antigravity/bin/gh passively; report binary presence & CI context safely.
+    # Never invoke /opt/antigravity/bin/gh passively; report binary presence, PAT env presence & CI context safely.
     is_antigravity_plugin_gh = bool(gh_bin and "/opt/antigravity/" in gh_bin)
+    pat_env_configured = bool(os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN"))
     gh_actions = os.environ.get("GITHUB_ACTIONS") == "true"
 
     rimworld_dir = os.environ.get("RIMWORLD_DIR", "")
@@ -182,6 +183,7 @@ def collect_environment_report(mode: str = "auto", public_safe: bool = True) -> 
             "github_integration": {
                 "gh_cli_on_path": bool(gh_bin),
                 "is_managed_plugin_cli": is_antigravity_plugin_gh,
+                "pat_env_configured": pat_env_configured,
                 "running_in_github_actions": gh_actions,
             },
             "python": {
