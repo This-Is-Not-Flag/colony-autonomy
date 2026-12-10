@@ -79,15 +79,16 @@ GitHub (`https://github.com/This-Is-Not-Flag/colony-autonomy`) is the authoritat
 
 Implementation agents support **repository-scoped fine-grained GitHub PAT authentication** (preferred via Antigravity Network Secrets) as a first-class alternative to the GitHub OAuth plugin:
 
-1. **Repository-Scoped Fine-Grained PAT (`GITHUB_TOKEN` or `GH_TOKEN`)**:
-   - Scoped exclusively to `This-Is-Not-Flag/colony-autonomy` with minimum required repository permissions:
-     - `Contents`: **Read and write** (branch/commit push)
-     - `Workflows`: **Read and write** (required by GitHub when pushing `.github/workflows/*.yml`)
+1. **Repository-Scoped Fine-Grained PAT (`GH_TOKEN` preferred, `GITHUB_TOKEN` fallback)**:
+   - Scoped exclusively to `This-Is-Not-Flag/colony-autonomy` with minimum required repository permissions (`Administration` or collaborator-management permissions are **not** required):
+     - `Contents`: **Read and write** (branch/commit publication)
+     - `Workflows`: **Read and write** (required by GitHub when publishing `.github/workflows/*.yml`)
      - `Issues`: **Read and write** (milestone issues and PR discussion comments)
      - `Pull requests`: **Read and write** (draft/review pull requests)
      - `Actions`: **Read-only** (verifying actual GitHub Actions workflow runs and logs)
      - `Metadata`: **Read-only**
-   - In Antigravity Remote Agents, configure via Network Secrets (`http_secret`) using literal variable name `GITHUB_TOKEN` (or `GH_TOKEN`) and `allowed-hosts="api.github.com,github.com"` so both Git HTTPS operations (`github.com`) and GitHub REST API calls (`api.github.com`) authenticate via proxy substitution.
+   - In Antigravity Remote Agents, prefer literal variable name **`GH_TOKEN`** via Network Secrets (`http_secret`, `allowed-hosts="api.github.com,github.com"`) to avoid name collisions with pre-existing `GITHUB_TOKEN` credentials.
+   - **Transport note (`git push` vs. REST Git Data fallback)**: Prefer ordinary authenticated `git push` where direct PAT transport is available. When `GH_TOKEN` is injected as an Antigravity `http_secret` proxy stand-in, native `git push` over Smart HTTP Base64-encodes `Basic` auth headers (preventing proxy placeholder substitution and returning `HTTP 401`), whereas plaintext `Authorization: Bearer $GH_TOKEN` requests to `https://api.github.com` are substituted transparently by the egress proxy. In that environment, replicate local commits byte-for-byte via the GitHub REST Git Data API (`/git/blobs`, `/git/trees`, `/git/commits`, `/git/refs`) and synchronize remote-tracking refs with `git -c credential.helper= fetch origin --prune`.
 2. **GitHub OAuth Integration** (optional alternative where configured by the owner).
 3. **Strict Credential Security Rules**:
    - **Never** print, echo, log, commit, or persist token values (or secret-bearing environment keys).
