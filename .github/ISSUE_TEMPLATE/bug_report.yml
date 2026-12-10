@@ -1,12 +1,12 @@
 name: Bug Report
 description: Report a simulation correctness, stability, AI behavior, or tooling defect.
-title: "[BUG] "
+title: ""
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        **Clean-Room Reminder**: Redact personal paths, usernames, and device serial numbers. Never attach proprietary RimWorld files or `.rws` save files to public issues.
+        **Naming & Clean-Room Reminder**: Use a descriptive English issue title (e.g., `Prevent duplicate blueprint placement when haulers are drafted`). Redact personal paths, usernames, and device serial numbers. Never attach proprietary RimWorld files or `.rws` save files to public issues.
   - type: dropdown
     id: component
     attributes:

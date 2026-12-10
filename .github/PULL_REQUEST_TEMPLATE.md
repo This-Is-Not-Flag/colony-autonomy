@@ -1,11 +1,17 @@
-## Milestone and Summary
+<!--
+Naming rule (AGENTS.md §6.2): Use a descriptive, human-readable English PR title
+(e.g., "Harden benchmark validation and repository safety checks" or "Add bounded colony decision scheduler").
+Record internal milestone codes (CA-XXX) and commit/branch references in the fields below rather than in the PR title.
+-->
 
-- **Milestone ID**: `CA-XXX`
+## Summary and Traceability
+
+- **Milestone Reference**: `CA-XXX`
 - **Issue Reference**: Closes #... (or Relates to #...)
-- **Target Branch**: `develop`
+- **Source Branch → Target Branch**: `<category>/<descriptive-purpose>` → `develop`
 - **Active Role(s)**: `CA-ARCH` / `CA-PERF` / `CA-AI` / `CA-OBS` / `CA-QA` / `CA-DEVICE`
 
-### Summary of Changes
+### What Changed and Why
 
 - 
 

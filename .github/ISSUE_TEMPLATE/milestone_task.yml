@@ -1,18 +1,18 @@
 name: Milestone / Engineering Task
-description: Define or track an authorized Colony Autonomy milestone (CA-XXX) or sub-task.
-title: "[CA-XXX] "
+description: Define or track an authorized Colony Autonomy engineering task or milestone.
+title: ""
 labels: ["milestone"]
 body:
   - type: markdown
     attributes:
       value: |
-        **Clean-Room Reminder**: Never attach proprietary RimWorld files, game saves (`.rws`), APKs bundling game assets, keystores, or unredacted diagnostic dumps.
+        **Naming & Clean-Room Reminder**: Use a clear, human-readable English issue title (e.g., `Establish reproducible Android performance baseline`); record the milestone code (`CA-XXX`) in the field below. Never attach proprietary RimWorld files, game saves (`.rws`), APKs bundling game assets, keystores, or unredacted diagnostic dumps.
   - type: input
     id: milestone_id
     attributes:
       label: Milestone Identifier
-      description: Unique milestone or sub-task ID (e.g., CA-001, CA-002).
-      placeholder: "CA-001"
+      description: Internal milestone or review ID for traceability (e.g., CA-002, CA-004).
+      placeholder: "CA-002"
     validations:
       required: true
   - type: dropdown
@@ -31,7 +31,8 @@ body:
     id: branch
     attributes:
       label: Dedicated Task Branch
-      placeholder: "infra/ca-001-bootstrap"
+      description: Lowercase kebab-case `<category>/<descriptive-purpose>` (categories: feature, fix, infra, perf, ai, obs, qa, docs).
+      placeholder: "perf/android-performance-baseline"
     validations:
       required: true
   - type: textarea

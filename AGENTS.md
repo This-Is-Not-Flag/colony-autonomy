@@ -136,11 +136,11 @@ Every milestone in [`PROJECT_STATUS.md`](PROJECT_STATUS.md), issues, and reports
 
 Every substantial milestone (`CA-001` .. `CA-014`) requires:
 
-1. Unique identifier (`CA-XXX`, with review cycles `CA-XXX-R1`, `CA-XXX-R2`, ...).
+1. Unique internal tracking identifier (`CA-XXX`, with review cycles `CA-XXX-R1`, `CA-XXX-R2`, ...), used in bodies, labels, status tables, and reports rather than substituting for descriptive titles.
 2. Explicit scope and acceptance criteria.
-3. Dedicated branch (`<category>/ca-XXX-<slug>`, e.g., `infra/ca-001-bootstrap`).
-4. GitHub issue (when GitHub write access is available).
-5. Pull request targeting `develop` (opened as Draft during active work / initial handoff).
+3. Dedicated human-readable branch (`<category>/<descriptive-purpose>`, e.g., `infra/project-foundation`, `perf/android-performance-baseline`, `feature/autonomous-survival`; legacy bootstrap branch `infra/ca-001-bootstrap` is preserved for `CA-001` history integrity).
+4. GitHub issue with a descriptive English title (when GitHub write access is available).
+5. Pull request targeting `develop` with a descriptive English title (opened as Draft during active work / initial handoff).
 6. Reproducible verification evidence with exact commands and exit codes.
 7. Final milestone report under `docs/reports/CA-XXX.md`.
 8. Explicit documentation of unresolved limitations and `LOCAL_REQUIRED` items.
@@ -150,7 +150,7 @@ Every substantial milestone (`CA-001` .. `CA-014`) requires:
 - **No self-acceptance**: Implementation agents must **never** transition a milestone to `ACCEPTED` or `CLOSED` without explicit project owner acceptance authorization referencing the reviewed commit SHA.
 - **No automatic merging**: Implementation agents must **never** merge milestone pull requests into `develop` or `main` unless explicitly instructed by the project owner after acceptance.
 - **No premature milestone advancement**: Never begin `CA-(N+1)` during `CA-N` or before explicit authorization.
-- **No history rewriting**: Never force-push (`git push --force`) or rewrite published commits on `main`, `develop`, or shared review branches.
+- **No history rewriting**: Never force-push (`git push --force`), rewrite published commit messages, or rename/delete an active published review branch on `main`, `develop`, or open pull requests.
 - **No test weakening**: Never delete, skip, or relax assertions merely to make failing checks green. A skipped test is **not** a passing test.
 - **No silent error suppression**: Never swallow exceptions or lint/build errors without root-cause explanation and bounded handling.
 
@@ -173,15 +173,40 @@ Classify every capability, test, build step, and performance claim using exactly
 
 ---
 
-## 6. Branch Model and Multi-Agent Role Boundaries
+## 6. Branch Model, Human-Readable Git Naming, and Multi-Agent Role Boundaries
 
-### 6.1 Branch Hierarchy
+### 6.1 Branch Hierarchy and CI Filter Alignment
 
 - `main` — Stable, reviewed, accepted project checkpoints only.
-- `develop` — Integration target for milestone pull requests.
-- `<prefix>/ca-XXX-<slug>` — Dedicated milestone/task branches branched from `develop` (prefixes: `infra/`, `perf/`, `ai/`, `obs/`, `qa/`, `docs/`).
+- `develop` — Integration target for pull requests.
+- `<category>/<descriptive-purpose>` — Lowercase kebab-case work branches branched from `develop` using one of the documented category prefixes (all of which MUST remain aligned 1-to-1 with `on.push.branches` in [`.github/workflows/ci.yml`](.github/workflows/ci.yml)):
+  - `feature/<purpose>` — End-user gameplay, autonomous colony capabilities, or observer features (e.g., `feature/autonomous-survival`, `feature/observer-goal-selection`).
+  - `fix/<purpose>` — Targeted bug, validation, or regression fixes (e.g., `fix/benchmark-validation`).
+  - `infra/<purpose>` — Build tooling, CI workflows, Device Lab harness, or repository foundation (e.g., `infra/project-foundation`, `infra/device-lab-runner`).
+  - `perf/<purpose>` — Profiling instrumentation, frame/tick scheduling, memory/GC, or thermal optimizations (e.g., `perf/android-performance-baseline`).
+  - `ai/<purpose>` — Game-independent planning core, utility curves, or bounded HTN planners (e.g., `ai/lightweight-colony-planner`).
+  - `obs/<purpose>` — Mobile Observer Mode UI, Decision Inspector, or localization work (e.g., `obs/decision-inspector-panel`).
+  - `qa/<purpose>` — Schema suites, regression harnesses, or clean-room scanners (e.g., `qa/paired-benchmark-regression-suite`).
+  - `docs/<purpose>` — Architecture specifications, research audits, or ADRs (e.g., `docs/vulkan-frame-timing-protocol`).
 
-### 6.2 Specialized Future Implementation Roles
+*(Historical preservation note: Published `CA-001` branch `infra/ca-001-bootstrap` is retained as-is to preserve review and CI history; all subsequent branches must omit `ca-XXX` codes from branch names.)*
+
+### 6.2 Human-Readable Git History Conventions (Commits, PRs, Issues, and Summaries)
+
+Colony Autonomy is a public engineering portfolio repository. Internal milestone IDs (`CA-001`, `CA-001-R1`, ...) may appear in issue labels, commit bodies/footers, PR bodies, and milestone reports, **but must never replace meaningful English names**:
+
+1. **Commit Subjects & Bodies**:
+   - Write short, imperative English commit subjects describing the concrete change and object — e.g., `Fix missing measurements passing performance gates`, `Add bounded colony decision scheduler`, `Document Android performance baseline`.
+   - Optional conventional prefixes (such as `fix: ...` or `docs: ...`) are permitted, **without** milestone codes as primary scopes or subjects. Never use vague subjects (`update`, `changes`, `CA-001-R1`) or oversized milestone-only subjects.
+   - Prefer small, coherent commits; place internal milestone/issue traceability (`Refs: CA-001-R1, #1`) in the commit body/footer.
+   - Apply identical commit naming whether committing via `git commit` or replicating commits through the GitHub REST Git Data API. *(Note: Git push / ref update itself has no independent title; it publishes named commits to a named branch.)*
+2. **Pull Request & Issue Titles**:
+   - Use clear, descriptive human-readable English titles — e.g., `Establish project foundation, Port17 audit, benchmark schema, and safety tooling` or `Harden benchmark validation and repository safety checks`.
+   - Keep `CA-XXX` milestone identifiers, issue references, and role tags in the structured PR/issue body and labels rather than bracketed title prefixes.
+3. **Reports & Push/Review Summaries**:
+   - Lead with **what changed, why, verification results, and remaining blockers**, citing branch names and commit SHA links as secondary traceability.
+
+### 6.3 Specialized Future Implementation Roles
 
 When multi-agent execution is explicitly authorized in future milestones (never launch extra agents unprompted), enforce clear directory and interface ownership:
 

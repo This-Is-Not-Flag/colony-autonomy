@@ -72,7 +72,7 @@ Every claim in PR descriptions, `PROJECT_STATUS.md`, and `docs/reports/CA-XXX.md
 
 Once `CA Device Lab` is operational (`CA-002`+):
 
-1. **Remote Agent** implements an optimization or AI milestone on `<prefix>/ca-XXX-<slug>`, passes all remote checks, opens a Draft PR, and specifies the exact single-command `CA Device Lab` invocation in the PR summary.
+1. **Remote Agent** implements an authorized optimization or AI task on a descriptive branch (`<category>/<descriptive-purpose>`, e.g., `perf/android-performance-baseline` or `ai/lightweight-colony-planner`), passes all remote checks, opens a Draft PR with a human-readable English title, and specifies the exact single-command `CA Device Lab` invocation in the PR summary.
 2. **Project Owner** reviews/approves running the single local `CA Device Lab` command on their workstation with a connected Android phone.
 3. **`CA Device Lab`** verifies the Git commit SHA and `upstream/port17.lock.json`, builds locally against `RIMWORLD_DIR`, runs controlled benchmark saves via Port17's `perftest.txt` / `PortMobile.Agent`, redacts all private paths/serials, validates output against [`schemas/benchmark-report.schema.json`](../../schemas/benchmark-report.schema.json), and writes a public-safe JSON report.
 4. **Owner** commits or uploads the public-safe JSON report to the PR/branch.

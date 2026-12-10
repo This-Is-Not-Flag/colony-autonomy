@@ -99,6 +99,17 @@ VERIFICATION_STATUSES = (
     "NOT_APPLICABLE",
 )
 
+DOCUMENTED_BRANCH_CATEGORIES = (
+    "feature",
+    "fix",
+    "infra",
+    "perf",
+    "ai",
+    "obs",
+    "qa",
+    "docs",
+)
+
 ADR_REQUIRED_HEADINGS = (
     "## Decision",
     "## Context",
@@ -331,7 +342,7 @@ def validate_repository(root: Path = REPO_ROOT) -> dict[str, Any]:
             if mid not in rm_text:
                 errors.append(f"ROADMAP.md: missing milestone {mid}.")
 
-    # 6. AGENTS.md operating rules check
+    # 6. AGENTS.md, CONTRIBUTING.md, CI branch filters & issue template naming alignment check
     agents_path = root / "AGENTS.md"
     if agents_path.is_file():
         ag_text = agents_path.read_text(encoding="utf-8")
@@ -343,6 +354,41 @@ def validate_repository(root: Path = REPO_ROOT) -> dict[str, Any]:
                 errors.append(f"AGENTS.md: missing verification status `{vs}`.")
         if "GitHub Reviewer Synchronization" not in ag_text:
             errors.append("AGENTS.md: missing Mandatory GitHub Reviewer Synchronization section.")
+        if "Human-Readable Git" not in ag_text:
+            errors.append("AGENTS.md: missing Human-Readable Git naming conventions section.")
+        for cat in DOCUMENTED_BRANCH_CATEGORIES:
+            if f"`{cat}/" not in ag_text:
+                errors.append(f"AGENTS.md: missing documented branch category `{cat}/`.")
+
+    contrib_path = root / "CONTRIBUTING.md"
+    if contrib_path.is_file():
+        contrib_text = contrib_path.read_text(encoding="utf-8")
+        for cat in DOCUMENTED_BRANCH_CATEGORIES:
+            if f"`{cat}/" not in contrib_text:
+                errors.append(f"CONTRIBUTING.md: missing documented branch category `{cat}/`.")
+
+    ci_path = root / ".github" / "workflows" / "ci.yml"
+    if ci_path.is_file():
+        ci_text = ci_path.read_text(encoding="utf-8")
+        for base_branch in ("main", "develop"):
+            if not re.search(rf"^\s*-\s*[\"']?{base_branch}[\"']?\s*$", ci_text, flags=re.MULTILINE):
+                errors.append(f".github/workflows/ci.yml: missing '{base_branch}' in branch filters.")
+        for cat in DOCUMENTED_BRANCH_CATEGORIES:
+            if not re.search(rf"^\s*-\s*[\"']?{cat}/\*\*[\"']?\s*$", ci_text, flags=re.MULTILINE):
+                errors.append(
+                    f".github/workflows/ci.yml: missing '{cat}/**' push branch filter aligned with documented categories."
+                )
+
+    issue_tpl_dir = root / ".github" / "ISSUE_TEMPLATE"
+    if issue_tpl_dir.is_dir():
+        for tpl_file in sorted(issue_tpl_dir.glob("*.yml")):
+            if tpl_file.name == "config.yml":
+                continue
+            tpl_text = tpl_file.read_text(encoding="utf-8")
+            if re.search(r"^\s*title:\s*[\"']\s*\[[^\]]+\]", tpl_text, flags=re.MULTILINE):
+                errors.append(
+                    f".github/ISSUE_TEMPLATE/{tpl_file.name}: default title must use human-readable English, not bracketed code prefixes."
+                )
 
     # 7. PROJECT_STATUS.md lifecycle & decision reference validation
     lifecycle_info: dict[str, Any] = {}

@@ -14,17 +14,27 @@ Before making changes, read [`AGENTS.md`](AGENTS.md), [`PROJECT_STATUS.md`](PROJ
 
 ---
 
-## 2. Branching and Pull Request Workflow
+## 2. Branching, Commit History, and Pull Request Conventions
 
-- `main`: Reviewed, accepted milestone checkpoints only.
-- `develop`: Integration branch for all milestone pull requests.
-- Task/milestone branches: `<category>/ca-XXX-<short-slug>` branched off `develop` (for example, `infra/ca-001-bootstrap`, `perf/ca-003-tick-allocations`, `ai/ca-004-planning-core`).
+### 2.1 Branch Naming
+- `main`: Reviewed, accepted project checkpoints only.
+- `develop`: Integration branch for all pull requests.
+- Work branches: lowercase kebab-case `<category>/<descriptive-purpose>` branched off `develop` using one of the CI-monitored prefixes (`feature/`, `fix/`, `infra/`, `perf/`, `ai/`, `obs/`, `qa/`, `docs/`) — for example:
+  - `infra/project-foundation`
+  - `perf/android-performance-baseline`
+  - `ai/lightweight-colony-planner`
+  - `feature/autonomous-survival`
+  - `feature/observer-goal-selection`
+  - `fix/benchmark-validation`
+- Do **not** use internal milestone codes (`CA-XXX`) in place of a descriptive branch slug (existing bootstrap branch `infra/ca-001-bootstrap` is preserved solely to avoid renaming an active published review branch).
 
-Rules:
-- Keep each pull request scoped to its authorized milestone (`CA-XXX`).
-- Open milestone PRs against `develop` (never directly against `main` unless performing an owner-authorized release promotion).
-- Do not force-push or rewrite published review history.
-- Complete every section of [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md), including exact verification commands, exit codes, and verification classification (`REMOTE_VERIFIED`, `LOCAL_VERIFIED`, `LOCAL_REQUIRED`, `NOT_TESTED`, `BLOCKED`, `NOT_APPLICABLE`).
+### 2.2 Commit Messages and Pull Request / Issue Titles
+- **Commit subjects**: Write short, imperative English subjects describing the concrete change and object (e.g., `Fix missing measurements passing performance gates`, `Add bounded colony decision scheduler`, `Document Android performance baseline`). Optional conventional prefixes such as `fix:` are allowed; avoid vague subjects (`update`, `changes`, `CA-001-R1`) or milestone-only subjects. Keep commits small and coherent, placing internal milestone references (`Refs: CA-001, #1`) in the commit body/footer.
+- **PR and issue titles**: Use meaningful human-readable English titles (e.g., `Harden benchmark validation and repository safety checks`), keeping milestone codes (`CA-XXX`), labels, and commit links in the PR/issue body.
+- **Review & history discipline**:
+  - Keep each pull request scoped to its authorized task and targeted against `develop` (never directly against `main` unless performing an owner-authorized release promotion).
+  - Never force-push, rewrite published commit messages, or delete/rename an active review branch.
+  - Complete every section of [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md), leading with what changed, why, verification commands/exit codes (`REMOTE_VERIFIED`, `LOCAL_VERIFIED`, `LOCAL_REQUIRED`, `NOT_TESTED`, `BLOCKED`, `NOT_APPLICABLE`), and remaining blockers.
 
 ---
 

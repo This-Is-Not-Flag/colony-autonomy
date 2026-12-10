@@ -58,7 +58,7 @@ flowchart TD
 
 ### CA-001 — Project Foundation and Technical Feasibility
 - **Execution Mode**: Remote (`REMOTE_VERIFIED` for audits, architecture, schemas, and validation tools).
-- **Scope**: Repository governance (`AGENTS.md`, `PROJECT_STATUS.md`), Port17 source audit (`26f3d5876eccc6f9ebf00a38dc9ed9f41ce2e3ac`), RimWorld EULA and third-party license audit, AI reference audit, modular system architecture, 26 strategic profiles (`CA-G01`..`CA-G26`), terminal objectives specification, benchmark protocol and JSON schema v1.0.0, synthetic benchmark fixtures, `CA Device Lab` specification, public-safe CI workflow, and executable validation tooling.
+- **Scope**: Repository governance (`AGENTS.md`, `PROJECT_STATUS.md`, human-readable Git naming & CI alignment), Port17 source audit (`26f3d5876eccc6f9ebf00a38dc9ed9f41ce2e3ac`), RimWorld EULA and third-party license audit, AI reference audit, modular system architecture, 26 strategic profiles (`CA-G01`..`CA-G26`), terminal objectives specification, benchmark protocol and JSON schema v1.1.0, synthetic benchmark fixtures, `CA Device Lab` specification, public-safe CI workflow, and fail-closed executable validation tooling.
 - **Exit Gate**: Clean local checks, restricted-content scan pass, PR review by owner and ChatGPT coordinator.
 
 ### CA-002 — Reproducible Build and Performance Baseline

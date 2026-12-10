@@ -182,6 +182,31 @@ class TestValidateRepo(unittest.TestCase):
             self.assertIn("duplicate checkpoint field 'Current Status'", joined)
             self.assertIn("CA-G26", joined)
 
+    def test_enforces_human_readable_git_naming_and_ci_branch_filter_alignment(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._copy_minimal_repo(root)
+
+            # 1. Silently drop feature/** from .github/workflows/ci.yml
+            ci_file = root / ".github" / "workflows" / "ci.yml"
+            ci_file.write_text(
+                ci_file.read_text(encoding="utf-8").replace('      - "feature/**"\n', ""),
+                encoding="utf-8",
+            )
+
+            # 2. Re-introduce bracketed [CA-XXX] code prefix into milestone_task.yml
+            tpl_file = root / ".github" / "ISSUE_TEMPLATE" / "milestone_task.yml"
+            tpl_file.write_text(
+                tpl_file.read_text(encoding="utf-8").replace('title: ""', 'title: "[CA-XXX] "'),
+                encoding="utf-8",
+            )
+
+            res = validate_repository(root)
+            self.assertFalse(res["ok"])
+            joined = "\n".join(res["errors"])
+            self.assertIn(".github/workflows/ci.yml: missing 'feature/**' push branch filter", joined)
+            self.assertIn("milestone_task.yml: default title must use human-readable English", joined)
+
 
 if __name__ == "__main__":
     unittest.main()

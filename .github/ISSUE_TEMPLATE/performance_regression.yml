@@ -1,12 +1,12 @@
 name: Performance Observation or Regression
 description: Report a measured FPS, TPS, memory, GC, or thermal issue with reproducible metadata.
-title: "[PERF] "
+title: ""
 labels: ["performance"]
 body:
   - type: markdown
     attributes:
       value: |
-        **Redaction & Clean-Room Rule**: Only share public-safe benchmark JSON summaries (`redaction_applied: true`). Never upload raw `memdump-*.txt`, tombstones, `.rws` saves, or proprietary game files.
+        **Naming, Redaction & Clean-Room Rule**: Use a descriptive English issue title (e.g., `Reduce frame-time spikes during 50-pawn construction bursts`). Only share public-safe benchmark JSON summaries (`redaction_applied: true`). Never upload raw `memdump-*.txt`, tombstones, `.rws` saves, or proprietary game files.
   - type: input
     id: environment
     attributes:
