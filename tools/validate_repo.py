@@ -1,5 +1,15 @@
 #!/usr/bin/env python3
-"""Validate Colony Autonomy repository structure, governance, licenses, profiles, ADRs, and links."""
+"""Validate Colony Autonomy repository structure, governance, lifecycle transitions, licenses, profiles, ADRs, and links.
+
+Note on Lifecycle Validation (CA-001-R1 / R1-04):
+- ``validate_project_status_lifecycle`` verifies structural milestone lifecycle transitions
+  (``Previous Status`` -> ``Current Status``) and required review/owner decision references in
+  ``PROJECT_STATUS.md`` (supporting ``READY_FOR_REVIEW``, ``CHANGES_REQUESTED``, and legitimate
+  owner-authorized ``ACCEPTED`` / ``CLOSED`` states while rejecting invalid transitions or
+  unreferenced acceptances).
+- Static Markdown validation checks metadata completeness and transition rules; it does NOT
+  cryptographically authenticate actor identity.
+"""
 
 from __future__ import annotations
 
@@ -69,6 +79,17 @@ LIFECYCLE_STATUSES = (
     "CLOSED",
 )
 
+ALLOWED_LIFECYCLE_TRANSITIONS: dict[str, frozenset[str]] = {
+    "NONE": frozenset({"PLANNED", "IN_PROGRESS"}),
+    "PLANNED": frozenset({"IN_PROGRESS", "BLOCKED"}),
+    "IN_PROGRESS": frozenset({"BLOCKED", "READY_FOR_REVIEW"}),
+    "BLOCKED": frozenset({"IN_PROGRESS", "READY_FOR_REVIEW"}),
+    "READY_FOR_REVIEW": frozenset({"CHANGES_REQUESTED", "ACCEPTED", "BLOCKED"}),
+    "CHANGES_REQUESTED": frozenset({"IN_PROGRESS", "READY_FOR_REVIEW", "BLOCKED"}),
+    "ACCEPTED": frozenset({"CLOSED", "CHANGES_REQUESTED"}),
+    "CLOSED": frozenset(),
+}
+
 VERIFICATION_STATUSES = (
     "REMOTE_VERIFIED",
     "LOCAL_VERIFIED",
@@ -90,6 +111,13 @@ ADR_REQUIRED_HEADINGS = (
 
 MARKDOWN_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
 FENCED_CODE_RE = re.compile(r"```.*?```", re.DOTALL)
+CHECKPOINT_BULLET_RE = re.compile(r"^-\s+\*\*(?P<label>[^*]+)\*\*:\s*(?P<value>.+?)\s*$")
+GITHUB_PR_URL_RE = re.compile(r"https://github\.com/This-Is-Not-Flag/colony-autonomy/pull/[0-9]+")
+GITHUB_REPO_URL_RE = re.compile(
+    r"https://github\.com/This-Is-Not-Flag/colony-autonomy/(?:pull|issues|commit)/[0-9a-fA-F#\-_]+"
+)
+REVIEW_ID_RE = re.compile(r"\bCA-[0-9]{3}(?:-R[0-9]+)?\b")
+HEX40_RE = re.compile(r"\b[0-9a-f]{40}\b")
 
 
 def _strip_code_fences(md_text: str) -> str:
@@ -107,7 +135,6 @@ def _check_markdown_links(root: Path) -> tuple[int, list[str]]:
             raw_target = match.group(1).strip()
             if not raw_target:
                 continue
-            # Strip optional markdown link title: path "title"
             target = raw_target.split()[0]
             if target.startswith(("http://", "https://", "mailto:", "steam://", "#")):
                 continue
@@ -120,6 +147,119 @@ def _check_markdown_links(root: Path) -> tuple[int, list[str]]:
                 rel_src = md_file.relative_to(root).as_posix()
                 errors.append(f"{rel_src}: broken relative link '{raw_target}'")
     return checked, errors
+
+
+def validate_project_status_lifecycle(ps_text: str) -> tuple[dict[str, Any], list[str]]:
+    """Validate structured milestone lifecycle transition and decision metadata in PROJECT_STATUS.md."""
+    errors: list[str] = []
+    fields: dict[str, list[str]] = {}
+    for line in _strip_code_fences(ps_text).splitlines():
+        m = CHECKPOINT_BULLET_RE.match(line.strip())
+        if m:
+            label = m.group("label").strip()
+            fields.setdefault(label, []).append(m.group("value").strip())
+
+    required_checkpoint_bullets = (
+        "Current Milestone",
+        "Current Status",
+        "Previous Status",
+        "Active Branch",
+        "Pull Request Reference",
+        "Latest Coordinator Review Reference",
+        "Owner Authorization / Acceptance Reference",
+    )
+    for label in required_checkpoint_bullets:
+        if label not in fields:
+            errors.append(f"PROJECT_STATUS.md: missing required checkpoint field '{label}'.")
+        elif len(fields[label]) > 1:
+            errors.append(f"PROJECT_STATUS.md: duplicate checkpoint field '{label}' ({len(fields[label])} entries).")
+
+    for section_label in (
+        "Verified Capabilities",
+        "Known Blockers",
+        "Outstanding Reviews",
+        "Next Permitted Action",
+    ):
+        if section_label.lower() not in ps_text.lower():
+            errors.append(f"PROJECT_STATUS.md: missing required checkpoint section '{section_label}'.")
+
+    def _extract_token(label: str) -> str | None:
+        vals = fields.get(label)
+        if not vals or len(vals) != 1:
+            return None
+        m_tok = re.match(r"^`([A-Z_]+)`", vals[0])
+        return m_tok.group(1) if m_tok else None
+
+    curr_status = _extract_token("Current Status")
+    prev_status = _extract_token("Previous Status")
+
+    if "Current Status" in fields and len(fields["Current Status"]) == 1:
+        if curr_status not in LIFECYCLE_STATUSES:
+            errors.append(
+                f"PROJECT_STATUS.md: Current Status must start with a valid backticked status in {LIFECYCLE_STATUSES}."
+            )
+
+    valid_prev_statuses = ("NONE", *LIFECYCLE_STATUSES)
+    if "Previous Status" in fields and len(fields["Previous Status"]) == 1:
+        if prev_status not in valid_prev_statuses:
+            errors.append(
+                f"PROJECT_STATUS.md: Previous Status must start with `NONE` or a valid status in {LIFECYCLE_STATUSES}."
+            )
+
+    if curr_status in LIFECYCLE_STATUSES and prev_status in valid_prev_statuses:
+        allowed_next = ALLOWED_LIFECYCLE_TRANSITIONS.get(prev_status, frozenset())
+        if curr_status not in allowed_next:
+            errors.append(
+                f"PROJECT_STATUS.md: invalid lifecycle transition `{prev_status}` -> `{curr_status}` "
+                f"(allowed from `{prev_status}`: {sorted(allowed_next)})."
+            )
+
+        pr_ref = fields.get("Pull Request Reference", [""])[0]
+        coord_ref = fields.get("Latest Coordinator Review Reference", [""])[0]
+        owner_ref = fields.get("Owner Authorization / Acceptance Reference", [""])[0]
+
+        if curr_status in ("READY_FOR_REVIEW", "CHANGES_REQUESTED", "ACCEPTED", "CLOSED"):
+            if not GITHUB_PR_URL_RE.search(pr_ref):
+                errors.append(
+                    f"PROJECT_STATUS.md: status `{curr_status}` requires a concrete GitHub Pull Request URL in 'Pull Request Reference'."
+                )
+
+        if curr_status == "CHANGES_REQUESTED" or prev_status == "CHANGES_REQUESTED":
+            if (
+                not REVIEW_ID_RE.search(coord_ref)
+                or not HEX40_RE.search(coord_ref)
+                or not GITHUB_REPO_URL_RE.search(coord_ref)
+            ):
+                errors.append(
+                    "PROJECT_STATUS.md: `CHANGES_REQUESTED` lifecycle history requires 'Latest Coordinator Review Reference' "
+                    "to record Review ID (CA-XXX-Rn), reviewed 40-hex commit SHA, and GitHub review comment URL."
+                )
+
+        if curr_status in ("ACCEPTED", "CLOSED"):
+            if (
+                not REVIEW_ID_RE.search(coord_ref)
+                or not HEX40_RE.search(coord_ref)
+                or not GITHUB_REPO_URL_RE.search(coord_ref)
+            ):
+                errors.append(
+                    f"PROJECT_STATUS.md: status `{curr_status}` requires 'Latest Coordinator Review Reference' "
+                    "with Review ID, reviewed 40-hex commit SHA, and GitHub review URL."
+                )
+            if (
+                owner_ref.startswith(("`PENDING`", "PENDING", "`NONE`", "NONE"))
+                or not HEX40_RE.search(owner_ref)
+                or not GITHUB_REPO_URL_RE.search(owner_ref)
+            ):
+                errors.append(
+                    f"PROJECT_STATUS.md: status `{curr_status}` requires an explicit 'Owner Authorization / Acceptance Reference' "
+                    "recording the accepted 40-hex commit SHA and GitHub decision URL (not PENDING/NONE)."
+                )
+
+    info = {
+        "current_status": curr_status,
+        "previous_status": prev_status,
+    }
+    return info, errors
 
 
 def validate_repository(root: Path = REPO_ROOT) -> dict[str, Any]:
@@ -177,7 +317,6 @@ def validate_repository(root: Path = REPO_ROOT) -> dict[str, Any]:
     if catalog_path.is_file():
         cat_text = catalog_path.read_text(encoding="utf-8")
         for pid in expected_profiles:
-            # Require dedicated section heading for every profile
             if re.search(rf"^###+\s+`?{pid}`?\b", cat_text, flags=re.MULTILINE):
                 found_profiles.append(pid)
             else:
@@ -205,24 +344,13 @@ def validate_repository(root: Path = REPO_ROOT) -> dict[str, Any]:
         if "GitHub Reviewer Synchronization" not in ag_text:
             errors.append("AGENTS.md: missing Mandatory GitHub Reviewer Synchronization section.")
 
-    # 7. PROJECT_STATUS.md checkpoint & anti-self-acceptance guard
+    # 7. PROJECT_STATUS.md lifecycle & decision reference validation
+    lifecycle_info: dict[str, Any] = {}
     status_path = root / "PROJECT_STATUS.md"
     if status_path.is_file():
         ps_text = status_path.read_text(encoding="utf-8")
-        for required_label in (
-            "Current Milestone",
-            "Current Status",
-            "Active Branch",
-            "Pull Request Reference",
-            "Verified Capabilities",
-            "Known Blockers",
-            "Outstanding Reviews",
-            "Next Permitted Action",
-        ):
-            if required_label.lower() not in ps_text.lower():
-                errors.append(f"PROJECT_STATUS.md: missing required checkpoint field '{required_label}'.")
-        if re.search(r"Current Status[^\n]*\bACCEPTED\b", ps_text):
-            errors.append("PROJECT_STATUS.md: CA-001 must NOT be self-marked ACCEPTED by an implementation agent.")
+        lifecycle_info, lc_errors = validate_project_status_lifecycle(ps_text)
+        errors.extend(lc_errors)
 
     # 8. ADR completeness check
     decisions_dir = root / "docs" / "decisions"
@@ -247,6 +375,7 @@ def validate_repository(root: Path = REPO_ROOT) -> dict[str, Any]:
         "strategic_profiles_verified": len(found_profiles),
         "adr_count": len(adr_files),
         "markdown_links_checked": links_checked,
+        "lifecycle": lifecycle_info,
         "error_count": len(errors),
         "errors": errors,
     }

@@ -5,13 +5,13 @@
 
 ---
 
-## 1. Architectural Validation Against Actual Upstream (`Port17`)
+## 1. Architectural Design Baseline Against Upstream Source (`Port17`)
 
-The CA-001 source audit ([`PORT17_AUDIT.md`](../research/PORT17_AUDIT.md)) established three decisive facts that shape the entire Colony Autonomy architecture:
+The CA-001 source audit ([`PORT17_AUDIT.md`](../research/PORT17_AUDIT.md)) established three `[SOURCE-INSPECTED]` upstream properties (actual runtime execution of Colony Autonomy on RimWorld 1.7 and physical Android remains `NOT_TESTED` / `LOCAL_REQUIRED` until `CA-002`/`CA-005`):
 
-1. **Standard `.NET 10` CoreCLR Runtime**: RimWorld 1.7 runs on `.NET 10` (`Waylith.dll` + `Assembly-CSharp.dll`), and Port17 executes it on Microsoft's stock `.NET 10.0.12` CoreCLR (`android-arm64`) with **Harmony 3.0** (`0Harmony.dll`).
-2. **Zero-Friction PC Mod Parity via `ModPrep`**: Port17 loads standard RimWorld 1.7 C# mods unchanged (`PortHooks.LoadModAssembly` → `ModPrep` rules v14). Consequently, Colony Autonomy does **not** need to fork Port17's C/Java host (`libporthost.so`, `MainActivity.java`) to ship its AI, Observer UI, or Harmony-based performance extensions.
-3. **Existing Upstream Scheduling & Telemetry Primitives**: Port17 already implements `PortMobile.FrameRate` (`30/60/90/120` FPS + `Default/Frames/Ticks` tick-loop transpiler), `PortMobile.Sched` (`jobBatches=8`, core capacity masks), `PortMobile.MemTrim`, `PortMobile.ColdTextures`, `PortMobile.Perf`, and `PortMobile.Agent`. Colony Autonomy must **compose** with these mechanisms rather than colliding with them.
+1. **Standard `.NET 10` CoreCLR Runtime (`[SOURCE-INSPECTED]`)**: RimWorld 1.7 targets `.NET 10` (`Waylith.dll` + `Assembly-CSharp.dll`), and Port17's host (`host/host.c`) boots Microsoft's stock `.NET 10.0.12` CoreCLR (`android-arm64`) with **Harmony 3.0** (`0Harmony.dll`).
+2. **On-Device PC Mod Rewriting via `ModPrep` (`[SOURCE-INSPECTED]`, Runtime Parity `NOT_TESTED` / `LOCAL_REQUIRED`)**: Port17's `PortHooks.LoadModAssembly` runs on-device IL transformation rules (`patch/ModPrep.cs`, rules v14) to adapt standard PC RimWorld 1.7 C# mod packages for Android CoreCLR without requiring a forked C/Java host (`libporthost.so`, `MainActivity.java`). Note that `ModPrep` rewrites specific IL patterns (rather than loading assembly bytes literally unchanged), and `hooks/WaylithClr.cs` stubs `MethodBodyUpdater` and `FieldInjection` as unsupported (`IsSupported => false`); end-to-end compilation and on-device loading of `ColonyAutonomy.Game` through `ModPrep` must be verified locally in `CA-002`/`CA-005`.
+3. **Existing Upstream Scheduling & Telemetry Hooks (`[SOURCE-INSPECTED]`)**: Port17 implements `PortMobile.FrameRate` (`30/60/90/120` FPS + `Default/Frames/Ticks` tick-loop transpiler), `PortMobile.Sched` (`jobBatches=8`, core capacity masks), `PortMobile.MemTrim`, `PortMobile.ColdTextures`, `PortMobile.Perf`, and `PortMobile.Agent`. Colony Autonomy is designed to compose with these mechanisms rather than duplicating them.
 
 ---
 
@@ -26,7 +26,7 @@ flowchart TB
         GOALS["Strategic Goal Registry (CA-G01..G26) & Terminal Objectives"]
         POLICY["Policy, Risk & 9-Category Permission Engine"]
         SCORER["Utility AI Scorer + Bounded Shallow HTN Planner"]
-        BUDGET["Multi-Frequency Scheduler, Failure Backoff & Microsecond Budgeter"]
+        BUDGET["Multi-Frequency Scheduler, Failure Backoff & Work/Slice Caps"]
         EXPLAIN["Structured Decision Explanation Ring Buffer"]
         PORTS["Abstract Ports: IGameWorldReader, IGameCommandExecutor, IPerfBridge"]
     end
@@ -67,22 +67,33 @@ flowchart TB
 | Proposed Domain (Section 22) | Assigned Boundary | Design Rationale |
 | :--- | :--- | :--- |
 | Game-Independent AI Core, Colony State Model, Goal Registry, Policy Engine, Utility Scoring, Bounded Planner, Diagnostics (structured ledger) | **`ColonyAutonomy.Core`** (`CA-004`+) | Pure `.NET 10` C# with zero `Verse`/`RimWorld`/`Waylith` references. Compiles and runs unit tests + synthetic benchmarks in Remote Agents and public GitHub Actions. |
-| Action Validation, Game Integration Adapter, Persistence (`Scribe`), Observer UI, Runtime Compatibility, Optional Optimization Patches, Performance Instrumentation | **`ColonyAutonomy.Game`** (`CA-002`/`CA-005`+) | Standard RimWorld 1.7 mod assembly (`Mods/ColonyAutonomy/1.7/Assemblies/`), running on both PC RimWorld 1.7 and Android Port17 without modifying Port17's APK. |
-| Upstream Integration, Android Host Extensions | **`upstream/port17.lock.json`** + optional reflection bridge (`Port17Bridge`) | Zero upstream divergence by default (`ADR-0001`). Host C/Java patches are introduced only if physical Android profiling proves an host-level change is strictly necessary. |
-| Benchmark Tooling, CA Device Lab | **`tools/`**, **`schemas/`**, **`fixtures/`** (`CA-001`..`CA-002`+) | Python 3.12 stdlib validators run remotely; `CA Device Lab` runs locally on the owner's workstation over ADB. |
+| Action Validation, Game Integration Adapter, Persistence (`Scribe`), Observer UI, Runtime Compatibility, Optional Optimization Patches, Performance Instrumentation | **`ColonyAutonomy.Game`** (`CA-002`/`CA-005`+) | Standard RimWorld 1.7 mod package (`Mods/ColonyAutonomy/1.7/Assemblies/`), targeting desktop PC RimWorld 1.7 and Android Port17 (`LOCAL_REQUIRED` verification in `CA-002`/`CA-005`). |
+| Upstream Integration, Android Host Extensions | **`upstream/port17.lock.json`** + optional reflection bridge (`Port17Bridge`) | Zero upstream divergence by default (`ADR-0001`). Host C/Java patches are introduced only if physical Android profiling proves a host-level change is strictly necessary. |
+| Benchmark Tooling, CA Device Lab | **`tools/`**, **`schemas/`**, **`fixtures/`** (`CA-001`..`CA-002`+) | Python 3.12 stdlib validators run remotely; `CA Device Lab` runs locally on the owner's workstation over ADB (`NOT_TESTED` specification in `CA-001`). |
 
 ---
 
 ## 3. Core Component 1: Performance Core & Performance Profiles
 
-### 3.1 Continuous Performance Engineering Discipline
-- **Hard AI Overhead Budgets (Provisional Targets for Validation)**:
-  - **TPS overhead**: `<= 5%` TPS regression on identical controlled saves at 3× speed (`360` target TPS). At `360 TPS` (`2.77 ms`/tick total budget), 5% corresponds to **`<= 138 µs` mean AI work per tick**, with a hard per-tick slice ceiling (e.g., `<= 250 µs` on normal ticks, `<= 1.0 ms` on infrequent strategic ticks) enforced by `Stopwatch.GetTimestamp()` cooperative slicing.
-  - **Memory overhead**: `<= 50 MiB` additional steady-state RSS/managed heap, enforced via fixed-capacity ring buffers, pooled arrays/structs, zero LINQ allocations in periodic tick paths, and bounded decision/history caches.
+### 3.1 Continuous Performance Engineering, Target vs. Realized TPS, and Non-Preemptible Call Caps
+- **Provisional AI Overhead Acceptance Targets (Requiring Paired `LOCAL_VERIFIED` Measurement)**:
+  - **TPS regression target**: `<= 5.0%` degradation in **realized wall-clock `actual_tps`** relative to paired `Classic Mode` baselines on identical controlled saves.
+  - **Target TPS vs. Realized TPS & Why Nominal Microsecond Budgets Are Only Heuristics**:
+    - RimWorld's `TimeSpeed` presets map to nominal `target_tps` values: `1x` (`Normal`) = `60 TPS` (`16.67 ms` nominal period), `2x` (`Fast`, `3×` multiplier) = `180 TPS` (`5.56 ms`), `3x` (`Superfast`, `6×` multiplier) = `360 TPS` (`2.78 ms`), and `4x` (`Ultrafast`, `15×` multiplier) = `900 TPS` (`1.11 ms`).
+    - Taking `5%` of a nominal `360 TPS` tick period (`~139 µs`, or `~278 µs` at `180 TPS`) provides **only an illustrative initial CPU-slice design heuristic, NOT proof of a `<= 5%` throughput regression ceiling**. On CPU-saturated late-game colonies (`realized_tps < target_tps`) or multi-tick frames (`TicksPerFrame > 1` where `6` or more ticks run inside one `16.67 ms` render frame), cumulative per-frame AI time or extra cache/GC pressure can cause frame drops or exceed `5%` of actual tick execution time. Only paired baseline/candidate `actual_tps` and `frame_time_ms` measurements verify compliance.
+  - **Cooperative Slicing Limitations & Discrete Structural Work Caps**:
+    - Because `ColonyAutonomy.Game` executes synchronously on RimWorld's main thread, cooperative `Stopwatch.GetTimestamp()` checks **cannot preempt an already-invoked synchronous `Verse`/`RimWorld` API call** (such as `GenConstruct.CanPlaceBlueprintAt`, `Reachability.CanReach`, region flood-fills, or `BillStack` queries).
+    - Consequently, bounded latency cannot rely on timestamp checks alone and must enforce **five discrete structural caps** (`NOT_TESTED` design targets to be validated in `CA-004`/`CA-005`):
+      1. **Per-tick game mutation & spatial-query cap (`MaxMutationsPerTick`)**: At most `1` spatial placement/reachability check or `2` O(1) priority/bill updates in a single tick.
+      2. **Bounded `T0` emergency/event queue draining (`MaxEventsProcessedPerTick`)**: Fixed-capacity deduplicating ring queue draining at most `4` critical events per tick; burst overflows (e.g., 50-pawn raids or chain explosions) coalesce into colony-wide crisis flags rather than triggering unbounded per-event work.
+      3. **Cursor-based snapshot traversal (`MaxEntitiesScannedPerSlice`)**: Incremental index cursors scan bounded slices of pawns/buildings/things across ticks instead of full-map iterations.
+      4. **Per-frame cumulative AI ceiling (`MaxCumulativeAiWorkPerFrameUs`)**: Tracks cumulative AI execution across all simulation ticks within the current rendered frame (`TicksPerFrame > 1`) and defers `T1`–`T3` slices once the per-frame budget is reached.
+      5. **Worst-case latency gates**: Benchmark validation tracks `p99_tick_overhead_us`, `max_tick_overhead_us`, `max_frame_cumulative_ai_us`, and `frame_time_ms` (`p95`, `p99`, `>33 ms` / `>50 ms` spikes), not merely mean tick overhead.
+  - **Memory overhead target**: `<= 50.0 MiB` additional steady-state Android PSS (on physical Android) or process RSS (on desktop/synthetic harnesses) computed from paired baseline/candidate runs, supported by fixed-capacity ring buffers, pooled structs/arrays, and avoiding LINQ allocations on hot tick paths (to be verified via `GC.GetAllocatedBytesForCurrentThread()` tests in `CA-004` and `dumpsys meminfo` in `CA-005`+).
   - **Zero external/heavy runtimes**: No mandatory network access, no paid inference APIs, no LLM, no GPU compute shaders for AI, and no ML runtime (`ONNX`/`TensorFlow`/`PyTorch`).
 
 ### 3.2 Performance Profiles and Rendering/Simulation Decoupling (Section 11.3)
-Port17's `PortMobile.FrameRate` (`mobile/FrameRate.cs`) **already proves and implements** partial rendering/simulation decoupling by controlling `Application.targetFrameRate` (`30/60/90/120`), Android compositor refresh hints (`glfwAndroidSetFrameRate`), and `TickManager.TickManagerUpdate` per-frame tick count (`TicksPerFrame`) and time budget (`TimeCapMs`: `Default = 45.45 ms`, `Frames = 1000/limit - otherMs`, `Ticks = 150 ms`).
+`[SOURCE-INSPECTED]` Port17's `PortMobile.FrameRate` (`mobile/FrameRate.cs`) implements partial rendering/simulation decoupling in upstream code by controlling `Application.targetFrameRate` (`30/60/90/120`), Android compositor refresh hints (`glfwAndroidSetFrameRate`), and `TickManager.TickManagerUpdate` per-frame tick count (`TicksPerFrame`) and time budget (`TimeCapMs`: `Default = 45.45 ms`, `Frames = 1000/limit - otherMs`, `Ticks = 150 ms`). Actual physical-device behavior across Colony Autonomy workloads remains `NOT_TESTED` until `CA-002`/`CA-011`.
 
 Colony Autonomy's five planned Performance Profiles (`CA-011`) coordinate Port17's `FrameRate` settings with CA's own AI/Observer cadence:
 
@@ -91,11 +102,11 @@ Colony Autonomy's five planned Performance Profiles (`CA-011`) coordinate Port17
 | **Economy Mode** | `30 FPS` | `Frames` (`1`) | `1.5×` slower non-critical operational/strategic intervals; Observer charts refresh at `1 Hz` | Battery conservation & low thermal output during passive observation. |
 | **Balanced Mode** *(Default)* | `60 FPS` | `Default` (`0`) | `1.0×` baseline multi-frequency intervals | Default daily gameplay/observation on midrange and flagship ARM64 devices. |
 | **Performance Mode** | `60` or `90/120 FPS` (device-dependent) | `Frames` (`1`) | `1.0×` AI intervals; strict per-frame UI budget | Maximum touch responsiveness and smooth panning during active intervention. |
-| **Simulation Priority Mode** | `30 FPS` | `Ticks` (`2`, up to `150 ms` ticking/frame) | `1.0×` operational/strategic cadence | Fast multi-year autonomous progression at 3× speed where TPS outweighs render smoothness. |
+| **Simulation Priority Mode** | `30 FPS` | `Ticks` (`2`, up to `150 ms` ticking/frame) | `1.0×` operational/strategic cadence | Fast multi-year autonomous progression at `3x` (`360` target TPS) where TPS outweighs render smoothness. |
 | **Adaptive Mode** | Dynamic `60 → 30 FPS` | Dynamic `Default ↔ Frames` | Scales non-critical scans `1.0× → 2.0×` when thermal throttling or TPS drop (<85% target) is detected | Sustained multi-hour unattended observation under thermal load. |
 
 ### 3.3 Background / Headless Simulation Feasibility Note
-- **`[SOURCE-VERIFIED]`** Port17 starts `GameService` (`foregroundServiceType="dataSync"`) so brief app switches do not immediately kill the process, **but** Android destroys the `ANativeWindow` Vulkan surface when `MainActivity` goes to the background, pausing swapchain presentation, and Android 14/15 imposes strict timeout/battery policies on `dataSync` foreground services.
+- **`[SOURCE-INSPECTED]`** Port17 starts `GameService` (`foregroundServiceType="dataSync"`) so brief app switches do not immediately kill the process, **but** Android destroys the `ANativeWindow` Vulkan surface when `MainActivity` goes to the background, pausing swapchain presentation, and Android 14/15 imposes strict timeout/battery policies on `dataSync` foreground services.
 - **Architectural Position**: Unattended observation targets **foreground low-power operation** (`Economy` / `Simulation Priority` at 30 FPS with dimmed screen / minimal UI redraws). True background/headless Vulkan-less ticking remains an optional post-`CA-011` research topic, never assumed in core milestones.
 
 ---
@@ -112,34 +123,34 @@ We evaluated four candidate paradigms against mobile CPU/GC constraints and RimW
    - **RimWorld's native Pawn AI** retains 100% control over per-pawn pathfinding, job reservation, hauling, building, cooking, tending, and tactical shooting.
    - **Utility AI Scorer** evaluates normalized `[0.0 .. 1.0]` need/opportunity curves weighted by the active **Strategic Profile** (`CA-G01`..`CA-G26`) and **Terminal Objective** to select top colony-level directives (e.g., *Expand Food Buffer*, *Stabilize Power Deficit*, *Advance Research Prerequisite*, *Upgrade Perimeter Defense*).
    - **Bounded Shallow HTN Decomposer** expands the winning directive (depth `<= 3`, max nodes evaluated per slice `<= 32`) into concrete, player-equivalent game actions (adjusting `Pawn_WorkSettings`, updating `Bill_Production` target counts, placing validated `GenConstruct` blueprints, or setting research).
-   - **Event-Driven Reflex Layer** handles urgent interrupts (raids, fires, life-threatening bleeding, predator attacks) immediately upon game notification without waiting for the strategic planner cycle.
+   - **Event-Driven Reflex Layer** enqueues urgent interrupts (raids, fires, life-threatening bleeding, predator attacks) into a bounded deduplicating ring queue for capped `T0` processing without waiting for the strategic planner cycle.
 
 ### 4.2 The 12-Stage Pipeline
 
-1. **Game State Observation**: Incremental readers pull delta metrics from `Map.resourceCounter`, `mapPawns`, `listerBuildings`, `powerNetManager`, `ResearchManager`, andHarmony incident hooks — never full-map `250×250` cell scans in a single tick.
-2. **Cached Colony State**: Preallocated `ColonyStateSnapshot` holds rolling averages (nutrition days remaining, net power W, free beds, mood quartiles, wealth-to-defense ratio, untreated bleed count, medicine stock) tagged with staleness ticks.
+1. **Game State Observation**: Cursor-bounded incremental readers pull delta metrics from `Map.resourceCounter`, `mapPawns`, `listerBuildings`, `powerNetManager`, `ResearchManager`, and Harmony incident hooks (`<= MaxEntitiesScannedPerSlice` per slice; never full-map `250×250` cell scans in a single tick).
+2. **Cached Colony State**: Preallocated `ColonyStateSnapshot` holds rolling summaries (nutrition days remaining, net power W, free beds, mood quartiles, wealth-to-defense ratio, untreated bleed count, medicine stock) tagged with staleness ticks.
 3. **Strategic Goal Registry**: Data-driven catalog (`CA-G01`..`CA-G26` + terminal objectives) supplying utility weight vectors, target ratios, and capability prerequisites.
 4. **Policy & Permission System**: Filters candidate domains against active mode (`Classic` / `Assisted` / `Observer` / `Experimenter`), risk tolerance, population cap, and the 9 observer permissions.
 5. **Utility-Based Decision Scoring**: Deterministic response curves (linear, logistic, piecewise threshold with hysteresis) compute utility scores for each permitted domain.
-6. **Bounded Hierarchical Planning**: Decomposes the top-scoring unmet directive into concrete preconditions and primitive commands within a strict node/microsecond budget.
-7. **Emergency Response**: Priority-preempting state machine overriding routine expansion during raids, fires, starvation (`< 1.0` day food), extreme temperature, or mass medical emergencies.
-8. **Action Validation**: Dry-run checks (`GenConstruct.CanPlaceBlueprintAt(..., godMode: false)`, `recipe.AvailableOnNow`, `WorkTypeIsDisabled`, reachability, permission gates) before any mutation.
-9. **Game Action Execution**: Main-thread adapter applies at most `K` bounded mutations per operational slice through public `Verse`/`RimWorld` APIs.
-10. **Decision Explanation**: Appends a compact struct/record (`DecisionRecord`) to a fixed-size ring buffer (e.g., 256 recent decisions + 128 significant milestones) using localization keys + numeric parameters — **zero per-tick string concatenation**.
-11. **Persistence**: `ColonyAutonomyGameComponent` / `MapComponent` persists mode, active profiles, permissions, objective progress, backoff table, and compact history via `Verse.Scribe`.
-12. **Performance Budgeting**: Tracks per-tick elapsed timestamps (`Stopwatch.GetTimestamp()`); yields unfinished non-critical scans across subsequent ticks if the slice budget is reached.
+6. **Bounded Hierarchical Planning**: Decomposes the top-scoring unmet directive into concrete preconditions and primitive commands within strict node (`<= 32`) and slice caps.
+7. **Emergency Response**: Bounded `T0` queue (`<= MaxEventsProcessedPerTick`) + priority-preempting crisis flags overriding routine expansion during raids, fires, starvation (`< 1.0` day food), extreme temperature, or mass medical emergencies.
+8. **Action Validation**: Dry-run checks (`GenConstruct.CanPlaceBlueprintAt(..., godMode: false)`, `recipe.AvailableOnNow`, `WorkTypeIsDisabled`, reachability, permission gates) capped per tick before any mutation.
+9. **Game Action Execution**: Main-thread adapter applies at most `MaxMutationsPerTick` validated mutations per operational slice through public `Verse`/`RimWorld` APIs.
+10. **Decision Explanation**: Appends a compact value record (`DecisionRecord`) to a fixed-capacity ring buffer (256 recent decisions + 128 significant milestones) using localization keys + numeric parameters — targeting zero steady-state per-tick string allocations (to be verified in `CA-004`).
+11. **Persistence**: `ColonyAutonomyGameComponent` / `MapComponent` persists mode, active profiles, permissions, objective progress, backoff table, and compact history via `Verse.Scribe`, verified via round-trip save/load integrity checks (`CA-005`+).
+12. **Performance Budgeting**: Enforces discrete per-tick entity/event/mutation caps plus per-tick and **per-frame cumulative** `Stopwatch.GetTimestamp()` ceilings, deferring unfinished `T1`–`T3` work across subsequent frames and recording worst-case `p99`/`max` latency telemetry.
 
 ### 4.3 Multi-Frequency Scheduling Model (Section 14.1)
 
-*Note: Exact tick intervals below are provisional design defaults (`60 ticks = 1 game second at 1×`, `2,500 ticks = 1 game hour`, `60,000 ticks = 1 game day`) to be calibrated via `CA-004`/`CA-005` benchmarking and staggered via modulo offsets so tiers never stack on the same tick.*
+*Note: Exact tick intervals and microsecond targets below are provisional design defaults (`60 ticks = 1 game second at 1x [60 TPS]`, `2,500 ticks = 1 game hour`, `60,000 ticks = 1 game day`; `NOT_TESTED`) to be calibrated via `CA-004`/`CA-005` benchmarking, staggered via modulo offsets, and gated by `MaxCumulativeAiWorkPerFrameUs` when `TicksPerFrame > 1`.*
 
-| Tier | Trigger / Provisional Cadence | Responsibilities | Per-Slice CPU Budget Target |
+| Tier | Trigger / Provisional Cadence | Responsibilities | Provisional Per-Slice & Structural Caps |
 | :--- | :--- | :--- | :--- |
-| **T0 — Critical Events** | Event-driven (Harmony postfixes on `LetterStack.ReceiveLetter`, raid/fire/downed pawn hooks) + lightweight `60-tick` safety heartbeat | Draft/shelter on raid, rescue/tend bleeding pawns, extinguish indoor fires, halt forbidden suicide hauling | `<= 150 µs` on trigger |
-| **T1 — Operational Management** | Staggered `250–500 ticks` (~4–8 s at 1×; ~1.4–2.8 s at 3×) | Work priority rebalancing, production/cooking bill thresholds, medical care levels, prisoner/animal upkeep, unforbidding safe resources | `<= 100 µs` per slice |
-| **T2 — Strategic Planning** | Staggered `2,500–5,000 ticks` (1–2 in-game hours) | Room/building expansion blueprints, research project selection, trade/caravan readiness, strategic phase transitions, terminal objective check | `<= 500 µs` amortized across slices |
-| **T3 — Social & Analytics** | `15,000 ticks` (6 in-game hours) or on-demand when Observer panel opens | Mood trend aggregation, social/genealogy snapshot, wealth/defense curve | `<= 300 µs` (skipped if Observer closed & not needed) |
-| **T4 — Historical Records** | Significant events only (births, deaths, raids, research completions, phase shifts) | Append compact event struct to bounded timeline | `<= 50 µs` on event |
+| **T0 — Critical Events** | Bounded deduplicating queue fed by Harmony event hooks + lightweight `60-tick` safety heartbeat | Draft/shelter on raid, rescue/tend bleeding pawns, extinguish indoor fires, halt forbidden suicide hauling | `<= 4` events/tick; target `<= 150 µs` (`p99` monitored) |
+| **T1 — Operational Management** | Staggered `250–500 ticks` (~4.2–8.3 s at `1x` [60 TPS]; ~1.4–2.8 s at `2x` [180 TPS]; ~0.7–1.4 s at `3x` [360 TPS] if sustained) | Work priority rebalancing, production/cooking bill thresholds, medical care levels, prisoner/animal upkeep, unforbidding safe resources | `<= 2` mutations/tick; target `<= 100 µs` per slice |
+| **T2 — Strategic Planning** | Staggered `2,500–5,000 ticks` (1–2 in-game hours) | Room/building expansion blueprints, research project selection, trade/caravan readiness, strategic phase transitions, terminal objective check | `<= 32` HTN nodes & `<= 1` spatial placement/tick; target `<= 500 µs` amortized |
+| **T3 — Social & Analytics** | `15,000 ticks` (6 in-game hours) or on-demand when Observer panel opens | Mood trend aggregation, social/genealogy snapshot, wealth/defense curve | Cursor-chunked; target `<= 300 µs` (skipped if Observer closed & not needed) |
+| **T4 — Historical Records** | Significant events only (births, deaths, raids, research completions, phase shifts) | Append compact event struct to bounded timeline | Fixed ring append; target `<= 50 µs` on event |
 | **T5 — Observer Visualization** | **Only while Observer window is open** (throttled to `2–4 Hz` data refresh) | Format localized `DecisionRecord` strings and render charts | `0 µs` when closed |
 
 ### 4.4 Failure Handling, Backoff, and Explainability (Sections 14.2 & 14.3)

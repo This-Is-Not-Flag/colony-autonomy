@@ -59,21 +59,21 @@ sequenceDiagram
 - **Critical Save-Protection Mechanism**: Port17's `host/build.sh` natively supports building a **side-by-side test package (`TEST_PACKAGE`)** with its own Android package name and `FilesProvider` authority (`host/AndroidManifest.xml` line 82, `docs/OVERVIEW.en.md` line 45).
 - `CA Device Lab` must build and install **exclusively under a dedicated test package ID** (e.g., `com.local.waylith.port.calab`) signed with a local-only lab keystore (`.device-lab/keys/calab.keystore`), so automated installs, game staging, save loads, and clean-state resets **never touch, overwrite, or delete the owner's personal `com.local.waylith.port` installation or personal RimWorld saves**.
 
-### 3.4 Benchmark Orchestrator Leveraging Verified Port17 Hooks (`device_lab/runner.py`)
-Rather than inventing fragile screen-scraping scripts, `CA Device Lab` reuses two verified native mechanisms already built into Port17:
+### 3.4 Benchmark Orchestrator Leveraging Source-Inspected Port17 Hooks (`device_lab/runner.py`)
+Rather than inventing fragile screen-scraping scripts, `CA Device Lab` targets two `[SOURCE-INSPECTED]` mechanisms in Port17 (`LOCAL_REQUIRED` verification in `CA-002`):
 
 1. **`PortMobile.Perf` (`<game>/perftest.txt` & `<game>/perfcmd.txt`)**:
    - Pre-populates `perftest.txt` (`load <fixture_save>`, `speed 3`, `camera <zoom> <x> <z>`, `interval 5`).
-   - Note that `PortMobile.Perf.ApplyScene()` (`mobile/Perf.cs:166–183`) automatically positions the camera identically, disables random storyteller incidents (`DebugSettings.enableStoryteller = false`) and random mental breaks (`DebugSettings.enableRandomMentalStates = false`) for **Controlled Overhead Benchmarks**, and emits machine-parseable `[mobile] perf:` log lines every 5 seconds with FPS, TPS, frame median/p99/longest, main/render thread CPU% and core clock (`cur/max MHz`), Gen0/1/2 counts, GC pause ms, allocation rate (`MB/s`), and Gen0/promoted bytes!
+   - `[SOURCE-INSPECTED]` `PortMobile.Perf.ApplyScene()` (`mobile/Perf.cs:166–183`) positions the camera identically, disables random storyteller incidents (`DebugSettings.enableStoryteller = false`) and random mental breaks (`DebugSettings.enableRandomMentalStates = false`) for **Controlled Overhead Benchmarks**, and emits `[mobile] perf:` log lines every 5 seconds with swapchain FPS, wall-clock TPS, frame median/p99/longest, main/render thread CPU% and core clock (`cur/max MHz`), Gen0/1/2 counts, GC pause ms, allocation rate (`MB/s`), and Gen0/promoted bytes.
    - For **Divergent Autonomous Gameplay Scenarios**, `CA Device Lab` keeps storyteller mechanics enabled via Colony Autonomy's own scenario runner rather than `Perf.ApplyScene`'s storyteller lock.
 2. **`PortMobile.Agent` (`<game>/agent.txt`)**:
-   - Provisions `<game>/agent.txt` containing `<loopback_port> <32_byte_random_hex_token>`, forwards `adb forward tcp:<local> tcp:<loopback_port>`, and sends authenticated JSON lines (`{"token":"...","cmd":"...","args":{...}}`) to `127.0.0.1` to query UI/game state, toggle Colony Autonomy profiles, measure save/load latency, and confirm clean shutdown.
+   - Provisions `<game>/agent.txt` containing `<loopback_port> <32_byte_random_hex_token>`, forwards `adb forward tcp:<local> tcp:<loopback_port>`, and sends authenticated JSON lines (`{"token":"...","cmd":"...","args":{...}}`) to `127.0.0.1` to query UI/game state, toggle Colony Autonomy profiles, execute **post-run save write + reload round-trip integrity verification** (`save_corruption_count` & `save_roundtrip_verified`), measure save/load latency, and confirm clean shutdown.
    - Immediately deletes `<game>/agent.txt` and removes `adb forward` in a `finally` teardown block.
-3. **Android System Telemetry Collectors**:
-   - `adb shell dumpsys meminfo <pkg>` (Android Total PSS, Native Heap, Graphics/GL/Vulkan memory).
-   - `adb shell dumpsys gfxinfo <pkg> framestats` (per-frame presentation timestamps for exact p50/p95/p99 and spike counts).
-   - `adb shell dumpsys thermalservice` & `/sys/class/thermal/thermal_zone*/temp` + `dumpsys batterystats` / `BatteryManager` charge counter delta (`µAh`).
-   - Crash/ANR checks: exit codes, `<ext>/logs/stderr.txt`, `Diagnostics` summary, and `dumpsys activity exit-info` (`REASON_CRASH`, `REASON_CRASH_NATIVE`, `REASON_ANR`).
+3. **Android System Telemetry Collectors & Vulkan Frame-Timing Caveat**:
+   - **Authoritative Vulkan frame timing**: `PortMobile.Perf` in-process swapchain `frameTimes` (extended in `CA-002` to emit `p95` and `>33ms`/`>50ms` spike counts) and optional Perfetto `SurfaceFlinger` frame timelines (`android.surfaceflinger.frametimeline`). Note: `adb shell dumpsys gfxinfo <pkg> framestats` instruments Android `hwui` `View` pipelines and may return empty `PROFILEDATA` on `NativeActivity` Vulkan swapchains; `CA Device Lab` must probe and verify non-empty swapchain correlation on the target device before using `gfxinfo`.
+   - `adb shell dumpsys meminfo <pkg>` (Android Total PSS — mandatory comparator metric for Android steady-state memory delta, plus Native Heap and Vulkan/Graphics memory).
+   - `adb shell dumpsys thermalservice` & `/sys/class/thermal/thermal_zone*/temp` + unplugged Wi-Fi ADB `BatteryManager` charge counter delta (`µAh`; left explicitly `null` when USB-powered).
+   - Crash/ANR & artifact provenance checks: APK SHA-256 (`artifact_sha256`), private raw log bundle SHA-256 (`raw_log_bundle_sha256`), `<ext>/logs/stderr.txt`, `Diagnostics` summary, and `dumpsys activity exit-info` (`REASON_CRASH`, `REASON_CRASH_NATIVE`, `REASON_ANR`).
    - Optional deep profiling mode (`--profile simpleperf` or `--profile perfetto`): stores traces strictly in `.device-lab/private/`.
 
 ---

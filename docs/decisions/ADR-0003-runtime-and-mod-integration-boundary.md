@@ -24,21 +24,22 @@ CA-001 Section 14 specifies: *"The game-independent planning core should prefera
 
 ## Evidence
 
-- `samilry/rimworld-android-port` @ `26f3d587`:
+- `samilry/rimworld-android-port` @ `26f3d587` (`[SOURCE-INSPECTED]`):
   - `host/host.c` & `BUILDING.md`: Port17 runs stock `Microsoft.NETCore.App.Runtime.android-arm64` `10.0.12`.
-  - `hooks/StartupHook.cs` & `patch/ModPrep.cs`: Standard 1.7 PC mod DLLs load automatically into CoreCLR with shared `0Harmony.dll` (Harmony 3.0).
-  - `hooks/WaylithClr.cs`: `WaylithClr.FieldInjection.IsSupported => false` on Android, confirming `GameComponent` / `MapComponent` + Harmony 3.0 is the portable integration path (not 1.7.4995+ Prepatcher field injection).
-- Remote Agent VM audit ([`ENVIRONMENT_CAPABILITIES.md`](../research/ENVIRONMENT_CAPABILITIES.md)): `.NET SDK 10.0.115` is preinstalled in the remote environment and available on GitHub Actions `ubuntu-24.04`.
+  - `hooks/StartupHook.cs` & `patch/ModPrep.cs`: Standard 1.7 PC mod packages are rewritten on-device via `ModPrep` (rules v14) and loaded into CoreCLR with shared `0Harmony.dll` (Harmony 3.0).
+  - `hooks/WaylithClr.cs`: `WaylithClr.FieldInjection.IsSupported => false` and `MethodBodyUpdater.IsSupported => false` on Android, indicating `GameComponent` / `MapComponent` + Harmony 3.0 as the intended portable integration path rather than 1.7.4995+ Prepatcher field injection.
+- Remote Agent VM audit ([`ENVIRONMENT_CAPABILITIES.md`](../research/ENVIRONMENT_CAPABILITIES.md), `REMOTE_VERIFIED`): `.NET SDK 10.0.115` is preinstalled in the remote environment and available on GitHub Actions `ubuntu-24.04`.
 
 ## Consequences
 
-- 100% of AI decision logic, budgeting, failure handling, and profile math can be developed, unit-tested, and benchmarked remotely (`REMOTE_VERIFIED`).
-- The exact same `ColonyAutonomy.Core.dll` + `ColonyAutonomy.Game.dll` mod folder runs on desktop RimWorld 1.7 (fast local dev iteration) and Android Port17 (`LOCAL_VERIFIED` qualification).
-- Clean save deactivation: removing the mod leaves saves intact (only orphaned `GameComponent`/`MapComponent` XML nodes, which RimWorld safely ignores on load).
+- AI decision logic, budgeting, failure handling, and profile scoring in `ColonyAutonomy.Core` can be developed, unit-tested, and synthetically benchmarked remotely (`REMOTE_VERIFIED` starting in `CA-004`).
+- `ColonyAutonomy.Core.dll` + `ColonyAutonomy.Game.dll` target both desktop RimWorld 1.7 and Android Port17 from one mod package layout; actual compilation against `RIMWORLD_DIR` and runtime qualification through Port17 `ModPrep` remain `NOT_TESTED` (`LOCAL_REQUIRED` in `CA-002`/`CA-005`).
+- Clean save deactivation design: storing state in `GameComponent`/`MapComponent` XML nodes allows mod removal without corrupting vanilla save structures (round-trip save/load and clean-removal integrity must be verified locally in `CA-005`+).
 
 ## Risks
 
-- Allocations at the `Core ↔ Game` DTO boundary could add GC pressure if designed naively. *Mitigation*: Pass reusable preallocated `ColonyStateSnapshot` buffers and `readonly record struct` command descriptors — zero per-tick heap allocations across the boundary.
+- Allocations at the `Core ↔ Game` DTO boundary could add GC pressure if designed naively. *Mitigation*: Pass reusable preallocated `ColonyStateSnapshot` buffers and value-type `readonly record struct` command descriptors, verified via allocation unit tests in `CA-004` and paired heap/PSS measurements in `CA-005`.
+- An unexpected IL construct in `ColonyAutonomy.Game` could interact poorly with `ModPrep` v14 on Android. *Mitigation*: Validate `ModPrep` transformation output locally via `CA Device Lab` in `CA-002`/`CA-005`.
 
 ## Reversibility
 

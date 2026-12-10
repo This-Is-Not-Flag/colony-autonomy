@@ -10,16 +10,17 @@ Colony Autonomy is an open-source engineering project integrating with locally u
 
 ---
 
-## 2. Prohibited Materials and Automated Scanning
+## 2. Prohibited Materials, Tracked-Source Policy, and Automated Scanning
 
-The following materials are strictly barred from commits, branches, tags, pull requests, issues, releases, and CI artifacts:
-
-- Android signing keystores (`*.keystore`, `*.jks`, `*.p12`, `*.pfx`) and keystore passwords (`PORT17_KS_PASS`, `CA_KS_PASS`).
-- Private keys (`*.pem`, `*.key`), API tokens, GitHub PATs, and Steam account credentials or session guard files.
-- Proprietary RimWorld assemblies, executables, decompiled source files, DLC content, and `Assets.zip` archives.
-- Unredacted diagnostic dumps (`memdump-*.txt`, tombstones, `Player.log`, Perfetto traces) and personal `.rws` save files.
-
-Automated enforcement runs via [`tools/scan_restricted.py`](tools/scan_restricted.py) locally and on every pull request in [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+1. **Prohibited Proprietary & Secret Materials** (barred from commits, branches, tags, pull requests, issues, releases, and CI artifacts):
+   - Android signing keystores (`*.keystore`, `*.jks`, `*.p12`, `*.pfx`) and keystore passwords (`PORT17_KS_PASS`, `CA_KS_PASS`).
+   - Private keys (`*.pem`, `*.key`), API tokens, GitHub PATs, and Steam account credentials or session guard files.
+   - Proprietary RimWorld assemblies, executables, decompiled source files, DLC content, and `Assets.zip` archives.
+   - Unredacted diagnostic dumps (`memdump-*.txt`, tombstones, `Player.log`, Perfetto traces) and personal `.rws` save files.
+2. **Tracked-Source UTF-8 Text-Only Policy**:
+   - Tracked Git sources allow valid UTF-8 text files only (no compiled build outputs, no `.zip`/`.tar`/`.gz`/`.zst`/`.7z` archives, no SQLite databases, no NUL-containing binary blobs, no symlinks, and no Git submodules). Original compiled Colony Autonomy assemblies generated in future milestones must remain in gitignored build directories (`bin/`, `obj/`, `build/`, `.device-lab/`) rather than tracked source trees.
+3. **Automated Gate & Limitations**:
+   - Automated enforcement runs via [`tools/scan_restricted.py`](tools/scan_restricted.py) (`--scan-git-history`) locally and on every push/PR in [`.github/workflows/ci.yml`](.github/workflows/ci.yml). Secret values are redacted from scanner output. Note that `scan_restricted.py` is a deterministic policy and regex/magic-header gate, **not** formal proof of the absence of all secrets, obfuscated credentials, or third-party IP.
 
 ---
 

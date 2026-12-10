@@ -1,19 +1,32 @@
 {
-  "schema_version": "1.0.0",
+  "schema_version": "1.1.0",
   "report_id": "invalid-percentile-inversion",
   "generated_at_utc": "2026-12-10T17:30:00Z",
   "benchmark_class": "synthetic_algorithm",
   "verification_status": "REMOTE_VERIFIED",
   "is_synthetic_fixture": true,
   "metadata": {
+    "execution_environment": {
+      "platform_kind": "synthetic_host",
+      "host_os": "synthetic",
+      "cpu_arch": "x86_64"
+    },
     "device": {
       "model": "Synthetic Host",
       "soc": "x86_64",
       "ram_mib": 7987,
-      "android_version": "NOT_APPLICABLE",
-      "gpu_model": "NOT_APPLICABLE",
-      "gpu_driver_version": "NOT_APPLICABLE",
+      "android_version": null,
+      "gpu_model": null,
+      "gpu_driver_version": null,
+      "vulkan_api_version": null,
       "device_alias_redacted": "synthetic-host"
+    },
+    "build_artifact": {
+      "artifact_kind": "synthetic_fixture",
+      "build_configuration": "NotApplicable",
+      "package_id": null,
+      "artifact_sha256": null,
+      "modprep_rules_version": null
     },
     "software": {
       "rimworld_version": "1.7.4998-mock",
@@ -38,7 +51,20 @@
       "port17_schedule_mode": "not_applicable",
       "ca_performance_profile": "balanced",
       "ca_autonomy_mode": "observer",
-      "ca_strategic_profile": "CA-G01"
+      "ca_strategic_profile": "CA-G01",
+      "graphics_settings": {
+        "render_resolution_px": null,
+        "ui_scale": null,
+        "plant_wind_sway": null,
+        "texture_compression_astc": null,
+        "camera_zoom_tier": null
+      }
+    },
+    "measurement_sources": {
+      "frame_timing_source": "not_measured",
+      "tps_source": "synthetic_harness_clock",
+      "memory_source": "proc_status_and_gc",
+      "thermal_power_source": "not_measured"
     },
     "protocol": {
       "thermal_start_celsius": null,
@@ -47,6 +73,7 @@
       "measurement_seconds": 10.0,
       "repeat_index": 1,
       "repeat_count": 1,
+      "aggregation_method": "single_run",
       "adb_connection_mode": "not_applicable",
       "tool_versions": {
         "collector": "test",
@@ -55,8 +82,14 @@
         "perfetto": null,
         "simpleperf": null
       }
+    },
+    "evidence_provenance": {
+      "collector_execution_host": "remote_agent_vm",
+      "raw_log_bundle_sha256": null,
+      "port17_perf_samples_captured": 0
     }
   },
+  "comparison": null,
   "metrics": {
     "avg_fps": 60.0,
     "frame_time_ms": {
@@ -78,7 +111,7 @@
       "managed_heap": 5.0,
       "native_heap": null,
       "gpu_allocated": null,
-      "steady_state_ai_delta": 2.0
+      "steady_state_ai_delta": null
     },
     "gc": {
       "allocation_rate_mib_per_s": 0.01,
@@ -101,16 +134,25 @@
       "save_write": null,
       "save_load": null
     },
-    "stability": { "crash_count": 0, "anr_count": 0 },
+    "stability": {
+      "crash_count": 0,
+      "anr_count": null,
+      "save_corruption_count": null,
+      "save_roundtrip_verified": null
+    },
     "ai_budget": {
       "mean_tick_overhead_us": 20.0,
+      "p99_tick_overhead_us": 15.0,
       "max_tick_overhead_us": 10.0,
-      "tps_regression_pct": 0.0
+      "max_frame_cumulative_ai_us": 5.0,
+      "tps_regression_pct": null
     }
   },
   "variance_and_limitations": {
     "redaction_applied": true,
-    "unmeasured_metrics_reasons": [],
-    "notes": "Negative test fixture: frame_time p50 > p95 and ai_budget mean > max must fail monotonic invariants."
+    "unmeasured_metrics_reasons": [
+      "Synthetic test."
+    ],
+    "notes": "Negative test fixture: frame_time p50 > p95 and ai_budget mean > p99 > max > frame_cumulative must fail monotonic invariants."
   }
 }

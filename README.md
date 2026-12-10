@@ -28,7 +28,7 @@ An experimental lightweight autonomous colony simulation and Android performance
 | Android `NativeActivity` host (`libporthost.so`), `.NET 10.0.12` CoreCLR bootstrap, `WaylithClr` compatibility switches, Slang 2026.19 Android shader compiler, Vulkan interposer, ASTC 4×4 Mali texture cache, `ModPrep` on-device PC mod loader, touch UI (`TapAssist`/`Fit`/`KeyWheel`), `PortMobile.Perf`/`FrameRate`/`Sched`/`MemTrim`/`Agent` | **Upstream (`Port17` by `samilry`, MIT)** — pinned via [`upstream/port17.lock.json`](upstream/port17.lock.json) (`26f3d587`), **not** authored by Colony Autonomy | Upstream source audited; not vendored in this repo | `REMOTE_VERIFIED` (source audit) / `LOCAL_REQUIRED` (build & device run) |
 | Source-backed Port17 technical audit, RimWorld EULA & third-party license audit, RimWorld 1.7 C# API feasibility matrix (28 gameplay domains), environment capability audit | **Original Colony Autonomy (`CA-001`)** | **Implemented** | `REMOTE_VERIFIED` |
 | Dual-layer `.NET 10` system architecture (`ColonyAutonomy.Core` + standard 1.7 mod adapter), 5 ADRs, 26 strategic profiles (`CA-G01`..`CA-G26`), terminal objectives spec, `CA Device Lab` spec, optimization research backlog, benchmark protocol | **Original Colony Autonomy (`CA-001`)** | **Implemented** (Specifications & ADRs) | `REMOTE_VERIFIED` |
-| Benchmark Report JSON Schema `v1.0.0`, anti-fabrication semantic validator, synthetic fixtures, restricted-content & secret scanner, repo/link validator, environment capability checker, automated unit test suite, public-safe CI workflow | **Original Colony Autonomy (`CA-001`)** | **Implemented & Executed** | `REMOTE_VERIFIED` |
+| Benchmark Report JSON Schema `v1.1.0` (constrained Draft 2020-12 subset), paired-delta & platform consistency validator, synthetic fixtures, fail-closed restricted-content & secret scanner, repo/lifecycle/link validator, environment capability checker, automated unit test suite, public-safe CI workflow | **Original Colony Autonomy (`CA-001` / `CA-001-R1`)** | **Implemented & Executed** | `REMOTE_VERIFIED` |
 | Local Port17 APK assembly with owner's RimWorld 1.7, `CA Device Lab` ADB runner, physical ARM64 Android baseline measurements | **Planned (`CA-002`)** | Planned (Not yet implemented) | `LOCAL_REQUIRED` / `NOT_TESTED` |
 | Evidence-backed reversible simulation/Android optimizations | **Planned (`CA-003`, `CA-011`)** | Planned (Hypotheses cataloged; zero gains claimed) | `NOT_TESTED` |
 | Game-independent `.NET 10` Utility AI + bounded shallow HTN planning core (`ColonyAutonomy.Core`) | **Planned (`CA-004`)** | Planned | `NOT_TESTED` |
@@ -40,11 +40,11 @@ An experimental lightweight autonomous colony simulation and Android performance
 ## 3. Core Architectural Pillars
 
 1. **Performance Core** ([`BENCHMARK_PROTOCOL.md`](docs/performance/BENCHMARK_PROTOCOL.md), [`OPTIMIZATION_BACKLOG.md`](docs/performance/OPTIMIZATION_BACKLOG.md)):
-   - Continuous mobile performance engineering targeting `<= 5%` TPS overhead and `<= 50 MiB` steady-state memory delta for autonomous AI, zero mandatory LLM/ML runtimes, and 5 planned runtime profiles (`Economy`, `Balanced`, `Performance`, `Simulation Priority`, `Adaptive`) composing cleanly with Port17's `FrameRate` and `Sched` subsystems.
+   - Continuous mobile performance engineering targeting `<= 5.0%` paired realized TPS regression and `<= 50.0 MiB` paired steady-state memory delta for autonomous AI, zero mandatory LLM/ML runtimes, and 5 planned runtime profiles (`Economy`, `Balanced`, `Performance`, `Simulation Priority`, `Adaptive`) designed to compose with Port17's `FrameRate` and `Sched` subsystems (`NOT_TESTED` on hardware until `CA-002`/`CA-011`).
 2. **Autonomous Colony** ([`SYSTEM_ARCHITECTURE.md`](docs/architecture/SYSTEM_ARCHITECTURE.md), [`ADR-0004`](docs/decisions/ADR-0004-lightweight-hybrid-ai-architecture.md)):
-   - Lightweight in-process `.NET 10` C# controller combining Utility AI scoring, bounded shallow HTN task decomposition (`depth <= 3`), event-driven crisis interrupts, and staggered multi-frequency scheduling — reusing RimWorld's native `ThinkNode`/`JobGiver` pawn AI and executing strictly through legitimate player-equivalent gameplay mechanics.
+   - Lightweight in-process `.NET 10` C# controller combining Utility AI scoring, bounded shallow HTN task decomposition (`depth <= 3`, `nodes <= 32`), capped event-driven crisis queues, per-tick mutation/cursor caps, and per-frame cumulative scheduling — reusing RimWorld's native `ThinkNode`/`JobGiver` pawn AI and executing strictly through legitimate player-equivalent gameplay mechanics.
 3. **Observer Mode** ([`STRATEGIC_PROFILE_CATALOG.md`](docs/objectives/STRATEGIC_PROFILE_CATALOG.md), [`TERMINAL_OBJECTIVES.md`](docs/objectives/TERMINAL_OBJECTIVES.md)):
-   - Four gameplay modes (`Classic`, `Assisted`, `Observer`, and isolated `Experimenter`), 26 shared-core civilization profiles (`CA-G01`..`CA-G26`), orthogonal official & custom terminal objectives, conservative 9-category permissions, lazy zero-tick-allocation Decision Inspector, and planned English + Russian localization.
+   - Four gameplay modes (`Classic`, `Assisted`, `Observer`, and isolated `Experimenter`), 26 shared-core civilization profiles (`CA-G01`..`CA-G26`), orthogonal official & custom terminal objectives, conservative 9-category permissions, preallocated ring-buffer Decision Inspector, and planned English + Russian localization.
 
 ---
 
@@ -53,7 +53,7 @@ An experimental lightweight autonomous colony simulation and Android performance
 ```text
 .
 ├── AGENTS.md                        # Persistent agent governance & GitHub reviewer sync rules
-├── PROJECT_STATUS.md                # Authoritative milestone & blocker checkpoint
+├── PROJECT_STATUS.md                # Authoritative milestone & lifecycle checkpoint
 ├── ROADMAP.md                       # Dependency-aware roadmap (CA-001 .. CA-014)
 ├── LICENSE                          # MIT License (original Colony Autonomy work)
 ├── THIRD_PARTY_NOTICES.md           # Verbatim Ludeon EULA notice & upstream license attributions
@@ -62,7 +62,7 @@ An experimental lightweight autonomous colony simulation and Android performance
 ├── upstream/
 │   └── port17.lock.json             # Pinned Port17 commit (26f3d587) & file SHA-256 lockfile
 ├── schemas/
-│   └── benchmark-report.schema.json # Draft 2020-12 benchmark report schema (v1.0.0)
+│   └── benchmark-report.schema.json # Constrained Draft 2020-12 benchmark schema (v1.1.0)
 ├── fixtures/
 │   └── benchmarks/                  # Valid & negative synthetic benchmark validation fixtures
 ├── docs/
@@ -87,13 +87,13 @@ Requires Python `3.11+` (uses standard library only):
 # 1. Audit execution environment capabilities (public-safe)
 python3 tools/check_env.py --mode auto --public-safe
 
-# 2. Scan working tree and Git commit history for restricted files, binaries & secrets
+# 2. Scan working tree, Git index, and Git commit history for restricted files, binaries & secrets
 python3 tools/scan_restricted.py --scan-git-history
 
-# 3. Validate deliverables, EULA notices, upstream lockfile, all 26 profiles, ADRs & links
+# 3. Validate deliverables, lifecycle metadata, EULA notices, lockfile, 26 profiles, ADRs & links
 python3 tools/validate_repo.py
 
-# 4. Validate benchmark JSON schema v1.0.0 and synthetic valid/negative fixtures
+# 4. Validate benchmark JSON schema v1.1.0 and synthetic valid/negative fixtures
 python3 tools/validate_benchmarks.py
 
 # 5. Run full automated unit test suite

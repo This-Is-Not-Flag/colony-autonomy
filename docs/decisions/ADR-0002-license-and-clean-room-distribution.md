@@ -27,9 +27,9 @@ Colony Autonomy is a public open-source engineering portfolio project integratin
 
 ## Consequences
 
-- Clean, unambiguous MIT licensing for all original work.
-- Automated enforcement via [`tools/scan_restricted.py`](../../tools/scan_restricted.py) and [`tools/validate_repo.py`](../../tools/validate_repo.py) on every commit and CI run.
-- `ColonyAutonomy.Core` compiles and tests in public CI against `.NET 10` BCL only, while `ColonyAutonomy.Game` compiles locally against the owner's legally purchased `RIMWORLD_DIR` (or clean-room hand-written mock interfaces for unit testing).
+- MIT licensing for all original Colony Autonomy source code, schemas, tooling, and documentation, paired with an evidence-based engineering clean-room policy (not formal legal advice or guaranteed legal certainty, as Ludeon Studios retains sole interpretive and revocation discretion under the RimWorld EULA).
+- Automated policy and pattern checks via [`tools/scan_restricted.py`](../../tools/scan_restricted.py) (enforcing a strict UTF-8 text-only, no-binary, no-archive, no-symlink tracked source policy) and [`tools/validate_repo.py`](../../tools/validate_repo.py) on every commit and CI run, recognizing that automated scanning is a heuristic gate rather than formal proof of the absence of all secrets or IP.
+- `ColonyAutonomy.Core` compiles and tests in public CI against `.NET 10` BCL only, while `ColonyAutonomy.Game` compiles locally against the owner's legally purchased `RIMWORLD_DIR` (`LOCAL_REQUIRED`).
 
 ## Risks
 

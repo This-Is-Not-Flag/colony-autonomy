@@ -2,6 +2,7 @@
 
 - **Audit Date**: `2026-12-10`
 - **Verification Status**: `REMOTE_VERIFIED` (direct inspection of Port17 `LICENSE` and `host/licenses/*` at `26f3d5876eccc6f9ebf00a38dc9ed9f41ce2e3ac`, live retrieval of `https://rimworldgame.com/eula/` HTTP 200, and license verification of candidate reference repositories).
+- **Scope Disclaimer**: This document records an **evidence-based engineering risk interpretation and clean-room operational policy**, not formal legal advice or a guarantee of legal certainty. Under the RimWorld EULA, Ludeon Studios Inc. retains sole discretion to interpret what constitutes a permitted Mod and may revoke permission at any time.
 
 ---
 
@@ -12,7 +13,7 @@
 - **HTTP Verification**: Live `GET` on `2026-12-10` returned `HTTP 200 OK` (25,222 bytes HTML / 206 paragraphs plaintext).
 - **Document Effective Date**: *"Last updated: April 7, 2022"* (verified current authoritative EULA published by **Ludeon Studios Inc.**, governed by the laws of Ontario, Canada).
 
-### 1.2 Binding Legal Requirements Extracted from the EULA
+### 1.2 Key EULA Provisions and Engineering Risk Controls
 
 1. **Prohibition on Redistributing Any Part of RimWorld ("ONE KEY RULE")**:
    - Users may not *"Make or distribute (that includes giving away) copies of the Software or any part of the Software, to anyone else"* or *"Rip parts of our game out and distribute them"*.
@@ -34,7 +35,7 @@
      > Portions of the materials used to create this content/mod are trademarks and/or copyrighted works of Ludeon Studios Inc. All rights reserved by Ludeon. This content/mod is not official and is not endorsed by Ludeon.
    - Trademark rules for **Ludeon Marks** (`RimWorld`, `Ludeon`):
      - Spell `"RimWorld"` accurately (never `"rim world"`).
-     - Do **not** use `"RimWorld"` or `"Ludeon"` or any confusingly similar mark in the project title, domain name, or repository name. (**Verified compliant**: `"Colony Autonomy"` / `colony-autonomy` uses an independent identity.)
+     - Do **not** use `"RimWorld"` or `"Ludeon"` or any confusingly similar mark in the project title, domain name, or repository name. (**Engineering check**: `"Colony Autonomy"` / `colony-autonomy` uses an independent identity.)
      - Clearly present the project as unofficial community-created content, not endorsed by Ludeon Studios.
 
 5. **Irrevocable Derivative Licence to Ludeon & Revocability**:
@@ -45,7 +46,7 @@
 ## 2. Upstream (`Port17`) and Third-Party License Audit
 
 ### 2.1 Port17 License
-- **`[SOURCE-VERIFIED]`** `samilry/rimworld-android-port/LICENSE` is the standard **MIT License** (`Copyright (c) 2026 samilry`).
+- **`[SOURCE-INSPECTED]`** `samilry/rimworld-android-port/LICENSE` is the standard **MIT License** (`Copyright (c) 2026 samilry`).
 - **Scope Warning**: Port17's MIT license applies **only** to `samilry`'s original porting code (`PortHooks`, `PortMobile`, `PortSetup`, `PortWorkshop`, `host.c`, `glfw_android.c`, `vulkan_interpose.c`, build scripts, documentation). It grants **zero** rights to RimWorld, Waylith, DLCs, or Workshop mods.
 
 ### 2.2 Port17 Runtime & Build Dependency Licenses
@@ -66,28 +67,28 @@ Audited from `samilry/rimworld-android-port/host/licenses/NOTICE.txt` and 36 acc
 
 ## 3. Evaluation of MIT License for Original Colony Autonomy Code
 
-- **Compatibility Verdict**: **Compatible and Recommended (`ADR-0002`)**.
-- **Rationale**:
-  1. MIT is 100% compatible with Port17 (MIT), Harmony 3.0 (MIT), and .NET 10 BCL (MIT).
-  2. MIT satisfies RimWorld EULA's requirement that Mods be distributed free of charge and allows Ludeon's "Derivative Licence" clause without copyleft conflict (unlike GPL-3.0, which conflicts with proprietary linking and EULA sublicensing clauses).
-  3. Because Colony Autonomy distributes **source code and clean-room scripts/schemas only** in its public repository (and any future mod package contains only original MIT C# DLLs + XML/localization files + `LICENSE` + `THIRD_PARTY_NOTICES.md`), Apache-2.0 / FTL / LGPL-2.1 binary redistribution obligations inside Port17's own APK remain cleanly separated unless the owner locally builds a combined personal tester APK (which already bundles `host/licenses/*` via Port17's `host/build.sh`).
+- **Engineering Assessment**: **Recommended (`ADR-0002`)** based on open-source license compatibility and EULA policy alignment:
+  1. MIT aligns cleanly with Port17 (MIT), Harmony 3.0 (MIT), and `.NET 10` BCL (MIT).
+  2. MIT permits free-of-charge distribution and avoids copyleft sublicensing conflicts with proprietary linking and Ludeon's EULA Derivative Licence clause (unlike GPL-3.0).
+  3. Because Colony Autonomy distributes **original source code and clean-room scripts/schemas only** in its public repository (and any future mod package contains only original MIT C# assemblies + XML/localization files + `LICENSE` + `THIRD_PARTY_NOTICES.md`), Apache-2.0 / FTL / LGPL-2.1 binary redistribution obligations inside Port17's own APK remain separated unless the owner locally builds a personal tester APK (which bundles `host/licenses/*` via Port17's `host/build.sh`).
 
 ---
 
-## 4. Explicit Legal Boundaries and Open Licensing Watchpoints
+## 4. Explicit Clean-Room Boundaries and Ongoing Watchpoints
 
-While **no unresolved legal blocker prevents CA-001 public source publication**, the following two boundaries must remain permanently enforced across `CA-002` through `CA-014`:
+While **no unresolved licensing blocker was identified for CA-001 public clean-room source publication**, the following two boundaries must remain enforced across `CA-002` through `CA-014`:
 
-1. **L-BOUND-01 — No Public Binary APK / Mod-Pack Redistribution Bundling Proprietary or Unaudited Binaries**:
-   - Public GitHub releases must contain **only** original Colony Autonomy source/mod assemblies and legally redistributable MIT notices — never `Assembly-CSharp.dll`, `Waylith.dll`, `Brutal.*.dll`, publicized reference DLLs containing proprietary method bodies, or pre-staged `build/game` directories.
-   - Note on C# compilation references (`CA-005`+): If future public CI ever compiles `ColonyAutonomy.Game` against reference stubs, only **clean-room minimal API surface stubs** authored from scratch (or local-only compilation against the owner's `RIMWORLD_DIR`) may be used — **never** commit `Krafs.Publicizer` or `Refasmer` outputs generated from Ludeon's proprietary DLLs into the public Git repository without explicit legal clearance, as stripped metadata assemblies extracted from proprietary binaries sit in a copyright gray zone under the EULA's *"any part of the Software"* clause. (Notice that `ilyvion/colony-manager-redux` gitignores RimWorld core refs and runs local `.deps/generate_refs.sh`; we adopt an even cleaner rule: `ColonyAutonomy.Core` has **zero** game references and builds in public CI, while `ColonyAutonomy.Game` compiles locally against the owner's legally owned `RIMWORLD_DIR`!)
+1. **L-BOUND-01 — No Public Binary APK / Proprietary Reference Redistribution**:
+   - Public GitHub commits, CI artifacts, and releases must contain **only** original Colony Autonomy work and legally redistributable MIT notices — never `Assembly-CSharp.dll`, `Waylith.dll`, `Brutal.*.dll`, publicized reference DLLs derived from proprietary binaries, or pre-staged `build/game` directories.
+   - Note on C# compilation references (`CA-005`+): `ColonyAutonomy.Core` has **zero** game references and builds in public CI, while `ColonyAutonomy.Game` compiles locally against the owner's legally owned `RIMWORLD_DIR` (`LOCAL_REQUIRED`). Never commit `Krafs.Publicizer` or `Refasmer` outputs derived from Ludeon's proprietary DLLs into the public Git repository without explicit legal clearance.
 2. **L-BOUND-02 — Unofficial Port Status Under Ludeon EULA**:
-   - Under the RimWorld EULA, Ludeon reserves sole discretion over what constitutes a permitted Mod/Derivative Work and may revoke permission at any time. Maintaining zero proprietary file distribution, zero DRM circumvention, mandatory EULA disclaimers, free non-commercial distribution, and respectful trademark usage aligns Colony Autonomy with Port17 and standard RimWorld modding norms.
+   - Under the RimWorld EULA, Ludeon reserves sole discretion over what constitutes a permitted Mod/Derivative Work and may revoke permission at any time. Maintaining zero proprietary file distribution, zero DRM circumvention, mandatory EULA disclaimers, free non-commercial distribution, and independent project branding mitigates avoidable risk.
 
 ---
 
-## 5. Pre-Push Verification Controls Implemented in CA-001
+## 5. Pre-Push Verification Controls and Scanner Limitations (`CA-001` / `CA-001-R1`)
 
-1. **`.gitignore`**: Blocks `*.apk`, `*.dll`, `*.so`, `*.exe`, `*.rws`, `Assets.zip`, `*.keystore`, `*.pem`, `.env*`, and raw diagnostic dumps.
-2. **[`tools/scan_restricted.py`](../../tools/scan_restricted.py)**: Automated scanner checking tracked files, working tree, and full Git commit history (`--scan-git-history`) for prohibited binary extensions, RimWorld proprietary filenames, decompiler headers (`JetBrains decompiler`, `ILSpy`), private keys, tokens, and personal email leaks.
+1. **`.gitignore`**: Blocks `*.apk`, `*.dll`, `*.so`, `*.exe`, `*.rws`, `Assets.zip`, `*.keystore`, `*.pem`, `.env*`, build directories, and raw diagnostic dumps.
+2. **[`tools/scan_restricted.py`](../../tools/scan_restricted.py)**: Fail-closed policy and pattern scanner checking the working tree, null-delimited Git index (`git ls-files -z --stage`, including files force-tracked under ignored cache directories), and full Git commit history (`--scan-git-history` via `git ls-tree -r -z`) for prohibited proprietary filenames/extensions, generated build/archive binaries, PE/ELF/Mach-O/DEX/ZIP/gzip/zstd/xz/7z/bzip2/RAR/tar/SQLite/Unity magic signatures, non-UTF-8 or NUL-byte binary payloads, symlinks/gitlinks, decompiler headers (`JetBrains decompiler`, `ILSpy`, `dnSpy`), private keys, and high-confidence credential tokens (redacting matched values).
+   - *Explicit limitation*: `scan_restricted.py` is a deterministic heuristic and UTF-8 text-only policy gate, **not** formal proof of the absence of all secrets, obfuscated credentials, personal identifiers, or third-party intellectual property.
 3. **[`tools/validate_repo.py`](../../tools/validate_repo.py)**: Automated check verifying `LICENSE` (MIT) and verbatim Ludeon EULA disclaimer presence in `README.md` and `THIRD_PARTY_NOTICES.md`.

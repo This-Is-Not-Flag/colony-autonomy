@@ -1,19 +1,32 @@
 {
-  "schema_version": "1.0.0",
+  "schema_version": "1.1.0",
   "report_id": "synthetic-100pawn-controlled-template-v1",
   "generated_at_utc": "2026-12-10T17:30:00Z",
   "benchmark_class": "controlled_overhead",
   "verification_status": "NOT_TESTED",
   "is_synthetic_fixture": true,
   "metadata": {
+    "execution_environment": {
+      "platform_kind": "synthetic_host",
+      "host_os": "synthetic",
+      "cpu_arch": "x86_64"
+    },
     "device": {
-      "model": "SYNTHETIC_SCHEMA_TEMPLATE_NOT_EXECUTED",
-      "soc": "arm64-template-placeholder",
+      "model": "SYNTHETIC_UNEXECUTED_SCHEMA_TEMPLATE",
+      "soc": "synthetic-template-placeholder",
       "ram_mib": 12288,
-      "android_version": "15",
-      "gpu_model": "Vulkan-1.3-Template",
-      "gpu_driver_version": "template-0.0",
-      "device_alias_redacted": "device-000000"
+      "android_version": null,
+      "gpu_model": null,
+      "gpu_driver_version": null,
+      "vulkan_api_version": null,
+      "device_alias_redacted": "synthetic-host"
+    },
+    "build_artifact": {
+      "artifact_kind": "synthetic_fixture",
+      "build_configuration": "NotApplicable",
+      "package_id": null,
+      "artifact_sha256": null,
+      "modprep_rules_version": null
     },
     "software": {
       "rimworld_version": "1.7.4998",
@@ -41,98 +54,122 @@
       "pawn_count": 100,
       "animal_count": 25,
       "map_size": "250x250",
-      "save_id_hash": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "save_id_hash": "synthetic-seed-100pawn-lategame-template",
       "simulation_speed": "3x",
       "target_fps_cap": 60,
       "port17_schedule_mode": "default",
       "ca_performance_profile": "balanced",
       "ca_autonomy_mode": "observer",
-      "ca_strategic_profile": "CA-G08"
+      "ca_strategic_profile": "CA-G08",
+      "graphics_settings": {
+        "render_resolution_px": "2400x1080",
+        "ui_scale": 1.25,
+        "plant_wind_sway": false,
+        "texture_compression_astc": true,
+        "camera_zoom_tier": "middle"
+      }
+    },
+    "measurement_sources": {
+      "frame_timing_source": "not_measured",
+      "tps_source": "not_measured",
+      "memory_source": "not_measured",
+      "thermal_power_source": "not_measured"
     },
     "protocol": {
-      "thermal_start_celsius": 32.0,
-      "thermal_start_status": 0,
+      "thermal_start_celsius": null,
+      "thermal_start_status": null,
       "warmup_seconds": 30.0,
       "measurement_seconds": 120.0,
       "repeat_index": 1,
       "repeat_count": 3,
-      "adb_connection_mode": "wifi_unplugged",
+      "aggregation_method": "interleaved_abab_median_iqr",
+      "adb_connection_mode": "not_applicable",
       "tool_versions": {
-        "collector": "ca-device-lab-spec/0.1.0-template",
-        "validator": "ca-validate-benchmarks/1.0.0",
-        "adb": "35.0.2-template",
+        "collector": "ca-device-lab-spec/0.2.0-template",
+        "validator": "ca-validate-benchmarks/1.1.0",
+        "adb": null,
         "perfetto": null,
         "simpleperf": null
       }
+    },
+    "evidence_provenance": {
+      "collector_execution_host": "remote_agent_vm",
+      "raw_log_bundle_sha256": null,
+      "port17_perf_samples_captured": 0
     }
   },
+  "comparison": null,
   "metrics": {
-    "avg_fps": 55.0,
+    "avg_fps": null,
     "frame_time_ms": {
-      "p50": 17.2,
-      "p95": 21.8,
-      "p99": 28.4,
-      "max": 41.0,
-      "spike_count_over_33ms": 3,
-      "spike_count_over_50ms": 0
+      "p50": null,
+      "p95": null,
+      "p99": null,
+      "max": null,
+      "spike_count_over_33ms": null,
+      "spike_count_over_50ms": null
     },
-    "actual_tps": 348.0,
+    "actual_tps": null,
     "target_tps": 360.0,
     "tick_duration_ms": {
-      "mean": 1.95,
-      "p95": 2.45,
-      "p99": 3.1
+      "mean": null,
+      "p95": null,
+      "p99": null
     },
     "cpu_usage_pct": {
-      "process": 145.0,
-      "main_thread": 93.0,
-      "render_thread": 32.0
+      "process": null,
+      "main_thread": null,
+      "render_thread": null
     },
     "gpu_usage_pct": null,
     "memory_mib": {
-      "android_pss": 2340.0,
-      "process_rss": 2410.0,
-      "managed_heap": 312.0,
-      "native_heap": 640.0,
-      "gpu_allocated": 1180.0,
-      "steady_state_ai_delta": 18.5
+      "android_pss": null,
+      "process_rss": null,
+      "managed_heap": null,
+      "native_heap": null,
+      "gpu_allocated": null,
+      "steady_state_ai_delta": null
     },
     "gc": {
-      "allocation_rate_mib_per_s": 19.4,
-      "gen0_count": 72,
-      "gen1_count": 6,
-      "gen2_count": 0,
-      "total_pause_ms": 520.0,
-      "max_pause_ms": 12.4
+      "allocation_rate_mib_per_s": null,
+      "gen0_count": null,
+      "gen1_count": null,
+      "gen2_count": null,
+      "total_pause_ms": null,
+      "max_pause_ms": null
     },
     "thermal_and_power": {
-      "end_thermal_status": 1,
-      "start_temp_celsius": 32.0,
-      "peak_temp_celsius": 38.5,
-      "battery_drain_mah": 145.0,
-      "avg_power_mw": 4200.0
+      "end_thermal_status": null,
+      "start_temp_celsius": null,
+      "peak_temp_celsius": null,
+      "battery_drain_mah": null,
+      "avg_power_mw": null
     },
     "lifecycle_durations_ms": {
-      "startup": 17200.0,
-      "def_and_mod_load": 11400.0,
-      "save_write": 640.0,
-      "save_load": 4850.0
+      "startup": null,
+      "def_and_mod_load": null,
+      "save_write": null,
+      "save_load": null
     },
     "stability": {
-      "crash_count": 0,
-      "anr_count": 0
+      "crash_count": null,
+      "anr_count": null,
+      "save_corruption_count": null,
+      "save_roundtrip_verified": null
     },
     "ai_budget": {
-      "mean_tick_overhead_us": 74.0,
-      "max_tick_overhead_us": 240.0,
-      "tps_regression_pct": 3.1
+      "mean_tick_overhead_us": null,
+      "p99_tick_overhead_us": null,
+      "max_tick_overhead_us": null,
+      "max_frame_cumulative_ai_us": null,
+      "tps_regression_pct": null
     }
   },
   "variance_and_limitations": {
     "redaction_applied": true,
     "unmeasured_metrics_reasons": [
-      "SYNTHETIC TEMPLATE ONLY (NOT_TESTED): Illustrates full metric population for CA Device Lab output parser tests; GPU busy sysfs marked null to exercise kernel-restricted counter handling."
+      "UNEXECUTED TEMPLATE FIXTURE (NOT_TESTED): All runtime, stability, save-integrity, and comparative metrics are explicitly null (not coerced to zero) so provisional target evaluation fails closed as NOT_MEASURED."
     ],
-    "notes": "Synthetic schema fixture ONLY (is_synthetic_fixture=true, verification_status=NOT_TESTED). Must never be cited as physical Android evidence."
+    "notes": "Unexecuted 100-pawn controlled-overhead schema v1.1.0 fixture verifying explicit NOT_MEASURED fail-closed gate behavior when measurements are absent."
   }
 }

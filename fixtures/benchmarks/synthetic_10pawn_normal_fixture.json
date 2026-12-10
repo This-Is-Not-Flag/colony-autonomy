@@ -1,19 +1,32 @@
 {
-  "schema_version": "1.0.0",
+  "schema_version": "1.1.0",
   "report_id": "synthetic-10pawn-normal-fixture-v1",
   "generated_at_utc": "2026-12-10T17:30:00Z",
   "benchmark_class": "synthetic_algorithm",
   "verification_status": "REMOTE_VERIFIED",
   "is_synthetic_fixture": true,
   "metadata": {
+    "execution_environment": {
+      "platform_kind": "synthetic_host",
+      "host_os": "synthetic",
+      "cpu_arch": "x86_64"
+    },
     "device": {
       "model": "Synthetic Headless Validator Host (NOT Android Hardware)",
       "soc": "x86_64-synthetic-fixture",
       "ram_mib": 7958,
-      "android_version": "NOT_APPLICABLE",
-      "gpu_model": "NOT_APPLICABLE",
-      "gpu_driver_version": "NOT_APPLICABLE",
+      "android_version": null,
+      "gpu_model": null,
+      "gpu_driver_version": null,
+      "vulkan_api_version": null,
       "device_alias_redacted": "synthetic-host"
+    },
+    "build_artifact": {
+      "artifact_kind": "synthetic_fixture",
+      "build_configuration": "NotApplicable",
+      "package_id": null,
+      "artifact_sha256": null,
+      "modprep_rules_version": null
     },
     "software": {
       "rimworld_version": "1.7.4998-mock-contract",
@@ -40,7 +53,20 @@
       "port17_schedule_mode": "not_applicable",
       "ca_performance_profile": "balanced",
       "ca_autonomy_mode": "observer",
-      "ca_strategic_profile": "CA-G01"
+      "ca_strategic_profile": "CA-G01",
+      "graphics_settings": {
+        "render_resolution_px": null,
+        "ui_scale": null,
+        "plant_wind_sway": null,
+        "texture_compression_astc": null,
+        "camera_zoom_tier": null
+      }
+    },
+    "measurement_sources": {
+      "frame_timing_source": "not_measured",
+      "tps_source": "synthetic_harness_clock",
+      "memory_source": "proc_status_and_gc",
+      "thermal_power_source": "not_measured"
     },
     "protocol": {
       "thermal_start_celsius": null,
@@ -49,14 +75,43 @@
       "measurement_seconds": 30.0,
       "repeat_index": 1,
       "repeat_count": 3,
+      "aggregation_method": "interleaved_abab_median_iqr",
       "adb_connection_mode": "not_applicable",
       "tool_versions": {
-        "collector": "ca-synthetic-fixture-generator/0.1.0",
-        "validator": "ca-validate-benchmarks/1.0.0",
+        "collector": "ca-synthetic-fixture-generator/0.2.0",
+        "validator": "ca-validate-benchmarks/1.1.0",
         "adb": null,
         "perfetto": null,
         "simpleperf": null
       }
+    },
+    "evidence_provenance": {
+      "collector_execution_host": "remote_agent_vm",
+      "raw_log_bundle_sha256": null,
+      "port17_perf_samples_captured": 0
+    }
+  },
+  "comparison": {
+    "comparison_role": "candidate_vs_baseline",
+    "baseline_report_id": "synthetic-10pawn-classic-baseline-v1",
+    "baseline_ca_commit": "NONE_CLASSIC_BASELINE",
+    "baseline_upstream_commit": "26f3d5876eccc6f9ebf00a38dc9ed9f41ce2e3ac",
+    "baseline_artifact_sha256": null,
+    "baseline_build_configuration": "NotApplicable",
+    "baseline_autonomy_mode": "classic",
+    "workload_identity_matched": true,
+    "baseline_scenario_id": "syn-10pawn-normal-01",
+    "baseline_save_id_hash": "synthetic-seed-10pawn-normal",
+    "baseline_simulation_speed": "3x",
+    "baseline_target_fps_cap": 60,
+    "baseline_port17_schedule_mode": "not_applicable",
+    "pairing_method": "synthetic_deterministic_pair",
+    "paired_repeat_count": 3,
+    "aggregation_statistic": "median",
+    "memory_comparison_metric": "process_rss",
+    "baseline_measurements": {
+      "actual_tps": 360.0,
+      "memory_steady_state_mib": 44.4
     }
   },
   "metrics": {
@@ -108,24 +163,28 @@
     "lifecycle_durations_ms": {
       "startup": null,
       "def_and_mod_load": null,
-      "save_write": 2.4,
-      "save_load": 3.1
+      "save_write": null,
+      "save_load": null
     },
     "stability": {
       "crash_count": 0,
-      "anr_count": 0
+      "anr_count": null,
+      "save_corruption_count": null,
+      "save_roundtrip_verified": null
     },
     "ai_budget": {
       "mean_tick_overhead_us": 42.0,
+      "p99_tick_overhead_us": 128.0,
       "max_tick_overhead_us": 185.0,
+      "max_frame_cumulative_ai_us": 390.0,
       "tps_regression_pct": 0.0
     }
   },
   "variance_and_limitations": {
     "redaction_applied": true,
     "unmeasured_metrics_reasons": [
-      "SYNTHETIC FIXTURE ONLY: No RimWorld engine, Vulkan renderer, or physical Android hardware was executed. Frame-time, GPU, PSS, and thermal counters are null by design."
+      "SYNTHETIC FIXTURE ONLY: No RimWorld engine, Vulkan renderer, save serializer, or physical Android hardware was executed. Frame-time, GPU, PSS, ANR, save integrity, and thermal counters are explicitly null and disqualifying for Android hardware claims."
     ],
-    "notes": "Synthetic validation fixture verifying schema compliance and budget validator logic for a 10-pawn CA-G01 Survival snapshot."
+    "notes": "Synthetic paired validation fixture verifying schema v1.1.0 compliance, paired delta calculation, and non-Android disqualification (qualifies_android_performance=false)."
   }
 }
