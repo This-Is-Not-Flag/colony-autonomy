@@ -1,0 +1,44 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <!-- Targets RimWorld 1.7 / Port17 .NET 10 runtime; builds strictly against local owner-supplied RIMWORLD_DIR. -->
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>ColonyAutonomy.SmokeTest</AssemblyName>
+    <RootNamespace>ColonyAutonomy.SmokeTest</RootNamespace>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <Deterministic>true</Deterministic>
+    <DebugType>portable</DebugType>
+    <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
+    <Version>0.1.0</Version>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>
+    <!-- Never output compiled assemblies into tracked repository folders; default to gitignored bin/. -->
+    <OutputPath Condition="'$(SmokeModOutputDir)' != ''">$(SmokeModOutputDir)</OutputPath>
+    <OutputPath Condition="'$(SmokeModOutputDir)' == ''">bin\$(Configuration)\</OutputPath>
+  </PropertyGroup>
+
+  <PropertyGroup>
+    <RimWorldDir Condition="'$(RimWorldDir)' == ''">$(RIMWORLD_DIR)</RimWorldDir>
+  </PropertyGroup>
+
+  <Target Name="VerifyRimWorldDir" BeforeTargets="ResolveAssemblyReferences">
+    <Error
+      Condition="'$(RimWorldDir)' == '' or !Exists('$(RimWorldDir)\Assembly-CSharp.dll')"
+      Text="LOCAL_REQUIRED: Set -p:RimWorldDir=&lt;path&gt; or RIMWORLD_DIR pointing to your legally owned RimWorld 1.7 installation containing Assembly-CSharp.dll. Proprietary DLLs are never distributed in this repository." />
+  </Target>
+
+  <ItemGroup>
+    <Reference Include="Assembly-CSharp">
+      <HintPath>$(RimWorldDir)\Assembly-CSharp.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityStubs" Condition="Exists('$(RimWorldDir)\UnityStubs.dll')">
+      <HintPath>$(RimWorldDir)\UnityStubs.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Waylith.UnityCompat" Condition="Exists('$(RimWorldDir)\Waylith.UnityCompat.dll')">
+      <HintPath>$(RimWorldDir)\Waylith.UnityCompat.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+</Project>
