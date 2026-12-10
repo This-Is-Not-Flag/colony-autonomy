@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security & Clean-Room Compliance Policy
+    url: https://github.com/This-Is-Not-Flag/colony-autonomy/blob/main/SECURITY.md
+    about: Read SECURITY.md before reporting secrets, restricted-content leaks, or vulnerabilities (never attach proprietary RimWorld files or private dumps).

@@ -1,0 +1,210 @@
+{
+  "schema_version": "1.1.0",
+  "report_id": "synthetic-10pawn-normal-fixture-v1",
+  "generated_at_utc": "2026-12-10T17:30:00Z",
+  "benchmark_class": "synthetic_algorithm",
+  "verification_status": "REMOTE_VERIFIED",
+  "is_synthetic_fixture": true,
+  "metadata": {
+    "execution_environment": {
+      "platform_kind": "synthetic_host",
+      "host_os": "synthetic",
+      "cpu_arch": "x86_64"
+    },
+    "device": {
+      "model": "Synthetic Headless Validator Host (NOT Android Hardware)",
+      "soc": "x86_64-synthetic-fixture",
+      "ram_mib": 7958,
+      "android_version": null,
+      "gpu_model": null,
+      "gpu_driver_version": null,
+      "vulkan_api_version": null,
+      "device_alias_redacted": "synthetic-host"
+    },
+    "build_artifact": {
+      "artifact_kind": "synthetic_fixture",
+      "build_configuration": "NotApplicable",
+      "package_id": null,
+      "artifact_sha256": null,
+      "modprep_rules_version": null
+    },
+    "software": {
+      "rimworld_version": "1.7.4998-mock-contract",
+      "upstream_repo": "https://github.com/samilry/rimworld-android-port",
+      "upstream_commit": "26f3d5876eccc6f9ebf00a38dc9ed9f41ce2e3ac",
+      "ca_commit": "UNCOMMITTED_FIXTURE",
+      "dotnet_runtime_version": "10.0.15",
+      "active_dlcs": [],
+      "active_mods": [
+        "thisisnotflag.colonyautonomy.synthetic"
+      ],
+      "mod_count": 1
+    },
+    "workload": {
+      "scenario_id": "syn-10pawn-normal-01",
+      "scenario_category": "normal_operation",
+      "population_tier": 10,
+      "pawn_count": 10,
+      "animal_count": 4,
+      "map_size": "250x250",
+      "save_id_hash": "synthetic-seed-10pawn-normal",
+      "simulation_speed": "3x",
+      "target_fps_cap": 60,
+      "port17_schedule_mode": "not_applicable",
+      "ca_performance_profile": "balanced",
+      "ca_autonomy_mode": "observer",
+      "ca_strategic_profile": "CA-G01",
+      "graphics_settings": {
+        "render_resolution_px": null,
+        "ui_scale": null,
+        "plant_wind_sway": null,
+        "texture_compression_astc": null,
+        "camera_zoom_tier": null
+      }
+    },
+    "measurement_sources": {
+      "frame_timing_source": "not_measured",
+      "tps_source": "synthetic_harness_clock",
+      "memory_source": "proc_status_and_gc",
+      "thermal_power_source": "not_measured"
+    },
+    "protocol": {
+      "thermal_start_celsius": null,
+      "thermal_start_status": null,
+      "warmup_seconds": 5.0,
+      "measurement_seconds": 30.0,
+      "repeat_index": 1,
+      "repeat_count": 3,
+      "aggregation_method": "interleaved_abab_median_iqr",
+      "adb_connection_mode": "not_applicable",
+      "tool_versions": {
+        "collector": "ca-synthetic-fixture-generator/0.2.0",
+        "validator": "ca-validate-benchmarks/1.1.0",
+        "adb": null,
+        "perfetto": null,
+        "simpleperf": null
+      }
+    },
+    "evidence_provenance": {
+      "collector_execution_host": "remote_agent_vm",
+      "raw_log_bundle_sha256": null,
+      "port17_perf_samples_captured": 0
+    }
+  },
+  "comparison": {
+    "comparison_role": "candidate_vs_baseline",
+    "allowed_difference_scope": "autonomy_mode_toggle_same_mods",
+    "baseline_report_id": "synthetic-10pawn-classic-baseline-v1",
+    "baseline_verification_status": "REMOTE_VERIFIED",
+    "baseline_is_synthetic_fixture": true,
+    "baseline_device_alias_redacted": "synthetic-host",
+    "baseline_gpu_driver_version": null,
+    "baseline_ca_commit": "NONE_CLASSIC_BASELINE",
+    "baseline_upstream_commit": "26f3d5876eccc6f9ebf00a38dc9ed9f41ce2e3ac",
+    "baseline_artifact_sha256": null,
+    "baseline_build_configuration": "NotApplicable",
+    "baseline_rimworld_version": "1.7.4998-mock-contract",
+    "baseline_dotnet_runtime_version": "10.0.15",
+    "baseline_active_dlcs": [],
+    "baseline_active_mods": [
+      "thisisnotflag.colonyautonomy.synthetic"
+    ],
+    "baseline_autonomy_mode": "classic",
+    "workload_identity_matched": true,
+    "baseline_scenario_id": "syn-10pawn-normal-01",
+    "baseline_save_id_hash": "synthetic-seed-10pawn-normal",
+    "baseline_simulation_speed": "3x",
+    "baseline_target_fps_cap": 60,
+    "baseline_port17_schedule_mode": "not_applicable",
+    "baseline_graphics_settings": {
+      "render_resolution_px": null,
+      "ui_scale": null,
+      "plant_wind_sway": null,
+      "texture_compression_astc": null,
+      "camera_zoom_tier": null
+    },
+    "baseline_thermal_start_celsius": null,
+    "baseline_measurement_seconds": 30.0,
+    "pairing_method": "synthetic_deterministic_pair",
+    "paired_repeat_count": 3,
+    "aggregation_statistic": "median",
+    "memory_comparison_metric": "process_rss",
+    "baseline_measurements": {
+      "actual_tps": 360.0,
+      "memory_steady_state_mib": 44.4
+    }
+  },
+  "metrics": {
+    "avg_fps": null,
+    "frame_time_ms": {
+      "p50": null,
+      "p95": null,
+      "p99": null,
+      "max": null,
+      "spike_count_over_33ms": null,
+      "spike_count_over_50ms": null
+    },
+    "actual_tps": 360.0,
+    "target_tps": 360.0,
+    "tick_duration_ms": {
+      "mean": 0.042,
+      "p95": 0.085,
+      "p99": 0.128
+    },
+    "cpu_usage_pct": {
+      "process": 14.2,
+      "main_thread": 14.0,
+      "render_thread": null
+    },
+    "gpu_usage_pct": null,
+    "memory_mib": {
+      "android_pss": null,
+      "process_rss": 48.5,
+      "managed_heap": 6.2,
+      "native_heap": null,
+      "gpu_allocated": null,
+      "steady_state_ai_delta": 4.1
+    },
+    "gc": {
+      "allocation_rate_mib_per_s": 0.02,
+      "gen0_count": 1,
+      "gen1_count": 0,
+      "gen2_count": 0,
+      "total_pause_ms": 0.6,
+      "max_pause_ms": 0.6
+    },
+    "thermal_and_power": {
+      "end_thermal_status": null,
+      "start_temp_celsius": null,
+      "peak_temp_celsius": null,
+      "battery_drain_mah": null,
+      "avg_power_mw": null
+    },
+    "lifecycle_durations_ms": {
+      "startup": null,
+      "def_and_mod_load": null,
+      "save_write": null,
+      "save_load": null
+    },
+    "stability": {
+      "crash_count": 0,
+      "anr_count": null,
+      "save_corruption_count": null,
+      "save_roundtrip_verified": null
+    },
+    "ai_budget": {
+      "mean_tick_overhead_us": 42.0,
+      "p99_tick_overhead_us": 128.0,
+      "max_tick_overhead_us": 185.0,
+      "max_frame_cumulative_ai_us": 390.0,
+      "tps_regression_pct": 0.0
+    }
+  },
+  "variance_and_limitations": {
+    "redaction_applied": true,
+    "unmeasured_metrics_reasons": [
+      "SYNTHETIC FIXTURE ONLY: No RimWorld engine, Vulkan renderer, save serializer, or physical Android hardware was executed. Frame-time, GPU, PSS, ANR, save integrity, and thermal counters are explicitly null and disqualifying for Android hardware claims."
+    ],
+    "notes": "Synthetic paired validation fixture verifying schema v1.1.0 compliance, paired delta calculation, and non-Android disqualification (qualifies_android_performance=false)."
+  }
+}

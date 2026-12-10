@@ -1,0 +1,37 @@
+name: Performance Observation or Regression
+description: Report a measured FPS, TPS, memory, GC, or thermal issue with reproducible metadata.
+title: ""
+labels: ["performance"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Naming, Redaction & Clean-Room Rule**: Use a descriptive English issue title (e.g., `Reduce frame-time spikes during 50-pawn construction bursts`). Only share public-safe benchmark JSON summaries (`redaction_applied: true`). Never upload raw `memdump-*.txt`, tombstones, `.rws` saves, or proprietary game files.
+  - type: input
+    id: environment
+    attributes:
+      label: Device & SoC / Environment
+      placeholder: "e.g., Snapdragon 8 Gen 2, 12 GiB RAM, Android 15 (or Remote Synthetic)"
+    validations:
+      required: true
+  - type: input
+    id: revisions
+    attributes:
+      label: Revisions (RimWorld, Port17 SHA, Colony Autonomy SHA)
+      placeholder: "RimWorld 1.7.4998 | Port17 26f3d58 | CA <commit>"
+    validations:
+      required: true
+  - type: textarea
+    id: workload
+    attributes:
+      label: Workload & Scenario Conditions
+      description: Pawn count, animal count, map size, active DLCs/mods, game speed, FPS cap, Port17 schedule mode, thermal start temp.
+    validations:
+      required: true
+  - type: textarea
+    id: measurements
+    attributes:
+      label: Baseline vs. Observed Metrics
+      description: Include TPS, FPS, frame-time p50/p95/p99, PSS/managed heap MiB, GC pauses, and variance across repeats.
+    validations:
+      required: true
