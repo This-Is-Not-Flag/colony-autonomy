@@ -1,4 +1,4 @@
-# Reproducible Benchmark and Measurement Protocol (`CA-001` / `CA-001-R1`)
+# Reproducible Benchmark and Measurement Protocol (`CA-001` / `CA-001-R1` / `CA-001-R2`)
 
 - **Schema Reference**: [`schemas/benchmark-report.schema.json`](../../schemas/benchmark-report.schema.json) (`v1.1.0`, constrained JSON Schema Draft 2020-12 keyword subset)
 - **Validator Tool**: [`tools/validate_benchmarks.py`](../../tools/validate_benchmarks.py) & [`tools/schema_validator.py`](../../tools/schema_validator.py)
@@ -10,8 +10,9 @@
 
 Every benchmark report JSON MUST explicitly declare its `metadata.execution_environment.platform_kind` (`synthetic_host`, `local_pc_rimworld`, or `physical_android_arm64`), `benchmark_class`, and `verification_status`.
 
-- **Fail-Closed Android Qualification Rule**: Synthetic (`synthetic_host`), desktop (`local_pc_rimworld`), unverified (`NOT_TESTED` / `LOCAL_REQUIRED`), unpaired, or incomplete (`null`) measurements **never** qualify real Android performance (`qualifies_android_performance == false`).
-- **Scope of Schema Consistency Checks**: `tools/schema_validator.py` enforces strict RFC 8259 JSON parsing (rejecting `NaN`/`Infinity`), cross-field consistency between platform/device/build/provenance fields, and mathematical recalculation of paired deltas. Self-reported JSON flags (`redaction_applied`, `benchmark_class`) are internal consistency checks backed by local private log bundle SHA-256 provenance (`raw_log_bundle_sha256`), **not** standalone cryptographic hardware attestation.
+- **Fail-Closed Android Qualification Rule**: Synthetic (`synthetic_host`), desktop (`local_pc_rimworld`), unverified (`NOT_TESTED` / `LOCAL_REQUIRED`), invalid, unpaired, or incomplete (`null`) measurements **never** qualify real Android performance (`qualifies_android_performance == false`). Furthermore, an embedded `comparison` summary alone **never** grants `qualifies_android_performance` (`android_qualification_status == "NOT_MEASURED"` unless `>= 3` distinct validated physical Android paired trial report artifacts are evaluated).
+- **Provisional AI-Overhead Scope vs. Full Release Qualification**: The four automated target gates in `evaluate_provisional_targets` (`tps_regression_gate`, `memory_delta_gate`, `stability_gate`, `save_integrity_gate`) are explicitly scoped to `provisional_ai_overhead_and_basic_stability_only` (`CA-001` Section 11.1). They do **not** constitute full 30/60 FPS frame-pacing, thermal endurance, or battery release qualification (`CA-002`/`CA-011`/`CA-012`), and constructed physical-looking dictionaries in unit tests exercise validator logic only — never real hardware evidence.
+- **Scope of Schema Consistency Checks**: `tools/schema_validator.py` enforces strict RFC 8259 JSON parsing (rejecting `NaN`/`Infinity`), cross-field consistency between platform/device/build/provenance fields, full baseline/candidate comparability, and mathematical recalculation of paired deltas. Self-reported JSON flags (`redaction_applied`, `benchmark_class`) are internal consistency checks backed by local private log bundle SHA-256 provenance (`raw_log_bundle_sha256`), **not** standalone cryptographic hardware attestation.
 
 | Benchmark Class | Permitted `platform_kind` | Storyteller / Randomness | Primary Question Answered | Valid Statuses |
 | :--- | :--- | :--- | :--- | :--- |
@@ -46,7 +47,7 @@ All metrics required by CA-001 Section 12 were mapped against `[SOURCE-INSPECTED
 
 ---
 
-## 3. Mandatory Benchmark Metadata & Paired Comparison Provenance (`v1.1.0`)
+## 3. Mandatory Benchmark Metadata & Paired Comparability Contract (`v1.1.0`)
 
 Every valid benchmark report JSON MUST record:
 
@@ -54,9 +55,13 @@ Every valid benchmark report JSON MUST record:
 2. **Build Artifact & Software**: `artifact_kind`, `build_configuration` (`Debug` | `Release` | `NotApplicable`), `package_id`, `artifact_sha256`, `modprep_rules_version`, `rimworld_version`, `upstream_repo`, `upstream_commit` (`40-hex`), `ca_commit` (`40-hex`), `dotnet_runtime_version`, `active_dlcs`, `active_mods`, `mod_count`.
 3. **Workload & Graphics Settings**: `scenario_id`, `scenario_category`, `population_tier` (`3, 10, 30, 50, 100, 200`), `pawn_count`, `animal_count`, `map_size`, `save_id_hash`, `simulation_speed` (`paused`, `1x`, `2x`, `3x`, `4x`), `target_fps_cap`, `port17_schedule_mode`, `ca_performance_profile`, `ca_autonomy_mode`, `ca_strategic_profile`, and `graphics_settings` (`render_resolution_px`, `ui_scale`, `plant_wind_sway`, `texture_compression_astc`, `camera_zoom_tier`).
 4. **Measurement Sources, Protocol & Local Provenance**: `measurement_sources` (`frame_timing_source`, `tps_source`, `memory_source`, `thermal_power_source`), `thermal_start_celsius`, `thermal_start_status`, `warmup_seconds`, `measurement_seconds`, `repeat_index`, `repeat_count`, `aggregation_method`, `adb_connection_mode`, `tool_versions`, and `evidence_provenance` (`collector_execution_host`, `raw_log_bundle_sha256`, `port17_perf_samples_captured`).
-5. **Paired Baseline/Candidate Comparison (`comparison`)**:
+5. **Paired Baseline/Candidate Comparability (`comparison`)**:
    - Standalone/unpaired runs set `"comparison": null` (and must leave `tps_regression_pct` and `steady_state_ai_delta` as `null`, evaluating to `NOT_MEASURED` or `NOT_APPLICABLE`).
-   - Comparative runs (`comparison_role: "candidate_vs_baseline"`) record `baseline_report_id`, `baseline_ca_commit`, `baseline_upstream_commit`, `baseline_artifact_sha256`, `baseline_build_configuration`, `baseline_autonomy_mode`, matched workload identity (`scenario_id`, `save_id_hash`, `simulation_speed`, `target_fps_cap`, `port17_schedule_mode`), `pairing_method`, `paired_repeat_count`, `aggregation_statistic`, `memory_comparison_metric` (`android_pss` required on physical Android), and raw `baseline_measurements` (`actual_tps`, `memory_steady_state_mib`).
+   - **Mandatory Identical Controlled Settings**: Baseline and candidate reports (both in separate-report evaluation and in embedded `comparison` fields) MUST match across `platform_kind`/`host_os`/`cpu_arch`, full `device` identity (`model`, `soc`, `ram_mib`, `android_version`, `gpu_model`, `gpu_driver_version`, `vulkan_api_version`, `device_alias_redacted`), `build_configuration`/`package_id`/`modprep_rules_version`, `rimworld_version`, `upstream_commit`, `dotnet_runtime_version`, `active_dlcs`, `scenario_id`/`scenario_category`/`population_tier`/`pawn_count`/`animal_count`/`map_size`/`save_id_hash`, `simulation_speed`, `target_fps_cap`, `port17_schedule_mode`, `ca_performance_profile`, full `graphics_settings`, `measurement_sources`, `warmup_seconds`/`measurement_seconds`/`adb_connection_mode`, `is_synthetic_fixture` parity, verified baseline provenance (`LOCAL_VERIFIED` baseline required for `LOCAL_VERIFIED` candidate, distinct `raw_log_bundle_sha256`, `0` baseline crashes/ANRs/save corruptions), and thermal start within **`<= 2.0 °C`** drift (and **`<= 34.0 °C`** on physical Android).
+   - **Explicitly Permitted Intended Differences (`allowed_difference_scope`)**:
+     - `autonomy_mode_toggle_same_mods`: Identical `active_mods`; baseline runs `ca_autonomy_mode: "classic"` while candidate runs `"assisted"` / `"observer"` / `"experimenter"`.
+     - `ca_revision_ab_same_mods`: Identical `active_mods`, `ca_autonomy_mode`, and `ca_strategic_profile` across two `ca_commit` revisions (`artifact_sha256` differs).
+     - `ca_mod_enablement_delta`: Baseline runs `"classic"` without `thisisnotflag.colonyautonomy` in `active_mods`; candidate adds solely `thisisnotflag.colonyautonomy` in identical mod order.
    - `tools/schema_validator.py` **recalculates** `tps_regression_pct = ((baseline_tps - candidate_tps) / baseline_tps) * 100` and `memory_delta = candidate_mem - baseline_mem` directly from paired measurements, rejecting zero-denominator baselines or mismatched submitted percentages.
 
 ---
@@ -86,15 +91,19 @@ Every valid benchmark report JSON MUST record:
 
 ## 5. Controlled Execution Protocol and Fail-Closed Gate Semantics
 
-1. **Thermal Precondition**: Device battery/skin temperature must start within **`<= 34.0 °C`** (`thermal_start_status == 0` / `NONE`), screen brightness fixed, and background apps closed.
+1. **Thermal Precondition**: Device battery/skin temperature must start within **`<= 34.0 °C`** (`thermal_start_status == 0` / `NONE`), with **`<= 2.0 °C`** drift between paired baseline and candidate runs, screen brightness fixed, and background apps closed.
 2. **JIT & TieredPGO Warm-Up**: After `Game.FinalizeInit` and `PortMobile.MemTrim` complete, run **`30 seconds` of warm-up** before recording steady-state metrics (`[AUTHOR-MEASURED]` upstream notes report `.NET 10` `TieredPGO` takes `10–12 seconds` post-load at `3x` speed to promote hot methods to Tier-1 code).
 3. **Measurement Window & Interleaved Repeats**:
    - Standard controlled window: **`120 seconds`** (`24` five-second `PortMobile.Perf` intervals).
    - Minimum **`3` paired repeats** (`paired_repeat_count >= 3`) in interleaved **`A1 → Cooldown → B1 → Cooldown → A2 → Cooldown → B2 → Cooldown → A3 → Cooldown → B3`** order (or live `perfcmd.txt` A/B toggling for micro-patches), reporting median (`aggregation_statistic: "median"`) and variance notes.
-4. **Fail-Closed Four-State Gate Evaluation (`evaluate_provisional_targets`)**:
-   - Every gate (`tps_regression_gate`, `memory_delta_gate`, `stability_gate`, `save_integrity_gate`, `aggregate_target_status`, `android_qualification_status`) evaluates strictly to **`PASS`**, **`FAIL`**, **`NOT_MEASURED`**, or **`NOT_APPLICABLE`**:
+4. **Fail-Closed Four-State Gate Evaluation & Qualification Separation (`evaluate_provisional_targets`)**:
+   - Every gate (`tps_regression_gate`, `memory_delta_gate`, `stability_gate`, `save_integrity_gate`, `aggregate_target_status`, `android_qualification_status`) evaluates strictly to **`PASS`**, **`FAIL`**, **`NOT_MEASURED`**, or **`NOT_APPLICABLE`** under `evaluation_scope: "provisional_ai_overhead_and_basic_stability_only"`:
+     - **Invalid Report Rejection**: Both `report` and any supplied `baseline_report` are validated against `validate_json_schema` and `validate_benchmark_semantics` first; any structural or semantic error sets `report_valid: false`, `aggregate_target_status: "FAIL"`, `android_qualification_status: "FAIL"`, and `qualifies_android_performance: false`.
      - `tps_regression_gate`: `PASS` iff paired comparable `actual_tps` regression `<= 5.0%`; `NOT_MEASURED` if baseline/candidate TPS is `null` or unpaired; `FAIL` if `> 5.0%`, zero-denominator, or non-comparable.
      - `memory_delta_gate`: `PASS` iff paired comparable steady-state delta (`android_pss` on physical Android) `<= 50.0 MiB`; `NOT_MEASURED` if `null`/unpaired; `FAIL` if `> 50.0 MiB` or non-comparable.
      - `stability_gate`: `PASS` iff `crash_count == 0` and (on Android) `anr_count == 0`; `NOT_MEASURED` if required counts are `null`; `FAIL` if `> 0`.
      - `save_integrity_gate`: `PASS` iff `save_corruption_count == 0` and `save_roundtrip_verified == true`; `NOT_MEASURED` if `null`; `FAIL` if `save_corruption_count > 0` or `save_roundtrip_verified == false`.
-     - `qualifies_android_performance`: `true` **only** when `is_synthetic_fixture == false`, `platform_kind == "physical_android_arm64"`, `verification_status == "LOCAL_VERIFIED"`, `paired_repeat_count >= 3`, local artifact/raw-log SHA-256 provenance is recorded, and all four gates above equal `PASS`.
+     - **Provisional Threshold Check vs. Physical Android Qualification**:
+       - `aggregate_target_status == "PASS"` indicates only that a valid report's paired provisional AI-overhead and basic stability thresholds passed.
+       - An embedded `comparison` summary alone (or a single baseline/candidate pair without multi-repeat artifacts) **never** grants physical Android qualification (`android_qualification_status == "NOT_MEASURED"`, `qualifies_android_performance == false`).
+       - `qualifies_android_performance == true` requires `report_valid == true`, `is_synthetic_fixture == false`, `platform_kind == "physical_android_arm64"`, `verification_status == "LOCAL_VERIFIED"`, all four provisional gates equal to `PASS`, **and** `repeat_trial_pairs` supplying `>= 3` distinct validated `(baseline_trial, candidate_trial)` physical Android report pairs matching `paired_repeat_count` with unique `report_id`s, unique `raw_log_bundle_sha256` digests, `0` crashes/ANRs/save corruptions across every trial, and aggregated deltas within `<= 5.0%` TPS and `<= 50.0 MiB` Android PSS.

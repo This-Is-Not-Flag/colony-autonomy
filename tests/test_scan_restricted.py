@@ -198,6 +198,103 @@ class TestScanRestricted(unittest.TestCase):
                 self.assertFalse(res["ok"], msg=f"Scanner failed open when git {failing_subcmd} errored!")
                 self.assertIn(expected_rule, {f["rule"] for f in res["findings"]})
 
+    def test_detects_staged_prohibited_bytes_with_clean_worktree_and_unresolved_stages(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _git(root, "init")
+            target = root / "doc.md"
+
+            # 1. Clean staged & committed baseline passes
+            target.write_text("# Clean baseline\n", encoding="utf-8")
+            _git(root, "add", "doc.md")
+            _git(root, "commit", "-m", "Add clean baseline")
+            clean_res = scan_directory(root, scan_git_history=True)
+            self.assertTrue(clean_res["ok"], msg=f"Clean repo failed: {clean_res['findings']}")
+
+            # 2. Stage a secret + disguised archive, then overwrite worktree files with clean text
+            staged_secret = "ghp_" + ("Q7m4" * 10)
+            target.write_text(f"token={staged_secret}\n", encoding="utf-8")
+            second = root / "notes.txt"
+            second.write_bytes(b"PK\x03\x04" + (b"\x00" * 28))
+            _git(root, "add", "doc.md", "notes.txt")
+
+            # Overwrite both in working tree with completely benign UTF-8 content (unstaged!)
+            target.write_text("# Benign worktree replacement\n", encoding="utf-8")
+            second.write_text("Benign worktree notes\n", encoding="utf-8")
+
+            staged_res = scan_directory(root, scan_git_history=True)
+            self.assertFalse(staged_res["ok"])
+            rules = {f["rule"] for f in staged_res["findings"]}
+            self.assertIn("github_classic_token", rules)
+            self.assertIn("zip_archive_header", rules)
+            self.assertTrue(any(f["location"].startswith("git-index:doc.md") for f in staged_res["findings"]))
+            self.assertTrue(any(f["location"].startswith("git-index:notes.txt") for f in staged_res["findings"]))
+            self.assertNotIn(staged_secret, json.dumps(staged_res))
+
+            # 3. Unresolved merge-conflict index stages (stage 1 & stage 2) must fail closed and scan stage blobs
+            _git(root, "reset", "--hard", "HEAD")
+            conflict_blob = (
+                subprocess.check_output(
+                    ["git", "-C", str(root), "hash-object", "-w", "--stdin"],
+                    input=b"PK\x03\x04" + (b"\x00" * 28),
+                )
+                .decode("ascii")
+                .strip()
+            )
+            clean_blob = subprocess.check_output(
+                ["git", "-C", str(root), "rev-parse", "HEAD:doc.md"],
+                text=True,
+            ).strip()
+            index_info = f"100644 {clean_blob} 1\tdoc.md\n100644 {conflict_blob} 2\tdoc.md\n"
+            subprocess.run(
+                ["git", "-C", str(root), "update-index", "--index-info"],
+                input=index_info,
+                text=True,
+                check=True,
+            )
+            stage_res = scan_directory(root)
+            self.assertFalse(stage_res["ok"])
+            stage_rules = {f["rule"] for f in stage_res["findings"]}
+            self.assertIn("git_unresolved_index_stage", stage_rules)
+            self.assertIn("zip_archive_header", stage_rules)
+
+    def test_fails_closed_on_shallow_git_history_and_traversal_errors(self) -> None:
+        # 1. Shallow clone must fail closed when --scan-git-history is requested
+        with tempfile.TemporaryDirectory() as src_tmp, tempfile.TemporaryDirectory() as dst_tmp:
+            src = Path(src_tmp)
+            _git(src, "init")
+            (src / "a.txt").write_text("first\n", encoding="utf-8")
+            _git(src, "add", "a.txt")
+            _git(src, "commit", "-m", "First commit")
+            (src / "a.txt").write_text("second\n", encoding="utf-8")
+            _git(src, "add", "a.txt")
+            _git(src, "commit", "-m", "Second commit")
+
+            shallow_clone = Path(dst_tmp) / "shallow"
+            subprocess.run(
+                ["git", "clone", "--depth", "1", f"file://{src}", str(shallow_clone)],
+                check=True,
+                capture_output=True,
+            )
+            shallow_res = scan_directory(shallow_clone, scan_git_history=True)
+            self.assertFalse(shallow_res["ok"])
+            self.assertFalse(shallow_res["git_history_scanned"])
+            self.assertIn("shallow_git_repository", {f["rule"] for f in shallow_res["findings"]})
+
+        # 2. Unreadable directory during os.walk must fail closed
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            locked = root / "locked_subdir"
+            locked.mkdir()
+            (locked / "inside.txt").write_text("hidden\n", encoding="utf-8")
+            locked.chmod(0o000)
+            try:
+                walk_res = scan_directory(root)
+            finally:
+                locked.chmod(0o755)
+            self.assertFalse(walk_res["ok"])
+            self.assertIn("worktree_traversal_failed", {f["rule"] for f in walk_res["findings"]})
+
 
 if __name__ == "__main__":
     unittest.main()

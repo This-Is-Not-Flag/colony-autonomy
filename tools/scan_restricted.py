@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -445,11 +446,12 @@ def scan_directory(
         }
 
     has_git_dir = (root / ".git").exists()
-    tracked_index_entries: dict[str, tuple[str, str]] = {}
+    tracked_index_records: list[tuple[str, str, str, str]] = []
+    tracked_index_paths: set[str] = set()
 
     # 1. Inspect Git index via null-delimited `git ls-files -z --stage` when inside a Git repository.
-    #    This catches quoted/special filenames, staged-but-deleted paths, symlinks/gitlinks, and
-    #    files force-tracked inside otherwise ignored cache directories (__pycache__, .venv, etc.).
+    #    Captures all index stages (rejecting unresolved conflict stages != 0), quoted/special paths,
+    #    symlinks/gitlinks, and files force-tracked inside ignored cache directories.
     if has_git_dir:
         idx_proc, idx_err = _run_git(runner, root, ["ls-files", "-z", "--stage"])
         if idx_err is not None or idx_proc is None:
@@ -488,8 +490,21 @@ def scan_directory(
                         }
                     )
                     continue
-                mode, blob_sha, _stage = meta_parts
-                tracked_index_entries[rel_path] = (mode, blob_sha)
+                mode, blob_sha, stage = meta_parts
+                tracked_index_records.append((rel_path, mode, blob_sha, stage))
+                tracked_index_paths.add(rel_path)
+
+                if stage != "0":
+                    findings.append(
+                        {
+                            "kind": "git_scan_error",
+                            "rule": "git_unresolved_index_stage",
+                            "location": f"git-index:stage-{stage}:{_safe_display_path(rel_path)}",
+                            "detail": (
+                                f"Unresolved Git index stage '{stage}' detected; resolve merge conflicts before scanning."
+                            ),
+                        }
+                    )
                 if not valid_utf8_name:
                     findings.append(
                         {
@@ -530,9 +545,28 @@ def scan_directory(
                     )
 
     scanned_worktree_paths: set[str] = set()
+    verified_worktree_blobs: set[tuple[str, str]] = set()
+    use_sha256_oids = any(len(sha) == 64 for _p, _m, sha, _s in tracked_index_records)
 
-    # 2. Walk worktree without following symlinks
-    for dirpath_str, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+    def _on_walk_error(exc: OSError) -> None:
+        err_loc = exc.filename if isinstance(exc.filename, str) else str(root)
+        try:
+            rel_err = Path(err_loc).resolve().relative_to(root).as_posix()
+        except (OSError, ValueError):
+            rel_err = Path(err_loc).name or "."
+        findings.append(
+            {
+                "kind": "scanner_execution_error",
+                "rule": "worktree_traversal_failed",
+                "location": _safe_display_path(rel_err),
+                "detail": f"Directory traversal failed ({exc.__class__.__name__}).",
+            }
+        )
+
+    # 2. Walk worktree without following symlinks (failing closed on traversal errors)
+    for dirpath_str, dirnames, filenames in os.walk(
+        root, topdown=True, onerror=_on_walk_error, followlinks=False
+    ):
         dirpath = Path(dirpath_str)
         dirnames.sort()
         filenames.sort()
@@ -555,7 +589,7 @@ def scan_directory(
                 continue
             if dname in IGNORED_UNTRACKED_CACHE_DIRS:
                 prefix = f"{rel_dir}/"
-                has_tracked_descendant = any(tp.startswith(prefix) for tp in tracked_index_entries)
+                has_tracked_descendant = any(tp.startswith(prefix) for tp in tracked_index_paths)
                 if not has_tracked_descendant:
                     continue
             kept_dirs.append(dname)
@@ -598,41 +632,57 @@ def scan_directory(
                         "kind": "scanner_execution_error",
                         "rule": "worktree_file_read_failed",
                         "location": _safe_display_path(rel_posix),
-                        "detail": f"Unable to read worktree file: {exc}",
+                        "detail": f"Unable to read worktree file: {exc.__class__.__name__}",
                     }
                 )
                 continue
             findings.extend(check_content_bytes(rel_posix, raw_bytes))
+            blob_header = f"blob {len(raw_bytes)}\x00".encode("ascii")
+            sha1_oid = hashlib.sha1(blob_header + raw_bytes).hexdigest()
+            verified_worktree_blobs.add((sha1_oid, rel_posix))
+            if use_sha256_oids:
+                sha256_oid = hashlib.sha256(blob_header + raw_bytes).hexdigest()
+                verified_worktree_blobs.add((sha256_oid, rel_posix))
 
-    # 3. Also scan any staged Git index blobs not currently present on disk (or symlink-skipped)
-    for rel_path in sorted(tracked_index_entries):
-        mode, blob_sha = tracked_index_entries[rel_path]
+    # 3. Independently verify all staged Git index objects, deduplicating strictly by verified (blob_sha, rel_path).
+    #    Catches staged prohibited payloads even if the working-tree file at the same path was later overwritten
+    #    with clean bytes before commit/publication.
+    checked_index_paths: set[str] = set()
+    scanned_index_blobs: set[tuple[str, str]] = set()
+    for rel_path, mode, blob_sha, stage in tracked_index_records:
+        if rel_path not in scanned_worktree_paths and rel_path not in checked_index_paths:
+            checked_index_paths.add(rel_path)
+            if mode not in ("120000", "160000"):
+                files_scanned += 1
+            for f in check_relative_path(rel_path):
+                f["location"] = f"git-index:{f['location']}"
+                findings.append(f)
+
         if mode in ("120000", "160000"):
-            for f in check_relative_path(rel_path):
-                f["location"] = f"git-index:{f['location']}"
-                findings.append(f)
             continue
-        if rel_path not in scanned_worktree_paths:
-            files_scanned += 1
-            for f in check_relative_path(rel_path):
-                f["location"] = f"git-index:{f['location']}"
-                findings.append(f)
-            blob_proc, blob_err = _run_git(runner, root, ["cat-file", "blob", blob_sha])
-            if blob_err is not None or blob_proc is None:
-                findings.append(
-                    {
-                        "kind": "git_scan_error",
-                        "rule": "git_cat_file_failed",
-                        "location": f"git-index:{_safe_display_path(rel_path)}",
-                        "detail": blob_err or f"Unable to read index blob {blob_sha}",
-                    }
-                )
-            else:
-                for f in check_content_bytes(rel_path, blob_proc.stdout):
-                    f["location"] = f"git-index:{f['location']}"
-                    findings.append(f)
 
-    # 4. Fail-closed Git commit history scan when requested
+        blob_key = (blob_sha, rel_path)
+        if blob_key in verified_worktree_blobs or blob_key in scanned_index_blobs:
+            continue
+        scanned_index_blobs.add(blob_key)
+
+        loc_prefix = "git-index" if stage == "0" else f"git-index:stage-{stage}"
+        blob_proc, blob_err = _run_git(runner, root, ["cat-file", "blob", blob_sha])
+        if blob_err is not None or blob_proc is None:
+            findings.append(
+                {
+                    "kind": "git_scan_error",
+                    "rule": "git_cat_file_failed",
+                    "location": f"{loc_prefix}:{_safe_display_path(rel_path)}",
+                    "detail": blob_err or f"Unable to read staged index blob {blob_sha[:12]}",
+                }
+            )
+        else:
+            for f in check_content_bytes(rel_path, blob_proc.stdout):
+                f["location"] = f"{loc_prefix}:{f['location']}"
+                findings.append(f)
+
+    # 4. Fail-closed Git commit history scan when requested (including shallow-clone rejection)
     commits_scanned = 0
     history_blobs_scanned = 0
     git_history_completed = False
@@ -648,144 +698,172 @@ def scan_directory(
                 }
             )
         else:
-            rev_proc, rev_err = _run_git(runner, root, ["rev-list", "--all"])
-            if rev_err is not None or rev_proc is None:
+            shallow_file_exists = (root / ".git" / "shallow").exists()
+            shallow_proc, shallow_err = _run_git(runner, root, ["rev-parse", "--is-shallow-repository"])
+            is_shallow = shallow_file_exists or (
+                shallow_proc is not None
+                and shallow_proc.stdout.decode("ascii", errors="replace").strip().lower() == "true"
+            )
+            if shallow_err is not None or shallow_proc is None:
                 findings.append(
                     {
                         "kind": "git_history_scan_error",
-                        "rule": "git_rev_list_failed",
+                        "rule": "git_rev_parse_failed",
                         "location": ".git",
-                        "detail": rev_err or "git rev-list --all failed.",
+                        "detail": shallow_err or "git rev-parse --is-shallow-repository failed.",
+                    }
+                )
+            elif is_shallow:
+                findings.append(
+                    {
+                        "kind": "git_history_scan_error",
+                        "rule": "shallow_git_repository",
+                        "location": ".git/shallow",
+                        "detail": (
+                            "Full Git history scan requested, but repository is a shallow clone; "
+                            "fetch complete history (fetch-depth: 0 / git fetch --unshallow) first."
+                        ),
                     }
                 )
             else:
-                commits = [
-                    c.strip()
-                    for c in rev_proc.stdout.decode("ascii", errors="replace").splitlines()
-                    if c.strip()
-                ]
-                if not commits:
+                rev_proc, rev_err = _run_git(runner, root, ["rev-list", "--all"])
+                if rev_err is not None or rev_proc is None:
                     findings.append(
                         {
                             "kind": "git_history_scan_error",
-                            "rule": "git_empty_history",
+                            "rule": "git_rev_list_failed",
                             "location": ".git",
-                            "detail": "--scan-git-history requested, but repository has zero reachable commits.",
+                            "detail": rev_err or "git rev-list --all failed.",
                         }
                     )
                 else:
-                    commits_scanned = len(commits)
-                    seen_blobs: set[tuple[str, str]] = set()
-                    history_error_occurred = False
-
-                    for commit in commits:
-                        tree_proc, tree_err = _run_git(
-                            runner, root, ["ls-tree", "-r", "-z", "--full-tree", commit]
+                    commits = [
+                        c.strip()
+                        for c in rev_proc.stdout.decode("ascii", errors="replace").splitlines()
+                        if c.strip()
+                    ]
+                    if not commits:
+                        findings.append(
+                            {
+                                "kind": "git_history_scan_error",
+                                "rule": "git_empty_history",
+                                "location": ".git",
+                                "detail": "--scan-git-history requested, but repository has zero reachable commits.",
+                            }
                         )
-                        if tree_err is not None or tree_proc is None:
-                            history_error_occurred = True
-                            findings.append(
-                                {
-                                    "kind": "git_history_scan_error",
-                                    "rule": "git_ls_tree_failed",
-                                    "location": f"git:{commit[:12]}",
-                                    "detail": tree_err or f"git ls-tree failed for commit {commit[:12]}",
-                                }
+                    else:
+                        commits_scanned = len(commits)
+                        seen_blobs: set[tuple[str, str]] = set()
+                        history_error_occurred = False
+
+                        for commit in commits:
+                            tree_proc, tree_err = _run_git(
+                                runner, root, ["ls-tree", "-r", "-z", "--full-tree", commit]
                             )
-                            continue
-
-                        for entry in tree_proc.stdout.split(b"\x00"):
-                            if not entry:
-                                continue
-                            if b"\t" not in entry:
+                            if tree_err is not None or tree_proc is None:
                                 history_error_occurred = True
                                 findings.append(
                                     {
                                         "kind": "git_history_scan_error",
-                                        "rule": "git_ls_tree_parse_error",
+                                        "rule": "git_ls_tree_failed",
                                         "location": f"git:{commit[:12]}",
-                                        "detail": "Malformed record in git ls-tree -z output.",
+                                        "detail": tree_err or f"git ls-tree failed for commit {commit[:12]}",
                                     }
                                 )
                                 continue
 
-                            meta_bytes, path_bytes = entry.split(b"\t", 1)
-                            file_path, valid_utf8_name = _decode_git_z_path(path_bytes)
-                            parts = meta_bytes.decode("ascii", errors="replace").split()
-                            if len(parts) != 3:
-                                history_error_occurred = True
-                                findings.append(
-                                    {
-                                        "kind": "git_history_scan_error",
-                                        "rule": "git_ls_tree_parse_error",
-                                        "location": f"git:{commit[:12]}:{_safe_display_path(file_path)}",
-                                        "detail": "Unexpected metadata token count in git ls-tree -z output.",
-                                    }
-                                )
-                                continue
+                            for entry in tree_proc.stdout.split(b"\x00"):
+                                if not entry:
+                                    continue
+                                if b"\t" not in entry:
+                                    history_error_occurred = True
+                                    findings.append(
+                                        {
+                                            "kind": "git_history_scan_error",
+                                            "rule": "git_ls_tree_parse_error",
+                                            "location": f"git:{commit[:12]}",
+                                            "detail": "Malformed record in git ls-tree -z output.",
+                                        }
+                                    )
+                                    continue
 
-                            mode, obj_type, obj_sha = parts
-                            if not valid_utf8_name:
-                                findings.append(
-                                    {
-                                        "kind": "unexpected_binary_content",
-                                        "rule": "non_utf8_filename",
-                                        "location": f"git:{commit[:12]}:{_safe_display_path(file_path)}",
-                                        "detail": "Historical Git path is not valid UTF-8.",
-                                    }
-                                )
+                                meta_bytes, path_bytes = entry.split(b"\t", 1)
+                                file_path, valid_utf8_name = _decode_git_z_path(path_bytes)
+                                parts = meta_bytes.decode("ascii", errors="replace").split()
+                                if len(parts) != 3:
+                                    history_error_occurred = True
+                                    findings.append(
+                                        {
+                                            "kind": "git_history_scan_error",
+                                            "rule": "git_ls_tree_parse_error",
+                                            "location": f"git:{commit[:12]}:{_safe_display_path(file_path)}",
+                                            "detail": "Unexpected metadata token count in git ls-tree -z output.",
+                                        }
+                                    )
+                                    continue
 
-                            if mode == "120000":
-                                findings.append(
-                                    {
-                                        "kind": "unexpected_symlink",
-                                        "rule": "repository_symlink_prohibited",
-                                        "location": f"git:{commit[:12]}:{_safe_display_path(file_path)}",
-                                        "detail": "Historical Git symlink (mode 120000) is prohibited.",
-                                    }
-                                )
-                                continue
-                            if mode == "160000" or obj_type == "commit":
-                                findings.append(
-                                    {
-                                        "kind": "unexpected_gitlink",
-                                        "rule": "git_submodule_prohibited",
-                                        "location": f"git:{commit[:12]}:{_safe_display_path(file_path)}",
-                                        "detail": "Historical Git submodule/gitlink (mode 160000) is prohibited.",
-                                    }
-                                )
-                                continue
-                            if obj_type != "blob":
-                                continue
+                                mode, obj_type, obj_sha = parts
+                                if not valid_utf8_name:
+                                    findings.append(
+                                        {
+                                            "kind": "unexpected_binary_content",
+                                            "rule": "non_utf8_filename",
+                                            "location": f"git:{commit[:12]}:{_safe_display_path(file_path)}",
+                                            "detail": "Historical Git path is not valid UTF-8.",
+                                        }
+                                    )
 
-                            key = (obj_sha, file_path)
-                            if key in seen_blobs:
-                                continue
-                            seen_blobs.add(key)
-                            history_blobs_scanned += 1
+                                if mode == "120000":
+                                    findings.append(
+                                        {
+                                            "kind": "unexpected_symlink",
+                                            "rule": "repository_symlink_prohibited",
+                                            "location": f"git:{commit[:12]}:{_safe_display_path(file_path)}",
+                                            "detail": "Historical Git symlink (mode 120000) is prohibited.",
+                                        }
+                                    )
+                                    continue
+                                if mode == "160000" or obj_type == "commit":
+                                    findings.append(
+                                        {
+                                            "kind": "unexpected_gitlink",
+                                            "rule": "git_submodule_prohibited",
+                                            "location": f"git:{commit[:12]}:{_safe_display_path(file_path)}",
+                                            "detail": "Historical Git submodule/gitlink (mode 160000) is prohibited.",
+                                        }
+                                    )
+                                    continue
+                                if obj_type != "blob":
+                                    continue
 
-                            for f in check_relative_path(file_path):
-                                f["location"] = f"git:{commit[:12]}:{f['location']}"
-                                findings.append(f)
+                                key = (obj_sha, file_path)
+                                if key in seen_blobs:
+                                    continue
+                                seen_blobs.add(key)
+                                history_blobs_scanned += 1
 
-                            blob_proc, blob_err = _run_git(runner, root, ["cat-file", "blob", obj_sha])
-                            if blob_err is not None or blob_proc is None:
-                                history_error_occurred = True
-                                findings.append(
-                                    {
-                                        "kind": "git_history_scan_error",
-                                        "rule": "git_cat_file_failed",
-                                        "location": f"git:{commit[:12]}:{_safe_display_path(file_path)}",
-                                        "detail": blob_err or f"git cat-file failed for blob {obj_sha[:12]}",
-                                    }
-                                )
-                                continue
+                                for f in check_relative_path(file_path):
+                                    f["location"] = f"git:{commit[:12]}:{f['location']}"
+                                    findings.append(f)
 
-                            for f in check_content_bytes(file_path, blob_proc.stdout):
-                                f["location"] = f"git:{commit[:12]}:{f['location']}"
-                                findings.append(f)
+                                blob_proc, blob_err = _run_git(runner, root, ["cat-file", "blob", obj_sha])
+                                if blob_err is not None or blob_proc is None:
+                                    history_error_occurred = True
+                                    findings.append(
+                                        {
+                                            "kind": "git_history_scan_error",
+                                            "rule": "git_cat_file_failed",
+                                            "location": f"git:{commit[:12]}:{_safe_display_path(file_path)}",
+                                            "detail": blob_err or f"git cat-file failed for blob {obj_sha[:12]}",
+                                        }
+                                    )
+                                    continue
 
-                    git_history_completed = not history_error_occurred
+                                for f in check_content_bytes(file_path, blob_proc.stdout):
+                                    f["location"] = f"git:{commit[:12]}:{f['location']}"
+                                    findings.append(f)
+
+                        git_history_completed = not history_error_occurred
 
     return {
         "ok": len(findings) == 0,

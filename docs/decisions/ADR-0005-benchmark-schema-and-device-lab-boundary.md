@@ -1,12 +1,12 @@
 # ADR-0005: Versioned Benchmark Schema v1.1.0, Fail-Closed Paired Gates, and Side-by-Side `CA Device Lab` Isolation
 
-- **Status**: Proposed (`CA-001` Review / `CA-001-R1`)
+- **Status**: Proposed (`CA-001` Review / `CA-001-R1` / `CA-001-R2`)
 - **Date**: `2026-12-10`
 - **Milestone**: `CA-001`
 
 ## Decision
 
-1. Define a versioned JSON Schema ([`schemas/benchmark-report.schema.json`](../../schemas/benchmark-report.schema.json), `schema_version: "1.1.0"`) validated by an explicitly constrained Python 3.12 stdlib keyword subset ([`tools/schema_validator.py`](../../tools/schema_validator.py), [`tools/validate_benchmarks.py`](../../tools/validate_benchmarks.py)) that rejects unsupported schema keywords, rejects non-standard `NaN`/`Infinity` JSON numbers, records explicit platform (`synthetic_host`, `local_pc_rimworld`, `physical_android_arm64`), build artifact, graphics settings, measurement source, save integrity, and paired baseline/candidate provenance, computes TPS/memory deltas directly from paired measurements, and evaluates every target gate fail-closed into `PASS`, `FAIL`, `NOT_MEASURED`, or `NOT_APPLICABLE`.
+1. Define a versioned JSON Schema ([`schemas/benchmark-report.schema.json`](../../schemas/benchmark-report.schema.json), `schema_version: "1.1.0"`) validated by an explicitly constrained Python 3.12 stdlib keyword subset ([`tools/schema_validator.py`](../../tools/schema_validator.py), [`tools/validate_benchmarks.py`](../../tools/validate_benchmarks.py)) that rejects unsupported schema keywords, rejects non-standard `NaN`/`Infinity` JSON numbers, enforces full paired comparability across device hardware/GPU driver, runtime/DLC/mod stack (`allowed_difference_scope`), graphics settings, thermal start window (`<= 2.0 °C` drift, `<= 34.0 °C` on Android), measurement duration, and verified baseline provenance, computes TPS/memory deltas directly from paired measurements, and strictly separates provisional AI-overhead/stability threshold checks (`aggregate_target_status`, scoped to `provisional_ai_overhead_and_basic_stability_only`) from physical Android qualification (`qualifies_android_performance` never passes on invalid reports or embedded `comparison` summaries alone, requiring `>= 3` distinct validated physical Android paired trial reports).
 2. Design `CA Device Lab` (`CA-002`+, currently `NOT_TESTED` specification only) to execute physical Android benchmarks inside an **isolated side-by-side Android package (`TEST_PACKAGE`)**, using Port17's in-process swapchain frame-boundary timestamps (`PortMobile.Perf` `frameTimes` / Perfetto `SurfaceFlinger` frame timeline) as authoritative Vulkan frame timing while treating `dumpsys gfxinfo framestats` as `LOCAL_REQUIRED` to validate on `NativeActivity` Vulkan swapchains before use.
 
 ## Context
@@ -28,8 +28,8 @@ Performance engineering on Android smartphones faces severe confounding variable
 
 ## Consequences
 
-- Unmeasured (`null`), synthetic (`synthetic_host`), desktop (`local_pc_rimworld`), unverified, or mismatched reports deterministically evaluate to `qualifies_android_performance: false` (`NOT_MEASURED` / `NOT_APPLICABLE` / `FAIL`).
-- Schema validation enforces internal structural and mathematical consistency (e.g., paired delta recalculation, speed-to-nominal-TPS mapping, percentile monotonicity), while clearly documenting that JSON fields (`redaction_applied`, `benchmark_class`) are consistency checks backed by local raw log bundle SHA-256 provenance rather than standalone cryptographic hardware attestation.
+- Invalid, unmeasured (`null`), synthetic (`synthetic_host`), desktop (`local_pc_rimworld`), unverified, mismatched (device/graphics/mod/DLC/duration/thermal), or embedded-summary-only reports deterministically evaluate to `qualifies_android_performance: false` (`NOT_MEASURED` / `NOT_APPLICABLE` / `FAIL`).
+- Schema validation enforces internal structural, paired-comparability, and mathematical consistency, while clearly documenting that the four automated gates are provisional AI-overhead/stability checks (not full FPS/thermal release sign-off) and that JSON fields (`redaction_applied`, `benchmark_class`) are consistency checks backed by local raw log bundle SHA-256 provenance rather than standalone cryptographic hardware attestation.
 - Personal saves and personal Port17 installations on the owner's phone remain isolated from `CA Device Lab` runs.
 
 ## Risks

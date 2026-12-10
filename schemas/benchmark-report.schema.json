@@ -474,15 +474,25 @@
       }
     },
     "comparison": {
+      "description": "Paired baseline comparator provenance and measurements. Supports provisional AI-overhead and basic stability threshold checks (aggregate_target_status); an embedded comparison summary alone never grants physical Android hardware qualification without >=3 validated paired trial report artifacts.",
       "type": ["object", "null"],
       "additionalProperties": false,
       "required": [
         "comparison_role",
+        "allowed_difference_scope",
         "baseline_report_id",
+        "baseline_verification_status",
+        "baseline_is_synthetic_fixture",
+        "baseline_device_alias_redacted",
+        "baseline_gpu_driver_version",
         "baseline_ca_commit",
         "baseline_upstream_commit",
         "baseline_artifact_sha256",
         "baseline_build_configuration",
+        "baseline_rimworld_version",
+        "baseline_dotnet_runtime_version",
+        "baseline_active_dlcs",
+        "baseline_active_mods",
         "baseline_autonomy_mode",
         "workload_identity_matched",
         "baseline_scenario_id",
@@ -490,6 +500,9 @@
         "baseline_simulation_speed",
         "baseline_target_fps_cap",
         "baseline_port17_schedule_mode",
+        "baseline_graphics_settings",
+        "baseline_thermal_start_celsius",
+        "baseline_measurement_seconds",
         "pairing_method",
         "paired_repeat_count",
         "aggregation_statistic",
@@ -501,11 +514,43 @@
           "type": "string",
           "enum": ["candidate_vs_baseline", "baseline_only"]
         },
+        "allowed_difference_scope": {
+          "type": "string",
+          "enum": [
+            "none_baseline_only",
+            "autonomy_mode_toggle_same_mods",
+            "ca_revision_ab_same_mods",
+            "ca_mod_enablement_delta"
+          ]
+        },
         "baseline_report_id": {
           "type": ["string", "null"],
           "minLength": 4,
           "maxLength": 128,
           "pattern": "^[A-Za-z0-9._-]+$"
+        },
+        "baseline_verification_status": {
+          "type": ["string", "null"],
+          "enum": [
+            "REMOTE_VERIFIED",
+            "LOCAL_VERIFIED",
+            "LOCAL_REQUIRED",
+            "NOT_TESTED",
+            "BLOCKED",
+            "NOT_APPLICABLE",
+            null
+          ]
+        },
+        "baseline_is_synthetic_fixture": {
+          "type": ["boolean", "null"]
+        },
+        "baseline_device_alias_redacted": {
+          "type": ["string", "null"],
+          "pattern": "^(synthetic-host|pc-host-[0-9a-f]{6,16}|device-[0-9a-f]{6,16})$"
+        },
+        "baseline_gpu_driver_version": {
+          "type": ["string", "null"],
+          "minLength": 1
         },
         "baseline_ca_commit": {
           "type": ["string", "null"],
@@ -522,6 +567,32 @@
         "baseline_build_configuration": {
           "type": ["string", "null"],
           "enum": ["Debug", "Release", "NotApplicable", null]
+        },
+        "baseline_rimworld_version": {
+          "type": ["string", "null"],
+          "minLength": 3
+        },
+        "baseline_dotnet_runtime_version": {
+          "type": ["string", "null"],
+          "minLength": 3
+        },
+        "baseline_active_dlcs": {
+          "type": ["array", "null"],
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": [
+              "Royalty",
+              "Ideology",
+              "Biotech",
+              "Anomaly",
+              "Odyssey"
+            ]
+          }
+        },
+        "baseline_active_mods": {
+          "type": ["array", "null"],
+          "items": { "type": "string", "minLength": 1 }
         },
         "baseline_autonomy_mode": {
           "type": ["string", "null"],
@@ -549,6 +620,47 @@
         "baseline_port17_schedule_mode": {
           "type": ["string", "null"],
           "enum": ["default", "frames", "ticks", "not_applicable", null]
+        },
+        "baseline_graphics_settings": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": [
+            "render_resolution_px",
+            "ui_scale",
+            "plant_wind_sway",
+            "texture_compression_astc",
+            "camera_zoom_tier"
+          ],
+          "properties": {
+            "render_resolution_px": {
+              "type": ["string", "null"],
+              "pattern": "^[0-9]{3,5}x[0-9]{3,5}$"
+            },
+            "ui_scale": {
+              "type": ["number", "null"],
+              "exclusiveMinimum": 0,
+              "maximum": 4
+            },
+            "plant_wind_sway": {
+              "type": ["boolean", "null"]
+            },
+            "texture_compression_astc": {
+              "type": ["boolean", "null"]
+            },
+            "camera_zoom_tier": {
+              "type": ["string", "null"],
+              "enum": ["closest", "close", "middle", "far", "farthest", null]
+            }
+          }
+        },
+        "baseline_thermal_start_celsius": {
+          "type": ["number", "null"],
+          "minimum": 0,
+          "maximum": 100
+        },
+        "baseline_measurement_seconds": {
+          "type": ["number", "null"],
+          "exclusiveMinimum": 0
         },
         "pairing_method": {
           "type": "string",

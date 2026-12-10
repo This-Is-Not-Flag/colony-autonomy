@@ -1,22 +1,30 @@
 #!/usr/bin/env python3
 """Constrained JSON Schema subset and benchmark consistency/target validator for Colony Autonomy.
 
-Scope & Limitations (CA-001-R1):
+Scope & Limitations (CA-001-R1 / CA-001-R2):
 - Implements an explicitly enumerated subset of JSON Schema Draft 2020-12 keywords
   (see ``SUPPORTED_SCHEMA_KEYWORDS``) and fails closed if any unsupported schema keyword is present.
   It does NOT claim full JSON Schema Draft 2020-12 specification compliance.
 - Enforces strict RFC 8259 JSON numeric rules (rejecting ``NaN``, ``Infinity``, and ``-Infinity``).
-- ``validate_benchmark_semantics`` and ``evaluate_provisional_targets`` enforce cross-field structural
-  and mathematical consistency checks (platform vs. qualification class, paired baseline/candidate
-  delta computation, monotonic percentiles, and fail-closed ``NOT_MEASURED`` gates). Schema consistency
-  checks cannot by themselves prove hardware authenticity without raw local diagnostic provenance.
+- ``validate_benchmark_semantics`` and ``evaluate_provisional_targets`` enforce cross-field structural,
+  paired comparability, and mathematical consistency checks (device, GPU driver, runtime, mod/DLC stack,
+  graphics settings, thermal start window, measurement duration, baseline provenance, paired delta
+  recalculation, and monotonic percentiles).
+- Separates provisional AI-overhead/stability threshold checks (``aggregate_target_status``, scoped to
+  ``provisional_ai_overhead_and_basic_stability_only``) from physical Android qualification:
+  an invalid report or invalid baseline never passes, and an embedded ``comparison`` summary alone
+  never grants ``qualifies_android_performance`` (remaining ``NOT_MEASURED`` without >=3 validated
+  paired repeat trial artifacts).
 """
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import json
 import math
+from pathlib import Path
 import re
+import statistics
 from typing import Any
 
 SUPPORTED_SCHEMA_KEYWORDS = frozenset(
@@ -65,6 +73,15 @@ NOMINAL_TARGET_TPS_BY_SPEED: dict[str, float] = {
 PROVISIONAL_TPS_REGRESSION_LIMIT_PCT = 5.0
 PROVISIONAL_MEMORY_DELTA_LIMIT_MIB = 50.0
 DELTA_TOLERANCE = 0.05
+
+EVALUATION_SCOPE = "provisional_ai_overhead_and_basic_stability_only"
+CA_MOD_PACKAGE_ID = "thisisnotflag.colonyautonomy"
+MAX_PHYSICAL_THERMAL_START_CELSIUS = 34.0
+MAX_PAIRED_THERMAL_DRIFT_CELSIUS = 2.0
+MIN_QUALIFICATION_PAIRED_REPEATS = 3
+
+DEFAULT_BENCHMARK_SCHEMA_PATH = Path(__file__).resolve().parent.parent / "schemas" / "benchmark-report.schema.json"
+_CACHED_DEFAULT_SCHEMA: dict[str, Any] | None = None
 
 
 def _reject_nonstandard_json_constant(token: str) -> Any:
@@ -376,21 +393,106 @@ def _contains_any_null_metric(metrics: dict[str, Any]) -> bool:
     return False
 
 
+def _get_default_benchmark_schema() -> dict[str, Any]:
+    global _CACHED_DEFAULT_SCHEMA
+    if _CACHED_DEFAULT_SCHEMA is None:
+        raw = parse_strict_json(DEFAULT_BENCHMARK_SCHEMA_PATH.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError(f"Default benchmark schema at {DEFAULT_BENCHMARK_SCHEMA_PATH} must be a JSON object")
+        _CACHED_DEFAULT_SCHEMA = raw
+    return _CACHED_DEFAULT_SCHEMA
+
+
+def _validate_mod_list_comparability(
+    base_mods: Any,
+    cand_mods: Any,
+    scope: Any,
+    *,
+    prefix: str,
+    errors: list[str],
+) -> None:
+    if not isinstance(base_mods, list) or not all(isinstance(m, str) and bool(m) for m in base_mods):
+        errors.append(f"{prefix}: baseline active_mods must be a list of non-empty strings")
+        return
+    if not isinstance(cand_mods, list) or not all(isinstance(m, str) and bool(m) for m in cand_mods):
+        errors.append(f"{prefix}: candidate active_mods must be a list of non-empty strings")
+        return
+
+    if scope in ("autonomy_mode_toggle_same_mods", "ca_revision_ab_same_mods"):
+        if base_mods != cand_mods:
+            errors.append(
+                f"{prefix}: active_mods must match identically under allowed_difference_scope={scope!r} "
+                f"({base_mods!r} != {cand_mods!r})"
+            )
+    elif scope == "ca_mod_enablement_delta":
+        filtered_cand = [m for m in cand_mods if m != CA_MOD_PACKAGE_ID]
+        if (
+            CA_MOD_PACKAGE_ID not in cand_mods
+            or CA_MOD_PACKAGE_ID in base_mods
+            or filtered_cand != base_mods
+        ):
+            errors.append(
+                f"{prefix}: ca_mod_enablement_delta requires candidate active_mods to add solely {CA_MOD_PACKAGE_ID!r} "
+                f"to baseline active_mods ({base_mods!r} vs {cand_mods!r})"
+            )
+    else:
+        errors.append(f"{prefix}: invalid allowed_difference_scope {scope!r} for paired comparison")
+
+
+def _validate_thermal_start_comparability(
+    base_temp: Any,
+    cand_temp: Any,
+    *,
+    is_physical_android: bool,
+    prefix: str,
+    errors: list[str],
+) -> None:
+    if is_physical_android:
+        if not _is_finite_number(base_temp) or not _is_finite_number(cand_temp):
+            errors.append(f"{prefix}: physical Android paired runs require finite baseline and candidate thermal_start_celsius")
+            return
+        if float(base_temp) > MAX_PHYSICAL_THERMAL_START_CELSIUS or float(cand_temp) > MAX_PHYSICAL_THERMAL_START_CELSIUS:
+            errors.append(
+                f"{prefix}: physical Android thermal_start_celsius must be <= {MAX_PHYSICAL_THERMAL_START_CELSIUS} C "
+                f"(baseline={base_temp!r}, candidate={cand_temp!r})"
+            )
+        if abs(float(cand_temp) - float(base_temp)) > MAX_PAIRED_THERMAL_DRIFT_CELSIUS + 1e-9:
+            errors.append(
+                f"{prefix}: thermal_start_celsius drift {abs(float(cand_temp) - float(base_temp)):.2f} C "
+                f"exceeds {MAX_PAIRED_THERMAL_DRIFT_CELSIUS} C window (baseline={base_temp!r}, candidate={cand_temp!r})"
+            )
+    elif base_temp is not None or cand_temp is not None:
+        if not _is_finite_number(base_temp) or not _is_finite_number(cand_temp):
+            errors.append(f"{prefix}: baseline and candidate thermal_start_celsius must both be null or both finite")
+        elif abs(float(cand_temp) - float(base_temp)) > MAX_PAIRED_THERMAL_DRIFT_CELSIUS + 1e-9:
+            errors.append(
+                f"{prefix}: thermal_start_celsius drift {abs(float(cand_temp) - float(base_temp)):.2f} C "
+                f"exceeds {MAX_PAIRED_THERMAL_DRIFT_CELSIUS} C window"
+            )
+
+
 def _extract_paired_comparison(
     report: dict[str, Any],
     baseline_report: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Validate paired baseline/candidate provenance and compute TPS & memory deltas from raw measurements."""
+    """Validate paired baseline/candidate comparability across hardware, graphics, runtime, workload, and protocol."""
     errors: list[str] = []
     meta = report.get("metadata") if isinstance(report.get("metadata"), dict) else {}
     exec_env = meta.get("execution_environment") if isinstance(meta.get("execution_environment"), dict) else {}
+    device = meta.get("device") if isinstance(meta.get("device"), dict) else {}
     build_art = meta.get("build_artifact") if isinstance(meta.get("build_artifact"), dict) else {}
     software = meta.get("software") if isinstance(meta.get("software"), dict) else {}
     workload = meta.get("workload") if isinstance(meta.get("workload"), dict) else {}
+    sources = meta.get("measurement_sources") if isinstance(meta.get("measurement_sources"), dict) else {}
+    protocol = meta.get("protocol") if isinstance(meta.get("protocol"), dict) else {}
+    provenance = meta.get("evidence_provenance") if isinstance(meta.get("evidence_provenance"), dict) else {}
     metrics = report.get("metrics") if isinstance(report.get("metrics"), dict) else {}
     mem_mib = metrics.get("memory_mib") if isinstance(metrics.get("memory_mib"), dict) else {}
 
     platform_kind = exec_env.get("platform_kind")
+    is_synthetic = report.get("is_synthetic_fixture")
+    v_status = report.get("verification_status")
+    is_physical_android = platform_kind == "physical_android_arm64" and is_synthetic is False
     comp = report.get("comparison")
 
     if baseline_report is not None:
@@ -406,30 +508,161 @@ def _extract_paired_comparison(
             }
         b_meta = baseline_report.get("metadata") if isinstance(baseline_report.get("metadata"), dict) else {}
         b_env = b_meta.get("execution_environment") if isinstance(b_meta.get("execution_environment"), dict) else {}
+        b_dev = b_meta.get("device") if isinstance(b_meta.get("device"), dict) else {}
         b_art = b_meta.get("build_artifact") if isinstance(b_meta.get("build_artifact"), dict) else {}
         b_soft = b_meta.get("software") if isinstance(b_meta.get("software"), dict) else {}
         b_work = b_meta.get("workload") if isinstance(b_meta.get("workload"), dict) else {}
+        b_src = b_meta.get("measurement_sources") if isinstance(b_meta.get("measurement_sources"), dict) else {}
         b_proto = b_meta.get("protocol") if isinstance(b_meta.get("protocol"), dict) else {}
+        b_prov = b_meta.get("evidence_provenance") if isinstance(b_meta.get("evidence_provenance"), dict) else {}
         b_metrics = baseline_report.get("metrics") if isinstance(baseline_report.get("metrics"), dict) else {}
         b_mem = b_metrics.get("memory_mib") if isinstance(b_metrics.get("memory_mib"), dict) else {}
+        b_stab = b_metrics.get("stability") if isinstance(b_metrics.get("stability"), dict) else {}
 
         if baseline_report.get("report_id") == report.get("report_id"):
             errors.append("baseline_report.report_id must differ from candidate report_id")
-        if b_env.get("platform_kind") != platform_kind:
-            errors.append("baseline_report platform_kind does not match candidate platform_kind")
-        if b_soft.get("upstream_commit") != software.get("upstream_commit"):
-            errors.append("baseline_report upstream_commit does not match candidate upstream_commit")
-        if b_art.get("build_configuration") != build_art.get("build_configuration"):
-            errors.append("baseline_report build_configuration does not match candidate build_configuration")
+        if baseline_report.get("is_synthetic_fixture") != is_synthetic:
+            errors.append("baseline_report.is_synthetic_fixture does not match candidate is_synthetic_fixture")
+
+        b_vstatus = baseline_report.get("verification_status")
+        if b_vstatus not in ("REMOTE_VERIFIED", "LOCAL_VERIFIED"):
+            errors.append(
+                f"baseline_report.verification_status ({b_vstatus!r}) must be verified (REMOTE_VERIFIED or LOCAL_VERIFIED)"
+            )
+        if v_status == "LOCAL_VERIFIED" and b_vstatus != "LOCAL_VERIFIED":
+            errors.append("LOCAL_VERIFIED candidate requires a LOCAL_VERIFIED baseline_report")
+
+        for env_key in ("platform_kind", "host_os", "cpu_arch"):
+            if b_env.get(env_key) != exec_env.get(env_key):
+                errors.append(f"baseline_report execution_environment.{env_key} does not match candidate")
+
+        for dev_key in (
+            "model",
+            "soc",
+            "ram_mib",
+            "android_version",
+            "gpu_model",
+            "gpu_driver_version",
+            "vulkan_api_version",
+            "device_alias_redacted",
+        ):
+            if b_dev.get(dev_key) != device.get(dev_key):
+                errors.append(f"baseline_report device.{dev_key} does not match candidate device.{dev_key}")
+
+        for art_key in ("artifact_kind", "build_configuration", "package_id", "modprep_rules_version"):
+            if b_art.get(art_key) != build_art.get(art_key):
+                errors.append(f"baseline_report build_artifact.{art_key} does not match candidate")
+        if v_status == "LOCAL_VERIFIED" and not b_art.get("artifact_sha256"):
+            errors.append("LOCAL_VERIFIED baseline_report requires build_artifact.artifact_sha256")
+
+        for soft_key in ("rimworld_version", "upstream_repo", "upstream_commit", "dotnet_runtime_version"):
+            if b_soft.get(soft_key) != software.get(soft_key):
+                errors.append(f"baseline_report software.{soft_key} does not match candidate")
+
+        b_dlcs = b_soft.get("active_dlcs")
+        c_dlcs = software.get("active_dlcs")
+        if (
+            not isinstance(b_dlcs, list)
+            or not isinstance(c_dlcs, list)
+            or len(b_dlcs) != len(c_dlcs)
+            or set(b_dlcs) != set(c_dlcs)
+        ):
+            errors.append("baseline_report software.active_dlcs does not match candidate software.active_dlcs")
+
+        if isinstance(comp, dict) and isinstance(comp.get("allowed_difference_scope"), str) and comp.get("allowed_difference_scope") != "none_baseline_only":
+            scope = comp["allowed_difference_scope"]
+        elif b_work.get("ca_autonomy_mode") == workload.get("ca_autonomy_mode"):
+            scope = "ca_revision_ab_same_mods"
+        else:
+            scope = "autonomy_mode_toggle_same_mods"
+
+        _validate_mod_list_comparability(
+            b_soft.get("active_mods"),
+            software.get("active_mods"),
+            scope,
+            prefix="baseline_report.metadata.software.active_mods",
+            errors=errors,
+        )
+        if scope == "autonomy_mode_toggle_same_mods":
+            if b_work.get("ca_autonomy_mode") != "classic" or workload.get("ca_autonomy_mode") == "classic":
+                errors.append(
+                    "autonomy_mode_toggle_same_mods requires baseline ca_autonomy_mode='classic' and non-classic candidate"
+                )
+        elif scope == "ca_revision_ab_same_mods":
+            if (
+                b_work.get("ca_autonomy_mode") != workload.get("ca_autonomy_mode")
+                or b_work.get("ca_strategic_profile") != workload.get("ca_strategic_profile")
+            ):
+                errors.append(
+                    "ca_revision_ab_same_mods requires identical ca_autonomy_mode and ca_strategic_profile"
+                )
+        elif scope == "ca_mod_enablement_delta":
+            if b_work.get("ca_autonomy_mode") != "classic":
+                errors.append("ca_mod_enablement_delta requires baseline ca_autonomy_mode='classic'")
+
         for w_key in (
             "scenario_id",
+            "scenario_category",
+            "population_tier",
+            "pawn_count",
+            "animal_count",
+            "map_size",
             "save_id_hash",
             "simulation_speed",
             "target_fps_cap",
             "port17_schedule_mode",
+            "ca_performance_profile",
+            "graphics_settings",
         ):
             if b_work.get(w_key) != workload.get(w_key):
                 errors.append(f"baseline_report workload.{w_key} does not match candidate workload.{w_key}")
+
+        for src_key in ("frame_timing_source", "tps_source", "memory_source", "thermal_power_source"):
+            if b_src.get(src_key) != sources.get(src_key):
+                errors.append(f"baseline_report measurement_sources.{src_key} does not match candidate")
+
+        for p_key in ("warmup_seconds", "measurement_seconds", "adb_connection_mode", "thermal_start_status", "repeat_count"):
+            b_val = b_proto.get(p_key)
+            c_val = protocol.get(p_key)
+            if p_key in ("warmup_seconds", "measurement_seconds") and _is_finite_number(b_val) and _is_finite_number(c_val):
+                if abs(float(b_val) - float(c_val)) > 1e-6:
+                    errors.append(f"baseline_report protocol.{p_key} does not match candidate protocol.{p_key}")
+            elif b_val != c_val:
+                errors.append(f"baseline_report protocol.{p_key} does not match candidate protocol.{p_key}")
+
+        if is_physical_android and b_proto.get("thermal_start_status") not in (0, 1):
+            errors.append("physical Android baseline_report requires protocol.thermal_start_status in (0, 1)")
+
+        _validate_thermal_start_comparability(
+            b_proto.get("thermal_start_celsius"),
+            protocol.get("thermal_start_celsius"),
+            is_physical_android=is_physical_android,
+            prefix="baseline_report.metadata.protocol.thermal_start_celsius",
+            errors=errors,
+        )
+
+        if b_prov.get("collector_execution_host") != provenance.get("collector_execution_host"):
+            errors.append("baseline_report evidence_provenance.collector_execution_host does not match candidate")
+        if is_physical_android:
+            b_raw = b_prov.get("raw_log_bundle_sha256")
+            c_raw = provenance.get("raw_log_bundle_sha256")
+            if not b_raw or b_raw == c_raw:
+                errors.append(
+                    "physical Android baseline_report requires a distinct non-null raw_log_bundle_sha256"
+                )
+            if not _is_strict_int(b_prov.get("port17_perf_samples_captured")) or b_prov["port17_perf_samples_captured"] < 1:
+                errors.append("physical Android baseline_report requires port17_perf_samples_captured >= 1")
+
+        b_crash = b_stab.get("crash_count")
+        if not _is_strict_int(b_crash) or b_crash != 0:
+            errors.append("baseline_report must have stability.crash_count == 0")
+        if is_physical_android:
+            if not _is_strict_int(b_stab.get("anr_count")) or b_stab.get("anr_count") != 0:
+                errors.append("physical Android baseline_report must have stability.anr_count == 0")
+            if not _is_strict_int(b_stab.get("save_corruption_count")) or b_stab.get("save_corruption_count") != 0:
+                errors.append("physical Android baseline_report must have stability.save_corruption_count == 0")
+            if b_stab.get("save_roundtrip_verified") is not True:
+                errors.append("physical Android baseline_report must have stability.save_roundtrip_verified == true")
 
         mem_metric = "android_pss" if platform_kind == "physical_android_arm64" else "process_rss"
         if isinstance(comp, dict) and isinstance(comp.get("memory_comparison_metric"), str):
@@ -439,7 +672,14 @@ def _extract_paired_comparison(
 
         base_tps = b_metrics.get("actual_tps")
         base_mem_val = b_mem.get(mem_metric)
-        rep_cnt = b_proto.get("repeat_count") if _is_strict_int(b_proto.get("repeat_count")) else 1
+        if isinstance(comp, dict) and _is_strict_int(comp.get("paired_repeat_count")):
+            rep_cnt = comp["paired_repeat_count"]
+        elif _is_strict_int(protocol.get("repeat_count")):
+            rep_cnt = protocol["repeat_count"]
+        elif _is_strict_int(b_proto.get("repeat_count")):
+            rep_cnt = b_proto["repeat_count"]
+        else:
+            rep_cnt = 1
     else:
         if comp is None:
             return {
@@ -462,10 +702,16 @@ def _extract_paired_comparison(
                 "paired_repeat_count": 0,
             }
         if comp.get("comparison_role") == "baseline_only":
+            if comp.get("allowed_difference_scope") != "none_baseline_only":
+                errors.append(
+                    "$.comparison.allowed_difference_scope: baseline_only requires 'none_baseline_only'"
+                )
+            if comp.get("pairing_method") != "none_baseline_only":
+                errors.append("$.comparison.pairing_method: baseline_only requires 'none_baseline_only'")
             return {
                 "has_paired_baseline": False,
-                "comparable": True,
-                "errors": [],
+                "comparable": len(errors) == 0,
+                "errors": errors,
                 "computed_tps_regression_pct": None,
                 "computed_memory_delta_mib": None,
                 "memory_comparison_metric": comp.get("memory_comparison_metric"),
@@ -476,14 +722,87 @@ def _extract_paired_comparison(
             errors.append("$.comparison.baseline_report_id: must be non-null and distinct from report_id")
         if comp.get("pairing_method") == "none_baseline_only":
             errors.append("$.comparison.pairing_method: candidate_vs_baseline cannot use none_baseline_only")
+        scope = comp.get("allowed_difference_scope")
+        if scope == "none_baseline_only":
+            errors.append(
+                "$.comparison.allowed_difference_scope: candidate_vs_baseline cannot use none_baseline_only"
+            )
         if comp.get("workload_identity_matched") is not True:
             errors.append("$.comparison.workload_identity_matched: must be true for comparable paired runs")
+
+        if comp.get("baseline_is_synthetic_fixture") != is_synthetic:
+            errors.append(
+                "$.comparison.baseline_is_synthetic_fixture: must match candidate $.is_synthetic_fixture"
+            )
+        b_vstatus = comp.get("baseline_verification_status")
+        if b_vstatus not in ("REMOTE_VERIFIED", "LOCAL_VERIFIED"):
+            errors.append(
+                f"$.comparison.baseline_verification_status: must be REMOTE_VERIFIED or LOCAL_VERIFIED, got {b_vstatus!r}"
+            )
+        if v_status == "LOCAL_VERIFIED" and b_vstatus != "LOCAL_VERIFIED":
+            errors.append(
+                "$.comparison.baseline_verification_status: LOCAL_VERIFIED candidate requires LOCAL_VERIFIED baseline"
+            )
+
+        if comp.get("baseline_device_alias_redacted") != device.get("device_alias_redacted"):
+            errors.append(
+                "$.comparison.baseline_device_alias_redacted: must match $.metadata.device.device_alias_redacted"
+            )
+        if comp.get("baseline_gpu_driver_version") != device.get("gpu_driver_version"):
+            errors.append(
+                "$.comparison.baseline_gpu_driver_version: must match $.metadata.device.gpu_driver_version"
+            )
         if comp.get("baseline_upstream_commit") != software.get("upstream_commit"):
             errors.append("$.comparison.baseline_upstream_commit: must match $.metadata.software.upstream_commit")
         if comp.get("baseline_build_configuration") != build_art.get("build_configuration"):
             errors.append(
                 "$.comparison.baseline_build_configuration: must match $.metadata.build_artifact.build_configuration"
             )
+        if v_status == "LOCAL_VERIFIED" and not comp.get("baseline_artifact_sha256"):
+            errors.append(
+                "$.comparison.baseline_artifact_sha256: required for LOCAL_VERIFIED candidate_vs_baseline comparisons"
+            )
+        if comp.get("baseline_rimworld_version") != software.get("rimworld_version"):
+            errors.append(
+                "$.comparison.baseline_rimworld_version: must match $.metadata.software.rimworld_version"
+            )
+        if comp.get("baseline_dotnet_runtime_version") != software.get("dotnet_runtime_version"):
+            errors.append(
+                "$.comparison.baseline_dotnet_runtime_version: must match $.metadata.software.dotnet_runtime_version"
+            )
+
+        b_dlcs = comp.get("baseline_active_dlcs")
+        c_dlcs = software.get("active_dlcs")
+        if (
+            not isinstance(b_dlcs, list)
+            or not isinstance(c_dlcs, list)
+            or len(b_dlcs) != len(c_dlcs)
+            or set(b_dlcs) != set(c_dlcs)
+        ):
+            errors.append("$.comparison.baseline_active_dlcs: must match $.metadata.software.active_dlcs")
+
+        _validate_mod_list_comparability(
+            comp.get("baseline_active_mods"),
+            software.get("active_mods"),
+            scope,
+            prefix="$.comparison.baseline_active_mods",
+            errors=errors,
+        )
+        if scope == "autonomy_mode_toggle_same_mods":
+            if comp.get("baseline_autonomy_mode") != "classic" or workload.get("ca_autonomy_mode") == "classic":
+                errors.append(
+                    "$.comparison.baseline_autonomy_mode: autonomy_mode_toggle_same_mods requires 'classic' baseline and non-classic candidate"
+                )
+        elif scope == "ca_revision_ab_same_mods":
+            if comp.get("baseline_autonomy_mode") != workload.get("ca_autonomy_mode"):
+                errors.append(
+                    "$.comparison.baseline_autonomy_mode: ca_revision_ab_same_mods requires matching ca_autonomy_mode"
+                )
+        elif scope == "ca_mod_enablement_delta":
+            if comp.get("baseline_autonomy_mode") != "classic":
+                errors.append(
+                    "$.comparison.baseline_autonomy_mode: ca_mod_enablement_delta requires 'classic' baseline"
+                )
 
         field_pairs = (
             ("baseline_scenario_id", "scenario_id"),
@@ -491,6 +810,7 @@ def _extract_paired_comparison(
             ("baseline_simulation_speed", "simulation_speed"),
             ("baseline_target_fps_cap", "target_fps_cap"),
             ("baseline_port17_schedule_mode", "port17_schedule_mode"),
+            ("baseline_graphics_settings", "graphics_settings"),
         )
         for comp_field, work_field in field_pairs:
             if comp.get(comp_field) != workload.get(work_field):
@@ -498,12 +818,23 @@ def _extract_paired_comparison(
                     f"$.comparison.{comp_field} ({comp.get(comp_field)!r}) != $.metadata.workload.{work_field} ({workload.get(work_field)!r})"
                 )
 
+        b_meas_sec = comp.get("baseline_measurement_seconds")
+        c_meas_sec = protocol.get("measurement_seconds")
+        if not _is_finite_number(b_meas_sec) or not _is_finite_number(c_meas_sec) or abs(float(b_meas_sec) - float(c_meas_sec)) > 1e-6:
+            errors.append(
+                f"$.comparison.baseline_measurement_seconds ({b_meas_sec!r}) != $.metadata.protocol.measurement_seconds ({c_meas_sec!r})"
+            )
+
+        _validate_thermal_start_comparability(
+            comp.get("baseline_thermal_start_celsius"),
+            protocol.get("thermal_start_celsius"),
+            is_physical_android=is_physical_android,
+            prefix="$.comparison.baseline_thermal_start_celsius",
+            errors=errors,
+        )
+
         mem_metric = comp.get("memory_comparison_metric")
-        if (
-            platform_kind == "physical_android_arm64"
-            and report.get("is_synthetic_fixture") is False
-            and mem_metric != "android_pss"
-        ):
+        if is_physical_android and mem_metric != "android_pss":
             errors.append(
                 "$.comparison.memory_comparison_metric: physical Android comparisons must use 'android_pss'"
             )
@@ -516,7 +847,13 @@ def _extract_paired_comparison(
         else:
             base_tps = base_meas.get("actual_tps")
             base_mem_val = base_meas.get("memory_steady_state_mib")
+
         rep_cnt = comp.get("paired_repeat_count") if _is_strict_int(comp.get("paired_repeat_count")) else 0
+        agg_stat = comp.get("aggregation_statistic")
+        if rep_cnt == 1 and agg_stat != "single_run":
+            errors.append("$.comparison.aggregation_statistic: paired_repeat_count == 1 requires 'single_run'")
+        elif rep_cnt > 1 and agg_stat == "single_run":
+            errors.append("$.comparison.aggregation_statistic: paired_repeat_count > 1 cannot use 'single_run'")
 
     cand_tps = metrics.get("actual_tps")
     cand_mem_val = mem_mib.get(mem_metric) if isinstance(mem_metric, str) else None
@@ -822,19 +1159,200 @@ def validate_benchmark_semantics(report: Any) -> list[str]:
     return errors
 
 
+def _validate_full_report(report: Any, schema: dict[str, Any]) -> list[str]:
+    schema_errs = validate_json_schema(report, schema)
+    if schema_errs or not isinstance(report, dict):
+        return schema_errs
+    return validate_benchmark_semantics(report)
+
+
+def _aggregate_trial_values(values: list[float], stat: str) -> float:
+    if stat == "trimmed_mean" and len(values) >= 3:
+        trimmed = sorted(values)[1:-1]
+        return float(sum(trimmed) / len(trimmed))
+    return float(statistics.median(values))
+
+
+def _evaluate_physical_repeat_trials(
+    report: dict[str, Any],
+    repeat_trial_pairs: Any,
+    *,
+    expected_repeat_count: int,
+    expected_tps_reg: float | None,
+    expected_mem_delta: float | None,
+    aggregation_stat: str,
+    schema: dict[str, Any],
+) -> tuple[bool, list[str]]:
+    if not isinstance(repeat_trial_pairs, Sequence) or isinstance(repeat_trial_pairs, (str, bytes)):
+        return False, ["repeat_trial_pairs must be a sequence of (baseline_trial, candidate_trial) report pairs"]
+    if len(repeat_trial_pairs) < MIN_QUALIFICATION_PAIRED_REPEATS:
+        return (
+            False,
+            [
+                f"physical Android qualification requires >= {MIN_QUALIFICATION_PAIRED_REPEATS} paired repeat trials, "
+                f"got {len(repeat_trial_pairs)}"
+            ],
+        )
+    if _is_strict_int(expected_repeat_count) and expected_repeat_count > 0 and len(repeat_trial_pairs) != expected_repeat_count:
+        return (
+            False,
+            [
+                f"repeat_trial_pairs count ({len(repeat_trial_pairs)}) disagrees with paired_repeat_count ({expected_repeat_count})"
+            ],
+        )
+
+    r_meta = report.get("metadata") if isinstance(report.get("metadata"), dict) else {}
+    r_dev = r_meta.get("device") if isinstance(r_meta.get("device"), dict) else {}
+    r_art = r_meta.get("build_artifact") if isinstance(r_meta.get("build_artifact"), dict) else {}
+    r_soft = r_meta.get("software") if isinstance(r_meta.get("software"), dict) else {}
+    r_work = r_meta.get("workload") if isinstance(r_meta.get("workload"), dict) else {}
+    r_proto = r_meta.get("protocol") if isinstance(r_meta.get("protocol"), dict) else {}
+
+    seen_trial_ids: set[str] = set()
+    seen_trial_logs: set[str] = set()
+    trial_tps_regs: list[float] = []
+    trial_mem_deltas: list[float] = []
+    errors: list[str] = []
+
+    for idx, pair in enumerate(repeat_trial_pairs):
+        if (
+            not isinstance(pair, Sequence)
+            or isinstance(pair, (str, bytes))
+            or len(pair) != 2
+            or not isinstance(pair[0], dict)
+            or not isinstance(pair[1], dict)
+        ):
+            return False, [f"repeat_trial_pairs[{idx}]: expected (baseline_dict, candidate_dict) pair"]
+        base_t, cand_t = pair[0], pair[1]
+
+        for role, t_rep in (("baseline", base_t), ("candidate", cand_t)):
+            t_errs = _validate_full_report(t_rep, schema)
+            if t_errs:
+                errors.append(f"repeat_trial_pairs[{idx}].{role} invalid: {t_errs[0]}")
+                continue
+            if t_rep.get("is_synthetic_fixture") is not False:
+                errors.append(f"repeat_trial_pairs[{idx}].{role} cannot be a synthetic fixture")
+            if t_rep.get("verification_status") != "LOCAL_VERIFIED":
+                errors.append(f"repeat_trial_pairs[{idx}].{role} must have verification_status='LOCAL_VERIFIED'")
+            t_meta = t_rep.get("metadata", {})
+            t_env = t_meta.get("execution_environment", {})
+            if t_env.get("platform_kind") != "physical_android_arm64":
+                errors.append(f"repeat_trial_pairs[{idx}].{role} must target physical_android_arm64")
+
+            rid = t_rep.get("report_id")
+            if not isinstance(rid, str) or rid in seen_trial_ids:
+                errors.append(f"repeat_trial_pairs[{idx}].{role} duplicate or invalid report_id {rid!r}")
+            else:
+                seen_trial_ids.add(rid)
+
+            raw_sha = t_meta.get("evidence_provenance", {}).get("raw_log_bundle_sha256")
+            if not isinstance(raw_sha, str) or not raw_sha or raw_sha in seen_trial_logs:
+                errors.append(
+                    f"repeat_trial_pairs[{idx}].{role} duplicate or missing raw_log_bundle_sha256 {raw_sha!r}"
+                )
+            else:
+                seen_trial_logs.add(raw_sha)
+
+            t_stab = t_rep.get("metrics", {}).get("stability", {})
+            if (
+                t_stab.get("crash_count") != 0
+                or t_stab.get("anr_count") != 0
+                or t_stab.get("save_corruption_count") != 0
+                or t_stab.get("save_roundtrip_verified") is not True
+            ):
+                errors.append(f"repeat_trial_pairs[{idx}].{role} failed stability or save integrity")
+
+        pair_comp = _extract_paired_comparison(cand_t, baseline_report=base_t)
+        if not pair_comp["comparable"] or pair_comp["memory_comparison_metric"] != "android_pss":
+            errors.append(f"repeat_trial_pairs[{idx}] failed comparability: {pair_comp['errors']}")
+        elif pair_comp["computed_tps_regression_pct"] is None or pair_comp["computed_memory_delta_mib"] is None:
+            errors.append(f"repeat_trial_pairs[{idx}] missing computed TPS or PSS delta")
+        else:
+            trial_tps_regs.append(float(pair_comp["computed_tps_regression_pct"]))
+            trial_mem_deltas.append(float(pair_comp["computed_memory_delta_mib"]))
+
+        c_meta = cand_t.get("metadata") if isinstance(cand_t.get("metadata"), dict) else {}
+        if c_meta.get("device") != r_dev:
+            errors.append(f"repeat_trial_pairs[{idx}].candidate device does not match aggregate report device")
+        c_art = c_meta.get("build_artifact") if isinstance(c_meta.get("build_artifact"), dict) else {}
+        for k in ("artifact_kind", "build_configuration", "package_id", "artifact_sha256", "modprep_rules_version"):
+            if c_art.get(k) != r_art.get(k):
+                errors.append(f"repeat_trial_pairs[{idx}].candidate build_artifact.{k} does not match aggregate report")
+        c_soft = c_meta.get("software") if isinstance(c_meta.get("software"), dict) else {}
+        for k in ("rimworld_version", "upstream_commit", "ca_commit", "dotnet_runtime_version", "active_dlcs", "active_mods"):
+            if c_soft.get(k) != r_soft.get(k):
+                errors.append(f"repeat_trial_pairs[{idx}].candidate software.{k} does not match aggregate report")
+        c_work = c_meta.get("workload") if isinstance(c_meta.get("workload"), dict) else {}
+        for k in (
+            "scenario_id",
+            "save_id_hash",
+            "simulation_speed",
+            "target_fps_cap",
+            "port17_schedule_mode",
+            "ca_performance_profile",
+            "ca_autonomy_mode",
+            "ca_strategic_profile",
+            "graphics_settings",
+        ):
+            if c_work.get(k) != r_work.get(k):
+                errors.append(f"repeat_trial_pairs[{idx}].candidate workload.{k} does not match aggregate report")
+        c_proto = c_meta.get("protocol") if isinstance(c_meta.get("protocol"), dict) else {}
+        c_ms = c_proto.get("measurement_seconds")
+        r_ms = r_proto.get("measurement_seconds")
+        if not _is_finite_number(c_ms) or not _is_finite_number(r_ms) or abs(float(c_ms) - float(r_ms)) > 1e-6:
+            errors.append(f"repeat_trial_pairs[{idx}].candidate measurement_seconds does not match aggregate report")
+
+    if errors or len(trial_tps_regs) != len(repeat_trial_pairs) or len(trial_mem_deltas) != len(repeat_trial_pairs):
+        return False, errors or ["incomplete repeat trial deltas"]
+
+    agg_tps = _aggregate_trial_values(trial_tps_regs, aggregation_stat)
+    agg_mem = _aggregate_trial_values(trial_mem_deltas, aggregation_stat)
+    if agg_tps > PROVISIONAL_TPS_REGRESSION_LIMIT_PCT or agg_mem > PROVISIONAL_MEMORY_DELTA_LIMIT_MIB:
+        return (
+            False,
+            [
+                f"aggregated repeat trial deltas exceed provisional limits "
+                f"(tps_reg={agg_tps:.4f}%, mem_delta={agg_mem:.4f} MiB)"
+            ],
+        )
+    if expected_tps_reg is not None and abs(agg_tps - expected_tps_reg) > DELTA_TOLERANCE:
+        return (
+            False,
+            [f"aggregate report TPS regression ({expected_tps_reg:.4f}) disagrees with repeat trials ({agg_tps:.4f})"],
+        )
+    if expected_mem_delta is not None and abs(agg_mem - expected_mem_delta) > DELTA_TOLERANCE:
+        return (
+            False,
+            [f"aggregate report PSS delta ({expected_mem_delta:.4f}) disagrees with repeat trials ({agg_mem:.4f})"],
+        )
+
+    return True, []
+
+
 def evaluate_provisional_targets(
     report: Any,
     *,
     baseline_report: dict[str, Any] | None = None,
+    repeat_trial_pairs: Sequence[tuple[dict[str, Any], dict[str, Any]]] | None = None,
+    schema: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Fail-closed evaluation of CA-001 Section 11.1 provisional targets using paired measurements.
+    """Fail-closed evaluation of CA-001 Section 11.1 provisional AI-overhead and basic stability targets.
 
-    Every metric gate and aggregate status evaluates strictly to one of:
-    ``PASS``, ``FAIL``, ``NOT_MEASURED``, or ``NOT_APPLICABLE``.
-    Missing, synthetic, PC-local, non-comparable, or unverified reports NEVER qualify Android performance.
+    Scope:
+    - Evaluates ONLY the four provisional AI-overhead & basic stability gates
+      (``tps_regression_gate <= 5.0%``, ``memory_delta_gate <= 50.0 MiB``, ``stability_gate`` 0 crashes/ANRs,
+      ``save_integrity_gate`` 0 save corruptions & round-trip verified). Full 30/60 FPS frame-pacing, thermal
+      endurance, and battery release qualification are evaluated separately in CA-002/CA-011/CA-012.
+    - Every gate evaluates strictly to ``PASS``, ``FAIL``, ``NOT_MEASURED``, or ``NOT_APPLICABLE``.
+    - Structurally or semantically invalid candidate or baseline reports NEVER pass or qualify.
+    - An embedded ``comparison`` summary alone (without ``repeat_trial_pairs`` containing >=3 distinct
+      validated physical Android paired trial reports) NEVER grants ``qualifies_android_performance``
+      (leaving ``android_qualification_status == 'NOT_MEASURED'`` when valid).
     """
     if not isinstance(report, dict):
         return {
+            "evaluation_scope": EVALUATION_SCOPE,
+            "report_valid": False,
             "tps_regression_gate": "FAIL",
             "memory_delta_gate": "FAIL",
             "stability_gate": "FAIL",
@@ -845,6 +1363,13 @@ def evaluate_provisional_targets(
             "computed_tps_regression_pct": None,
             "computed_memory_delta_mib": None,
         }
+
+    active_schema = schema if schema is not None else _get_default_benchmark_schema()
+    report_validation_errors = _validate_full_report(report, active_schema)
+    baseline_validation_errors = (
+        _validate_full_report(baseline_report, active_schema) if baseline_report is not None else []
+    )
+    report_valid = len(report_validation_errors) == 0 and len(baseline_validation_errors) == 0
 
     meta = report.get("metadata") if isinstance(report.get("metadata"), dict) else {}
     exec_env = meta.get("execution_environment") if isinstance(meta.get("execution_environment"), dict) else {}
@@ -876,7 +1401,7 @@ def evaluate_provisional_targets(
     elif not comp_eval["has_paired_baseline"]:
         tps_gate = "NOT_MEASURED"
         mem_gate = "NOT_MEASURED"
-    elif not comp_eval["comparable"]:
+    elif not comp_eval["comparable"] or baseline_validation_errors:
         tps_gate = "FAIL"
         mem_gate = "FAIL"
     else:
@@ -934,9 +1459,9 @@ def evaluate_provisional_targets(
     else:
         save_gate = "PASS"
 
-    # 4. Aggregate target evaluation
+    # 4. Aggregate provisional threshold evaluation (must NEVER pass if report or baseline is invalid)
     all_gates = (tps_gate, mem_gate, stability_gate, save_gate)
-    if "FAIL" in all_gates:
+    if not report_valid or "FAIL" in all_gates:
         aggregate_status = "FAIL"
     elif is_classic_baseline and baseline_report is None:
         aggregate_status = "NOT_APPLICABLE"
@@ -949,12 +1474,23 @@ def evaluate_provisional_targets(
     else:
         aggregate_status = "NOT_MEASURED"
 
-    # 5. Physical Android qualification gate (fail-closed)
-    if is_synthetic is not False or platform_kind != "physical_android_arm64":
-        android_qual_status = "NOT_APPLICABLE"
+    # 5. Physical Android qualification gate (strictly separated from provisional threshold PASS)
+    if not report_valid:
+        android_qual_status = "FAIL"
+        qualifies_android = False
+    elif is_synthetic is not False or platform_kind != "physical_android_arm64":
+        if repeat_trial_pairs is not None:
+            android_qual_status = "FAIL"
+        else:
+            android_qual_status = "NOT_APPLICABLE"
         qualifies_android = False
     elif aggregate_status == "FAIL":
         android_qual_status = "FAIL"
+        qualifies_android = False
+    elif repeat_trial_pairs is None:
+        # Embedded comparison summary alone (or a single pair without multi-repeat artifacts)
+        # NEVER grants physical Android qualification; remains NOT_MEASURED pending CA-002+ Device Lab runs.
+        android_qual_status = "NOT_MEASURED"
         qualifies_android = False
     elif (
         v_status == "LOCAL_VERIFIED"
@@ -964,20 +1500,36 @@ def evaluate_provisional_targets(
         and stability_gate == "PASS"
         and save_gate == "PASS"
         and comp_eval["memory_comparison_metric"] == "android_pss"
-        and comp_eval["paired_repeat_count"] >= 3
+        and comp_eval["paired_repeat_count"] >= MIN_QUALIFICATION_PAIRED_REPEATS
         and provenance.get("collector_execution_host") == "local_owner_workstation"
         and bool(provenance.get("raw_log_bundle_sha256"))
         and _is_strict_int(provenance.get("port17_perf_samples_captured"))
         and provenance["port17_perf_samples_captured"] >= 1
         and bool(build_art.get("artifact_sha256"))
     ):
-        android_qual_status = "PASS"
-        qualifies_android = True
+        agg_stat = comp.get("aggregation_statistic", "median") if isinstance(comp, dict) else "median"
+        trials_ok, _ = _evaluate_physical_repeat_trials(
+            report,
+            repeat_trial_pairs,
+            expected_repeat_count=comp_eval["paired_repeat_count"],
+            expected_tps_reg=computed_tps_reg,
+            expected_mem_delta=computed_mem_delta,
+            aggregation_stat=agg_stat if isinstance(agg_stat, str) else "median",
+            schema=active_schema,
+        )
+        if trials_ok:
+            android_qual_status = "PASS"
+            qualifies_android = True
+        else:
+            android_qual_status = "FAIL"
+            qualifies_android = False
     else:
-        android_qual_status = "NOT_MEASURED"
+        android_qual_status = "FAIL"
         qualifies_android = False
 
     return {
+        "evaluation_scope": EVALUATION_SCOPE,
+        "report_valid": report_valid,
         "tps_regression_gate": tps_gate,
         "memory_delta_gate": mem_gate,
         "stability_gate": stability_gate,

@@ -93,11 +93,22 @@
   },
   "comparison": {
     "comparison_role": "candidate_vs_baseline",
+    "allowed_difference_scope": "autonomy_mode_toggle_same_mods",
     "baseline_report_id": "synthetic-10pawn-classic-baseline-v1",
+    "baseline_verification_status": "REMOTE_VERIFIED",
+    "baseline_is_synthetic_fixture": true,
+    "baseline_device_alias_redacted": "synthetic-host",
+    "baseline_gpu_driver_version": null,
     "baseline_ca_commit": "NONE_CLASSIC_BASELINE",
     "baseline_upstream_commit": "26f3d5876eccc6f9ebf00a38dc9ed9f41ce2e3ac",
     "baseline_artifact_sha256": null,
     "baseline_build_configuration": "NotApplicable",
+    "baseline_rimworld_version": "1.7.4998-mock-contract",
+    "baseline_dotnet_runtime_version": "10.0.15",
+    "baseline_active_dlcs": [],
+    "baseline_active_mods": [
+      "thisisnotflag.colonyautonomy.synthetic"
+    ],
     "baseline_autonomy_mode": "classic",
     "workload_identity_matched": true,
     "baseline_scenario_id": "syn-10pawn-normal-01",
@@ -105,6 +116,15 @@
     "baseline_simulation_speed": "3x",
     "baseline_target_fps_cap": 60,
     "baseline_port17_schedule_mode": "not_applicable",
+    "baseline_graphics_settings": {
+      "render_resolution_px": null,
+      "ui_scale": null,
+      "plant_wind_sway": null,
+      "texture_compression_astc": null,
+      "camera_zoom_tier": null
+    },
+    "baseline_thermal_start_celsius": null,
+    "baseline_measurement_seconds": 30.0,
     "pairing_method": "synthetic_deterministic_pair",
     "paired_repeat_count": 3,
     "aggregation_statistic": "median",
