@@ -1,0 +1,124 @@
+# ==============================================================================
+# Colony Autonomy — Git Ignore Rules
+# Strict protection against committing proprietary RimWorld files, game saves,
+# signing credentials, raw device diagnostics, or build artifacts.
+# ==============================================================================
+
+# Proprietary RimWorld / Waylith / DLC binaries and content (NEVER COMMIT)
+RimWorld.exe
+RimWorld.dll
+RimWorldWin64.exe
+RimWorldLinux
+Assembly-CSharp*.dll
+UnityStubs.dll
+Waylith*.dll
+Brutal.*.dll
+0Harmony.dll
+Assets.zip
+*.pck
+*.spv-cache
+*.astc
+*.ktx
+*.ktx2
+*.dds
+*.ogg
+*.wav
+*.bank
+Data/Core/
+Data/Royalty/
+Data/Ideology/
+Data/Biotech/
+Data/Anomaly/
+Data/Odyssey/
+
+# RimWorld saves, player configs, and raw logs (NEVER COMMIT)
+*.rws
+*.rws.old
+ModsConfig.xml
+Prefs.xml
+KeyPrefs.xml
+Knowledge.xml
+Player.log
+Player-prev.log
+
+# Android packages, native binaries, and signing credentials (NEVER COMMIT)
+*.apk
+*.aab
+*.ap_
+*.dex
+*.so
+*.dylib
+*.dll
+*.exe
+*.pdb
+*.mdb
+*.keystore
+*.jks
+*.p12
+*.pfx
+*.pem
+*.key
+*.crt
+*.der
+local.properties
+
+# Secrets and local environment overrides (NEVER COMMIT)
+.env
+.env.*
+*.secret
+agent.txt
+agentcmd.txt
+runtime.env
+runtime.properties
+
+# Raw / unredacted device diagnostic dumps (NEVER COMMIT)
+memdump-*.txt
+controls-*.txt
+tombstone*
+stderr*.txt
+*.perfetto-trace
+*.pftrace
+*.ctrace
+*.hprof
+*.etl
+
+# External upstream checkouts and local build workspaces
+external/
+downloads/
+build/
+dist/
+out/
+artifacts/
+.device-lab/
+
+# .NET / C# build outputs
+bin/
+obj/
+TestResults/
+*.user
+*.suo
+.vs/
+
+# Gradle / Android Studio / IDE caches
+.gradle/
+.idea/
+.vscode/*
+!.vscode/extensions.json
+*.iml
+
+# Python caches and virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+.coverage
+htmlcov/
+
+# OS metadata
+.DS_Store
+Thumbs.db
+*~

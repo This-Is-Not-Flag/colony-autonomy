@@ -1,0 +1,465 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/This-Is-Not-Flag/colony-autonomy/schemas/benchmark-report.schema.json",
+  "title": "Colony Autonomy Benchmark Report Schema v1.0.0",
+  "description": "Machine-readable schema for synthetic algorithm benchmarks, controlled overhead benchmarks, divergent autonomous gameplay scenarios, and redacted physical Android device qualification reports.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "report_id",
+    "generated_at_utc",
+    "benchmark_class",
+    "verification_status",
+    "is_synthetic_fixture",
+    "metadata",
+    "metrics",
+    "variance_and_limitations"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0.0"
+    },
+    "report_id": {
+      "type": "string",
+      "minLength": 4,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9._-]+$"
+    },
+    "generated_at_utc": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+    },
+    "benchmark_class": {
+      "type": "string",
+      "enum": [
+        "controlled_overhead",
+        "divergent_autonomous_gameplay",
+        "synthetic_algorithm",
+        "physical_device_qualification"
+      ]
+    },
+    "verification_status": {
+      "type": "string",
+      "enum": [
+        "REMOTE_VERIFIED",
+        "LOCAL_VERIFIED",
+        "LOCAL_REQUIRED",
+        "NOT_TESTED",
+        "BLOCKED",
+        "NOT_APPLICABLE"
+      ]
+    },
+    "is_synthetic_fixture": {
+      "type": "boolean"
+    },
+    "metadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "device",
+        "software",
+        "workload",
+        "protocol"
+      ],
+      "properties": {
+        "device": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "model",
+            "soc",
+            "ram_mib",
+            "android_version",
+            "gpu_model",
+            "gpu_driver_version",
+            "device_alias_redacted"
+          ],
+          "properties": {
+            "model": { "type": "string", "minLength": 1 },
+            "soc": { "type": "string", "minLength": 1 },
+            "ram_mib": { "type": "integer", "minimum": 256 },
+            "android_version": { "type": "string", "minLength": 1 },
+            "gpu_model": { "type": "string", "minLength": 1 },
+            "gpu_driver_version": { "type": "string", "minLength": 1 },
+            "device_alias_redacted": {
+              "type": "string",
+              "pattern": "^(synthetic-host|device-[0-9a-f]{6,16})$"
+            }
+          }
+        },
+        "software": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "rimworld_version",
+            "upstream_repo",
+            "upstream_commit",
+            "ca_commit",
+            "dotnet_runtime_version",
+            "active_dlcs",
+            "active_mods",
+            "mod_count"
+          ],
+          "properties": {
+            "rimworld_version": { "type": "string", "minLength": 3 },
+            "upstream_repo": { "type": "string", "minLength": 1 },
+            "upstream_commit": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$"
+            },
+            "ca_commit": {
+              "type": "string",
+              "pattern": "^([0-9a-f]{40}|UNCOMMITTED_FIXTURE)$"
+            },
+            "dotnet_runtime_version": { "type": "string", "minLength": 3 },
+            "active_dlcs": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "enum": [
+                  "Royalty",
+                  "Ideology",
+                  "Biotech",
+                  "Anomaly",
+                  "Odyssey"
+                ]
+              }
+            },
+            "active_mods": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            },
+            "mod_count": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "workload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "scenario_id",
+            "scenario_category",
+            "population_tier",
+            "pawn_count",
+            "animal_count",
+            "map_size",
+            "save_id_hash",
+            "simulation_speed",
+            "target_fps_cap",
+            "port17_schedule_mode",
+            "ca_performance_profile",
+            "ca_autonomy_mode",
+            "ca_strategic_profile"
+          ],
+          "properties": {
+            "scenario_id": { "type": "string", "minLength": 2 },
+            "scenario_category": {
+              "type": "string",
+              "enum": [
+                "normal_operation",
+                "construction_heavy",
+                "resource_shortage",
+                "pathfinding_heavy",
+                "large_animal_population",
+                "combat",
+                "large_inventory",
+                "late_game_infrastructure",
+                "long_running_endurance"
+              ]
+            },
+            "population_tier": {
+              "type": "integer",
+              "enum": [3, 10, 30, 50, 100, 200]
+            },
+            "pawn_count": { "type": "integer", "minimum": 1 },
+            "animal_count": { "type": "integer", "minimum": 0 },
+            "map_size": {
+              "type": "string",
+              "pattern": "^[0-9]{2,3}x[0-9]{2,3}$"
+            },
+            "save_id_hash": {
+              "type": "string",
+              "pattern": "^(synthetic-seed-[A-Za-z0-9_-]+|sha256:[0-9a-f]{64})$"
+            },
+            "simulation_speed": {
+              "type": "string",
+              "enum": ["paused", "1x", "2x", "3x", "4x"]
+            },
+            "target_fps_cap": {
+              "type": "integer",
+              "enum": [30, 60, 90, 120]
+            },
+            "port17_schedule_mode": {
+              "type": "string",
+              "enum": ["default", "frames", "ticks", "not_applicable"]
+            },
+            "ca_performance_profile": {
+              "type": "string",
+              "enum": [
+                "economy",
+                "balanced",
+                "performance",
+                "simulation_priority",
+                "adaptive"
+              ]
+            },
+            "ca_autonomy_mode": {
+              "type": "string",
+              "enum": [
+                "classic",
+                "assisted",
+                "observer",
+                "experimenter"
+              ]
+            },
+            "ca_strategic_profile": {
+              "type": "string",
+              "pattern": "^(NONE|CA-G(0[1-9]|1[0-9]|2[0-6]))$"
+            }
+          }
+        },
+        "protocol": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "thermal_start_celsius",
+            "thermal_start_status",
+            "warmup_seconds",
+            "measurement_seconds",
+            "repeat_index",
+            "repeat_count",
+            "adb_connection_mode",
+            "tool_versions"
+          ],
+          "properties": {
+            "thermal_start_celsius": {
+              "type": ["number", "null"],
+              "minimum": 0,
+              "maximum": 100
+            },
+            "thermal_start_status": {
+              "type": ["integer", "null"],
+              "minimum": 0,
+              "maximum": 6
+            },
+            "warmup_seconds": { "type": "number", "minimum": 0 },
+            "measurement_seconds": { "type": "number", "exclusiveMinimum": 0 },
+            "repeat_index": { "type": "integer", "minimum": 1 },
+            "repeat_count": { "type": "integer", "minimum": 1 },
+            "adb_connection_mode": {
+              "type": "string",
+              "enum": ["usb", "wifi_unplugged", "not_applicable"]
+            },
+            "tool_versions": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["collector", "validator"],
+              "properties": {
+                "collector": { "type": "string", "minLength": 1 },
+                "validator": { "type": "string", "minLength": 1 },
+                "adb": { "type": ["string", "null"] },
+                "perfetto": { "type": ["string", "null"] },
+                "simpleperf": { "type": ["string", "null"] }
+              }
+            }
+          }
+        }
+      }
+    },
+    "metrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "avg_fps",
+        "frame_time_ms",
+        "actual_tps",
+        "target_tps",
+        "tick_duration_ms",
+        "cpu_usage_pct",
+        "gpu_usage_pct",
+        "memory_mib",
+        "gc",
+        "thermal_and_power",
+        "lifecycle_durations_ms",
+        "stability",
+        "ai_budget"
+      ],
+      "properties": {
+        "avg_fps": { "type": ["number", "null"], "minimum": 0 },
+        "frame_time_ms": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "p50",
+            "p95",
+            "p99",
+            "max",
+            "spike_count_over_33ms",
+            "spike_count_over_50ms"
+          ],
+          "properties": {
+            "p50": { "type": ["number", "null"], "minimum": 0 },
+            "p95": { "type": ["number", "null"], "minimum": 0 },
+            "p99": { "type": ["number", "null"], "minimum": 0 },
+            "max": { "type": ["number", "null"], "minimum": 0 },
+            "spike_count_over_33ms": { "type": ["integer", "null"], "minimum": 0 },
+            "spike_count_over_50ms": { "type": ["integer", "null"], "minimum": 0 }
+          }
+        },
+        "actual_tps": { "type": "number", "minimum": 0 },
+        "target_tps": { "type": "number", "minimum": 0 },
+        "tick_duration_ms": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mean", "p95", "p99"],
+          "properties": {
+            "mean": { "type": "number", "minimum": 0 },
+            "p95": { "type": "number", "minimum": 0 },
+            "p99": { "type": "number", "minimum": 0 }
+          }
+        },
+        "cpu_usage_pct": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["process", "main_thread", "render_thread"],
+          "properties": {
+            "process": { "type": ["number", "null"], "minimum": 0 },
+            "main_thread": { "type": ["number", "null"], "minimum": 0 },
+            "render_thread": { "type": ["number", "null"], "minimum": 0 }
+          }
+        },
+        "gpu_usage_pct": {
+          "type": ["number", "null"],
+          "minimum": 0,
+          "maximum": 100
+        },
+        "memory_mib": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "android_pss",
+            "process_rss",
+            "managed_heap",
+            "native_heap",
+            "gpu_allocated",
+            "steady_state_ai_delta"
+          ],
+          "properties": {
+            "android_pss": { "type": ["number", "null"], "minimum": 0 },
+            "process_rss": { "type": "number", "minimum": 0 },
+            "managed_heap": { "type": "number", "minimum": 0 },
+            "native_heap": { "type": ["number", "null"], "minimum": 0 },
+            "gpu_allocated": { "type": ["number", "null"], "minimum": 0 },
+            "steady_state_ai_delta": { "type": ["number", "null"] }
+          }
+        },
+        "gc": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "allocation_rate_mib_per_s",
+            "gen0_count",
+            "gen1_count",
+            "gen2_count",
+            "total_pause_ms",
+            "max_pause_ms"
+          ],
+          "properties": {
+            "allocation_rate_mib_per_s": { "type": "number", "minimum": 0 },
+            "gen0_count": { "type": "integer", "minimum": 0 },
+            "gen1_count": { "type": "integer", "minimum": 0 },
+            "gen2_count": { "type": "integer", "minimum": 0 },
+            "total_pause_ms": { "type": "number", "minimum": 0 },
+            "max_pause_ms": { "type": ["number", "null"], "minimum": 0 }
+          }
+        },
+        "thermal_and_power": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "end_thermal_status",
+            "start_temp_celsius",
+            "peak_temp_celsius",
+            "battery_drain_mah",
+            "avg_power_mw"
+          ],
+          "properties": {
+            "end_thermal_status": {
+              "type": ["integer", "null"],
+              "minimum": 0,
+              "maximum": 6
+            },
+            "start_temp_celsius": {
+              "type": ["number", "null"],
+              "minimum": 0,
+              "maximum": 110
+            },
+            "peak_temp_celsius": {
+              "type": ["number", "null"],
+              "minimum": 0,
+              "maximum": 110
+            },
+            "battery_drain_mah": { "type": ["number", "null"], "minimum": 0 },
+            "avg_power_mw": { "type": ["number", "null"], "minimum": 0 }
+          }
+        },
+        "lifecycle_durations_ms": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["startup", "def_and_mod_load", "save_write", "save_load"],
+          "properties": {
+            "startup": { "type": ["number", "null"], "minimum": 0 },
+            "def_and_mod_load": { "type": ["number", "null"], "minimum": 0 },
+            "save_write": { "type": ["number", "null"], "minimum": 0 },
+            "save_load": { "type": ["number", "null"], "minimum": 0 }
+          }
+        },
+        "stability": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["crash_count", "anr_count"],
+          "properties": {
+            "crash_count": { "type": "integer", "minimum": 0 },
+            "anr_count": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "ai_budget": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "mean_tick_overhead_us",
+            "max_tick_overhead_us",
+            "tps_regression_pct"
+          ],
+          "properties": {
+            "mean_tick_overhead_us": { "type": ["number", "null"], "minimum": 0 },
+            "max_tick_overhead_us": { "type": ["number", "null"], "minimum": 0 },
+            "tps_regression_pct": { "type": ["number", "null"] }
+          }
+        }
+      }
+    },
+    "variance_and_limitations": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "redaction_applied",
+        "unmeasured_metrics_reasons",
+        "notes"
+      ],
+      "properties": {
+        "redaction_applied": { "type": "boolean" },
+        "unmeasured_metrics_reasons": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 3 }
+        },
+        "notes": { "type": "string", "minLength": 3 }
+      }
+    }
+  }
+}

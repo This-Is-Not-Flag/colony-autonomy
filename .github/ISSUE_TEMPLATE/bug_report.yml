@@ -1,0 +1,42 @@
+name: Bug Report
+description: Report a simulation correctness, stability, AI behavior, or tooling defect.
+title: "[BUG] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Clean-Room Reminder**: Redact personal paths, usernames, and device serial numbers. Never attach proprietary RimWorld files or `.rws` save files to public issues.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Component
+      options:
+        - Validation / CI Tooling
+        - Performance Core
+        - Autonomous Colony AI Core
+        - Game Integration Adapter
+        - Observer Mode UI
+        - CA Device Lab
+        - Documentation / Schema
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Commit SHAs & Versions
+      placeholder: "CA commit, Port17 commit, RimWorld 1.7 build (if applicable)"
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to Reproduce & Expected vs. Actual Behavior
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Public-Safe Logs or Error Output
+    validations:
+      required: false

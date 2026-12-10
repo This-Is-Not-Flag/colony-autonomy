@@ -1,0 +1,64 @@
+{
+  "lock_version": "1.0.0",
+  "upstream_name": "Port17",
+  "upstream_url": "https://github.com/samilry/rimworld-android-port",
+  "default_branch": "main",
+  "pinned_commit_sha": "26f3d5876eccc6f9ebf00a38dc9ed9f41ce2e3ac",
+  "pinned_tree_sha": "cac9fc9e338152a333279312db2eb4f2ab8a7318",
+  "pinned_tag": "v2026.11.06",
+  "pinned_commit_date": "2026-11-06T11:16:21+08:00",
+  "audited_at_utc": "2026-12-10T17:27:00Z",
+  "spdx_license": "MIT",
+  "integration_strategy": "external-pinned-checkout",
+  "vendored_in_repository": false,
+  "runtime_target": {
+    "engine": "Waylith",
+    "dotnet_runtime": "Microsoft.NETCore.App.Runtime.android-arm64",
+    "dotnet_version": "10.0.12",
+    "harmony_version": "3.0",
+    "android_abi": "arm64-v8a",
+    "android_min_sdk": 26,
+    "android_target_sdk": 34,
+    "graphics_api": "Vulkan 1.3"
+  },
+  "supported_rimworld_versions": {
+    "major_minor": "1.7",
+    "reference_build": "1.7.4995",
+    "latest_adapted_build": "1.7.4998",
+    "historical_range": [
+      "1.7.4976",
+      "1.7.4979",
+      "1.7.4980",
+      "1.7.4982",
+      "1.7.4984",
+      "1.7.4985",
+      "1.7.4990",
+      "1.7.4995",
+      "1.7.4998"
+    ],
+    "unsupported_major_minor": [
+      "1.6",
+      "1.5",
+      "1.4"
+    ]
+  },
+  "verified_file_sha256": {
+    "LICENSE": "42a55f74428a635031190b9df9a6d41f1b5f2b3534603cfbf109feaa5e737c3b",
+    "README.md": "a138f39656711586aebaeb039560181c132124b3e0a69fcd6af0f2bead7dc723",
+    "BUILDING.md": "085ed32c1de162e97c7670f14e4d7e4917e5398f4fc9f6142234cb5b60ac3960",
+    "docs/OVERVIEW.en.md": "8990db474f93fbd04d756bb5623aefefd6cbab646f68e14decc19cd07697e240",
+    "docs/TECHNICAL.md": "69c80f69840521f4a9e338e520bae35530eedf64e1b6ba25e0bad5635e3b809f",
+    "host/AndroidManifest.xml": "74a208e45c09e193b44079c288ead7a5ba20a0c4e9edb1f36b081404d42902cf",
+    "host/build-all.sh": "555d4e41293312ebbde89a1f6710ad158f1e0d3cebf6b34ec0d14394d37a6e07",
+    "host/fetch-deps.sh": "a2be48e654a2a1505355c4ed9c40c8f2f5ea72bb306dd25911d8d2c9ae13a982",
+    "host/env.sh": "2b39cd1cb039d4631172e281e525770e54afd88d032e71e7b2bd9e4449e4ac69",
+    "host/host.c": "a296517185f49a42f3d2583616f5a2d3fee46b3d6513e523325b2c1ff2d111ac",
+    "hooks/StartupHook.cs": "89c664de42fea00e1483b41790f22802b571b00921ae4173a9d892039bdab937",
+    "mobile/Entry.cs": "afcf97ae7f3ce41d44ecea1622ad255046b0d046949ec1e30d327b01fc55e175",
+    "mobile/FrameRate.cs": "15e69eedb64025a49bee4a21b6e1f2e181659d1cbf0309af4152e023ff5e2858",
+    "mobile/Perf.cs": "1a5ac9f75271e4cf7153d1aa0a906d399e8fd51d249e2ac88b34ac3a921277c4",
+    "mobile/Sched.cs": "ac60199df732edc3fa600b329a62fcaee87c58b21b8c961631371a8399cbdfdb",
+    "mobile/Agent.cs": "dbcc62f666bec8f862b0e88770c739bf7c2313926a7cedbb51592ac410aeb6c9",
+    "patch/ModPrep.cs": "586f7193c51a77f2d5c2ca2c516e230905b58c3ea035f20319eac07fa21397f8"
+  }
+}

@@ -1,0 +1,57 @@
+name: Milestone / Engineering Task
+description: Define or track an authorized Colony Autonomy milestone (CA-XXX) or sub-task.
+title: "[CA-XXX] "
+labels: ["milestone"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Clean-Room Reminder**: Never attach proprietary RimWorld files, game saves (`.rws`), APKs bundling game assets, keystores, or unredacted diagnostic dumps.
+  - type: input
+    id: milestone_id
+    attributes:
+      label: Milestone Identifier
+      description: Unique milestone or sub-task ID (e.g., CA-001, CA-002).
+      placeholder: "CA-001"
+    validations:
+      required: true
+  - type: dropdown
+    id: status
+    attributes:
+      label: Initial Lifecycle Status
+      options:
+        - PLANNED
+        - IN_PROGRESS
+        - BLOCKED
+        - READY_FOR_REVIEW
+        - CHANGES_REQUESTED
+    validations:
+      required: true
+  - type: input
+    id: branch
+    attributes:
+      label: Dedicated Task Branch
+      placeholder: "infra/ca-001-bootstrap"
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Authorized Scope & Deliverables
+      description: Explicit in-scope deliverables and explicit out-of-scope boundaries.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance_criteria
+    attributes:
+      label: Acceptance Criteria
+      description: Checklist of verifiable engineering criteria required for READY_FOR_REVIEW.
+    validations:
+      required: true
+  - type: textarea
+    id: verification_plan
+    attributes:
+      label: Verification Plan (REMOTE_VERIFIED vs LOCAL_REQUIRED)
+      description: Distinguish automated remote verification from local game/device qualification.
+    validations:
+      required: true

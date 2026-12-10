@@ -1,0 +1,138 @@
+{
+  "schema_version": "1.0.0",
+  "report_id": "synthetic-100pawn-controlled-template-v1",
+  "generated_at_utc": "2026-12-10T17:30:00Z",
+  "benchmark_class": "controlled_overhead",
+  "verification_status": "NOT_TESTED",
+  "is_synthetic_fixture": true,
+  "metadata": {
+    "device": {
+      "model": "SYNTHETIC_SCHEMA_TEMPLATE_NOT_EXECUTED",
+      "soc": "arm64-template-placeholder",
+      "ram_mib": 12288,
+      "android_version": "15",
+      "gpu_model": "Vulkan-1.3-Template",
+      "gpu_driver_version": "template-0.0",
+      "device_alias_redacted": "device-000000"
+    },
+    "software": {
+      "rimworld_version": "1.7.4998",
+      "upstream_repo": "https://github.com/samilry/rimworld-android-port",
+      "upstream_commit": "26f3d5876eccc6f9ebf00a38dc9ed9f41ce2e3ac",
+      "ca_commit": "UNCOMMITTED_FIXTURE",
+      "dotnet_runtime_version": "10.0.12",
+      "active_dlcs": [
+        "Royalty",
+        "Ideology",
+        "Biotech",
+        "Anomaly",
+        "Odyssey"
+      ],
+      "active_mods": [
+        "brrainz.harmony",
+        "thisisnotflag.colonyautonomy"
+      ],
+      "mod_count": 2
+    },
+    "workload": {
+      "scenario_id": "ctrl-100pawn-lategame-template",
+      "scenario_category": "late_game_infrastructure",
+      "population_tier": 100,
+      "pawn_count": 100,
+      "animal_count": 25,
+      "map_size": "250x250",
+      "save_id_hash": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "simulation_speed": "3x",
+      "target_fps_cap": 60,
+      "port17_schedule_mode": "default",
+      "ca_performance_profile": "balanced",
+      "ca_autonomy_mode": "observer",
+      "ca_strategic_profile": "CA-G08"
+    },
+    "protocol": {
+      "thermal_start_celsius": 32.0,
+      "thermal_start_status": 0,
+      "warmup_seconds": 30.0,
+      "measurement_seconds": 120.0,
+      "repeat_index": 1,
+      "repeat_count": 3,
+      "adb_connection_mode": "wifi_unplugged",
+      "tool_versions": {
+        "collector": "ca-device-lab-spec/0.1.0-template",
+        "validator": "ca-validate-benchmarks/1.0.0",
+        "adb": "35.0.2-template",
+        "perfetto": null,
+        "simpleperf": null
+      }
+    }
+  },
+  "metrics": {
+    "avg_fps": 55.0,
+    "frame_time_ms": {
+      "p50": 17.2,
+      "p95": 21.8,
+      "p99": 28.4,
+      "max": 41.0,
+      "spike_count_over_33ms": 3,
+      "spike_count_over_50ms": 0
+    },
+    "actual_tps": 348.0,
+    "target_tps": 360.0,
+    "tick_duration_ms": {
+      "mean": 1.95,
+      "p95": 2.45,
+      "p99": 3.1
+    },
+    "cpu_usage_pct": {
+      "process": 145.0,
+      "main_thread": 93.0,
+      "render_thread": 32.0
+    },
+    "gpu_usage_pct": null,
+    "memory_mib": {
+      "android_pss": 2340.0,
+      "process_rss": 2410.0,
+      "managed_heap": 312.0,
+      "native_heap": 640.0,
+      "gpu_allocated": 1180.0,
+      "steady_state_ai_delta": 18.5
+    },
+    "gc": {
+      "allocation_rate_mib_per_s": 19.4,
+      "gen0_count": 72,
+      "gen1_count": 6,
+      "gen2_count": 0,
+      "total_pause_ms": 520.0,
+      "max_pause_ms": 12.4
+    },
+    "thermal_and_power": {
+      "end_thermal_status": 1,
+      "start_temp_celsius": 32.0,
+      "peak_temp_celsius": 38.5,
+      "battery_drain_mah": 145.0,
+      "avg_power_mw": 4200.0
+    },
+    "lifecycle_durations_ms": {
+      "startup": 17200.0,
+      "def_and_mod_load": 11400.0,
+      "save_write": 640.0,
+      "save_load": 4850.0
+    },
+    "stability": {
+      "crash_count": 0,
+      "anr_count": 0
+    },
+    "ai_budget": {
+      "mean_tick_overhead_us": 74.0,
+      "max_tick_overhead_us": 240.0,
+      "tps_regression_pct": 3.1
+    }
+  },
+  "variance_and_limitations": {
+    "redaction_applied": true,
+    "unmeasured_metrics_reasons": [
+      "SYNTHETIC TEMPLATE ONLY (NOT_TESTED): Illustrates full metric population for CA Device Lab output parser tests; GPU busy sysfs marked null to exercise kernel-restricted counter handling."
+    ],
+    "notes": "Synthetic schema fixture ONLY (is_synthetic_fixture=true, verification_status=NOT_TESTED). Must never be cited as physical Android evidence."
+  }
+}
