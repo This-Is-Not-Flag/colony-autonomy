@@ -122,7 +122,7 @@ python -m tools.device_lab smoke --serial <SERIAL> --with-smoke-mod --seed-save-
 
 ### 4.3 Controlled Multi-Repeat Baseline Runs (`3, 10, 30, 50, 100` Colonists)
 
-Per [`docs/performance/BENCHMARK_PROTOCOL.md`](../performance/BENCHMARK_PROTOCOL.md):
+Per [`docs/performance/BENCHMARK_PROTOCOL.md`](../performance/BENCHMARK_PROTOCOL.md) and [`docs/performance/ANDROID_BASELINE_ENGINEERING_PLAN.md`](../performance/ANDROID_BASELINE_ENGINEERING_PLAN.md):
 - Target tiers: `3`, `10`, `30`, `50`, `100` colonists using isolated `ca_lab_baseline_<tier>p.rws` saves.
 - Multi-repeat protocol: `3` repeats per tier, polling inter-repeat cooldown until `battery_temp_celsius <= 34.0 °C` and `thermal_status == 0`; staging both `mobile.txt` (`frameRate=60`, `schedule=0`) and `perftest.txt` pre-launch; separating scene-readiness wait (`[mobile] perf: scene set`) from `30 s` warm-up + `120 s` steady-state window; capturing `dumpsys meminfo <pid>` and `gfxinfo` **while the game process is still alive before `force-stop`**; and writing `captured_evidence.json` per repeat.
 - Statistical honesty: across multiple 5-second `PortMobile.Perf` intervals, pooled per-frame `p50`/`p99` remain `null` (because medians of 5s interval percentiles are not pooled frame percentiles), `frame_time_ms.max` records the exact global maximum frame time, and the labeled 5-second interval summary is preserved in `notes`.
