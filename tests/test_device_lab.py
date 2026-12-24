@@ -1695,26 +1695,47 @@ class TestDryRunCliAndIntegrityChecks(unittest.TestCase):
     def test_verify_rimworld_installation_and_port17_checkout_missing_policy(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
+            harmony = base / "0Harmony.dll"
+            harmony.write_bytes(b"placeholder-harmony")
+
+            # Unverified archive file path as RIMWORLD_DIR MUST be refused without extraction/execution
+            unverified_zip = base / "RimWorld_1.7.5028_rev893.zip"
+            unverified_zip.write_bytes(b"PK\x03\x04unverified")
+            res_zip = verify_rimworld_installation(unverified_zip, harmony, repo_root=REPO_ROOT)
+            self.assertFalse(res_zip["ok"])
+            self.assertTrue(any("never extracts or executes unverified game archives" in e for e in res_zip["errors"]))
+
             rw16 = base / "rw16"
             rw16.mkdir()
             (rw16 / "Version.txt").write_text("1.6.4400 rev100\n", encoding="utf-8")
             for f in ("Assembly-CSharp.dll", "Waylith.dll", "UnityStubs.dll"):
                 (rw16 / f).write_bytes(b"placeholder-unit-test")
-            harmony = base / "0Harmony.dll"
-            harmony.write_bytes(b"placeholder-harmony")
 
             res16 = verify_rimworld_installation(rw16, harmony, repo_root=REPO_ROOT)
             self.assertFalse(res16["ok"])
             self.assertEqual(res16["status"], "LOCAL_REQUIRED")
 
-            rw17 = base / "rw17"
-            rw17.mkdir()
-            (rw17 / "Version.txt").write_text("1.7.4998 rev312\n", encoding="utf-8")
-            for f in ("Assembly-CSharp.dll", "Waylith.dll", "UnityStubs.dll", "Waylith.Windowing.dll"):
-                (rw17 / f).write_bytes(b"placeholder-unit-test")
+            # Pre-1.7.5028 installation without Waylith.Windowing.dll is flagged at compile time for v2026.12.05
+            rw_old17 = base / "rw4998"
+            rw_old17.mkdir()
+            (rw_old17 / "Version.txt").write_text("1.7.4998 rev312\n", encoding="utf-8")
+            for f in ("Assembly-CSharp.dll", "Waylith.dll", "UnityStubs.dll"):
+                (rw_old17 / f).write_bytes(b"placeholder-unit-test")
+            res_old17 = verify_rimworld_installation(rw_old17, harmony, repo_root=REPO_ROOT)
+            self.assertFalse(res_old17["ok"])
+            self.assertTrue(any("Waylith.Windowing.dll" in e for e in res_old17["errors"]))
 
-            res17 = verify_rimworld_installation(rw17, harmony, repo_root=REPO_ROOT)
-            self.assertTrue(res17["ok"])
+            # Verified local RimWorld 1.7.5028 rev893 directory with Waylith.Windowing.dll passes
+            rw5028 = base / "rw5028"
+            rw5028.mkdir()
+            (rw5028 / "Version.txt").write_text("1.7.5028 rev893\n", encoding="utf-8")
+            for f in ("Assembly-CSharp.dll", "Waylith.dll", "UnityStubs.dll", "Waylith.Windowing.dll"):
+                (rw5028 / f).write_bytes(b"placeholder-unit-test")
+
+            res5028 = verify_rimworld_installation(rw5028, harmony, repo_root=REPO_ROOT)
+            self.assertTrue(res5028["ok"], msg=f"Unexpected errors: {res5028['errors']}")
+            self.assertEqual(res5028["detected_version"], "1.7.5028")
+            self.assertIn("Waylith.Windowing.dll", res5028["input_digests"])
 
             missing_p17 = verify_port17_checkout(base / "nonexistent-port17", repo_root=REPO_ROOT)
             self.assertFalse(missing_p17["ok"])
@@ -1739,7 +1760,9 @@ class TestDryRunCliAndIntegrityChecks(unittest.TestCase):
                 lab_paths=lab_paths, policy=policy, rimworld_dir=None, harmony_dll=None, repo_root=REPO_ROOT, dry_run=True
             )
             self.assertTrue(b_dry["ok"])
-            self.assertEqual(len(b_dry["planned_steps"]), len(PORT17_BUILD_STEPS))
+            self.assertEqual(len(b_dry["planned_steps"]), 10)
+            self.assertEqual(b_dry["planned_steps"][3]["step"], "windowing")
+            self.assertEqual(b_dry["modprep_rules_version"], 16)
 
             b_live = build_port17_test_apk(
                 lab_paths=lab_paths, policy=policy, rimworld_dir=None, harmony_dll=None, repo_root=REPO_ROOT, dry_run=False

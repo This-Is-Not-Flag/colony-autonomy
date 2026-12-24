@@ -20,11 +20,12 @@ from .models import (
     validate_test_package,
 )
 
-# Exact ordered 9-step build graph from pinned Port17 `26f3d587` (`host/build-all.sh`) + side-by-side TEST_PACKAGE
+# Exact ordered 10-step build graph from pinned Port17 `v2026.12.05` (`31b10332`, `host/build-all.sh`) + side-by-side TEST_PACKAGE
 PORT17_BUILD_STEPS: tuple[tuple[str, list[str], dict[str, str]], ...] = (
     ("patch", ["bash", "patch/build.sh"], {}),
     ("hooks", ["bash", "hooks/build.sh"], {}),
     ("stage", ["bash", "host/stage.sh", "build"], {}),
+    ("windowing", ["bash", "windowing/build.sh"], {}),
     ("mobile", ["bash", "mobile/build.sh"], {}),
     ("workshop", ["bash", "workshop/build.sh"], {}),
     ("setup", ["bash", "setup/build.sh"], {}),
@@ -60,7 +61,7 @@ def build_port17_test_apk(
     assert_outside_repo(lab_paths.lab_home, repo_root)
     cmd_runner = runner or SubprocessRunner()
     lock = load_port17_lock(repo_root)
-    modprep_rules_version = int(lock.get("runtime_target", {}).get("modprep_rules_version", 14))
+    modprep_rules_version = int(lock.get("runtime_target", {}).get("modprep_rules_version", 16))
 
     expected_apk_rel = "build/port17-tester-test.apk"
     expected_apk_path = lab_paths.upstream_port17 / expected_apk_rel

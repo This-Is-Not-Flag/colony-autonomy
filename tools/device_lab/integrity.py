@@ -19,8 +19,30 @@ REQUIRED_RIMWORLD_17_FILES = (
     "Waylith.dll",
     "UnityStubs.dll",
 )
+WINDOWING_ASSEMBLY_NAME = "Waylith.Windowing.dll"
+FORBIDDEN_ARCHIVE_SUFFIXES: tuple[str, ...] = (
+    ".zip",
+    ".7z",
+    ".rar",
+    ".tar",
+    ".gz",
+    ".tgz",
+    ".xz",
+    ".zst",
+    ".iso",
+)
 
 VERSION_RE = re.compile(r"^([0-9]+\.[0-9]+(?:\.[0-9]+)?)")
+
+
+def _version_tuple(raw: str) -> tuple[int, ...]:
+    parts: list[int] = []
+    for seg in raw.split("."):
+        if seg.isdigit():
+            parts.append(int(seg))
+        else:
+            break
+    return tuple(parts)
 
 
 def sha256_file(path: Path) -> str:
@@ -157,6 +179,8 @@ def verify_rimworld_installation(
     lock = load_port17_lock(repo_root)
     supported = lock.get("supported_rimworld_versions", {})
     expected_major_minor = str(supported.get("major_minor", "1.7"))
+    latest_adapted = str(supported.get("latest_adapted_build", "1.7.4998"))
+    requires_windowing_dll = _version_tuple(latest_adapted) >= (1, 7, 5028)
     historical = set(supported.get("historical_range", []))
 
     errors: list[str] = []
@@ -165,10 +189,21 @@ def verify_rimworld_installation(
     version_compatible = False
     input_digests: dict[str, str] = {}
 
-    if rimworld_dir is None or not rimworld_dir.is_dir():
+    required_files = list(REQUIRED_RIMWORLD_17_FILES)
+    if requires_windowing_dll:
+        required_files.append(WINDOWING_ASSEMBLY_NAME)
+
+    if rimworld_dir is None:
         errors.append("RIMWORLD_DIR is not configured or directory does not exist (legally owned RimWorld 1.7 required).")
+    elif any(rimworld_dir.name.lower().endswith(sfx) for sfx in FORBIDDEN_ARCHIVE_SUFFIXES) or rimworld_dir.is_file():
+        errors.append(
+            "Archive or file path refused for RIMWORLD_DIR: CA Device Lab never extracts or executes unverified game "
+            "archives. Supply a verified, legally acquired local RimWorld 1.7 installation directory."
+        )
+    elif not rimworld_dir.is_dir():
+        errors.append("RIMWORLD_DIR directory does not exist (legally owned RimWorld 1.7 required).")
     else:
-        missing_files = [name for name in REQUIRED_RIMWORLD_17_FILES if not (rimworld_dir / name).is_file()]
+        missing_files = [name for name in required_files if not (rimworld_dir / name).is_file()]
         if missing_files:
             errors.append(
                 f"RIMWORLD_DIR is missing required RimWorld 1.7 Waylith files: {', '.join(missing_files)}."
@@ -179,16 +214,22 @@ def verify_rimworld_installation(
             match = VERSION_RE.match(raw_line)
             detected_version = match.group(1) if match else raw_line
             if detected_version.startswith(f"{expected_major_minor}."):
-                version_compatible = True
-                if historical and detected_version not in historical:
-                    warnings.append(
-                        f"RimWorld version {detected_version} is newer/different from audited Port17 range {sorted(historical)[-1]}; verify compatibility."
+                if requires_windowing_dll and _version_tuple(detected_version) < (1, 7, 5028):
+                    errors.append(
+                        f"RimWorld build '{detected_version}' predates 1.7.5028; Port17 v2026.12.05 windowing/build.sh "
+                        "requires RimWorld 1.7.5028+ (Waylith.Windowing.dll) at APK compile time."
                     )
+                else:
+                    version_compatible = True
+                    if historical and detected_version not in historical:
+                        warnings.append(
+                            f"RimWorld version {detected_version} is newer/different from audited Port17 range {sorted(historical)[-1]}; verify compatibility."
+                        )
             else:
                 errors.append(
                     f"Unsupported RimWorld version '{detected_version}'; Port17 requires RimWorld {expected_major_minor}.x (Waylith)."
                 )
-        for fname in REQUIRED_RIMWORLD_17_FILES:
+        for fname in required_files:
             fpath = rimworld_dir / fname
             if fpath.is_file():
                 input_digests[fname] = f"sha256:{sha256_file(fpath)}"
