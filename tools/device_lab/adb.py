@@ -1,13 +1,19 @@
-"""Safe ADB wrapper, device discovery, protected-package guards, and Android telemetry parsers."""
+"""Safe ADB wrapper, device discovery, APK/path/forward isolation guards, and Android telemetry parsers."""
 
 from __future__ import annotations
 
 import hashlib
+import json
+from pathlib import Path
+import posixpath
 import re
-from typing import Any
+import shlex
+from typing import Any, Literal
 
+from .apk_verify import verify_apk_before_install
 from .command_runner import CommandRunner, SubprocessRunner
 from .models import (
+    CommandResult,
     DEFAULT_COMMAND_TIMEOUT_S,
     DeviceProfile,
     ExitInfoResult,
@@ -19,34 +25,218 @@ from .models import (
     validate_test_package,
 )
 
-PROHIBITED_SHELL_TOKENS = (
-    "su ",
-    "su\t",
-    "settings put",
-    "setenforce",
-    "reboot",
-    "svc wifi",
-    "cmd connectivity airplane-mode",
+SERIAL_FORMAT_RE = re.compile(r"^[A-Za-z0-9._:-]{2,128}$")
+EMULATOR_SERIAL_RE = re.compile(r"^emulator-\d+$", re.IGNORECASE)
+EMULATOR_HARDWARE_RE = re.compile(r"\b(goldfish|ranchu|cuttlefish|vsoc|vbox86|nox|bluestacks)\b", re.IGNORECASE)
+
+ALLOWED_GETPROP_RE = re.compile(r"^ro\.[a-zA-Z0-9._-]{1,96}$")
+LOGCAT_TIMESTAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}$")
+
+# Shell/glob metacharacters forbidden anywhere in remote paths
+UNSAFE_PATH_CHARS_RE = re.compile(r"[;&|$`><(){}\[\]*?!~#'\"\\\r\n\t]")
+
+RIMWORLD_DATA_REL = "home/unity3d/Ludeon Studios/RimWorld by Ludeon Studios"
+
+OWNED_TEMP_GAME_FILES: frozenset[str] = frozenset(
+    {
+        "game/agent.txt",
+        "game/agentcmd.txt",
+        "game/perftest.txt",
+        "game/perfcmd.txt",
+        "game/mobile.txt",
+        "game/args.txt",
+    }
 )
+
+OWNED_SMOKE_MOD_FILES: frozenset[str] = frozenset(
+    {
+        "game/Mods/ColonyAutonomy.SmokeTest/About/About.xml",
+        "game/Mods/ColonyAutonomy.SmokeTest/1.7/Assemblies/ColonyAutonomy.SmokeTest.dll",
+    }
+)
+
+OWNED_SMOKE_MOD_DIRS_ORDERED: tuple[str, ...] = (
+    "game/Mods/ColonyAutonomy.SmokeTest/1.7/Assemblies",
+    "game/Mods/ColonyAutonomy.SmokeTest/1.7",
+    "game/Mods/ColonyAutonomy.SmokeTest/About",
+    "game/Mods/ColonyAutonomy.SmokeTest",
+)
+
+OWNED_CONFIG_FILES: frozenset[str] = frozenset(
+    {
+        f"{RIMWORLD_DATA_REL}/Config/ModsConfig.xml",
+    }
+)
+
+OWNED_LAB_SAVE_REL_RE = re.compile(
+    rf"^{re.escape(RIMWORLD_DATA_REL)}/Saves/ca_lab_[a-z0-9_]{{1,48}}\.rws$"
+)
+
+READABLE_LOG_FILES: frozenset[str] = frozenset(
+    {
+        "logs/stderr.txt",
+        "logs/stderr-1.txt",
+        f"{RIMWORLD_DATA_REL}/Logs/Player.log",
+        f"{RIMWORLD_DATA_REL}/Logs/Port17.log",
+        f"{RIMWORLD_DATA_REL}/Config/Prefs.xml",
+    }
+)
+
+WM_SIZE_RE = re.compile(r"(?:Override|Physical)\s+size:\s*(\d+)x(\d+)", re.IGNORECASE)
 
 MALI_G720_RISK_RE = re.compile(r"(mali[\s\-_]*g720|mt6989|dimensity\s*9300)", re.IGNORECASE)
 MEMTOTAL_RE = re.compile(r"^MemTotal:\s+([0-9]+)\s+kB", re.MULTILINE)
+MEMINFO_HEADER_PID_RE = re.compile(r"\*\*\s+MEMINFO\s+in\s+pid\s+(\d+)\s+\[([^\]]+)\]\s+\*\*", re.IGNORECASE)
 TOTAL_PSS_RE = re.compile(r"TOTAL\s+PSS:\s*([0-9]+)", re.IGNORECASE)
 TOTAL_RSS_RE = re.compile(r"TOTAL\s+RSS:\s*([0-9]+)", re.IGNORECASE)
 NATIVE_HEAP_PSS_RE = re.compile(r"^\s*Native Heap\s+([0-9]+)", re.MULTILINE)
 GRAPHICS_PSS_RE = re.compile(r"^\s*(?:Graphics|EGL mtrack|GL mtrack)\s+([0-9]+)", re.MULTILINE)
 THERMAL_STATUS_RE = re.compile(r"Current\s+Status\s*:\s*([0-6])", re.IGNORECASE)
-BATTERY_TEMP_RE = re.compile(r"^\s*temperature:\s*([0-9]+)", re.MULTILINE | re.IGNORECASE)
+BATTERY_TEMP_RE = re.compile(r"^\s*temperature:\s*(-?[0-9]+)", re.MULTILINE | re.IGNORECASE)
 USB_POWERED_RE = re.compile(r"^\s*(?:USB|AC|Wireless)\s+powered:\s*(true|false)", re.MULTILINE | re.IGNORECASE)
 CHARGE_COUNTER_RE = re.compile(r"^\s*Charge\s+counter:\s*([0-9]+)", re.MULTILINE | re.IGNORECASE)
 VULKAN_FEATURE_RE = re.compile(r"feature:android\.hardware\.vulkan\.version=(\d+)")
 GLES_RENDERER_RE = re.compile(r"GLES:\s*([^,\n]+),\s*([^,\n]+),\s*(.+)")
+
+EXIT_BLOCK_START_RE = re.compile(r"^\s*ApplicationExitInfo\s+#(\d+)\s*:", re.IGNORECASE)
+EXIT_PID_RE = re.compile(r"\bpid=(\d+)\b", re.IGNORECASE)
+EXIT_TIMESTAMP_RE = re.compile(r"\btimestamp=(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:\.\d+)?)\b", re.IGNORECASE)
+EXIT_PROCESS_RE = re.compile(r"\bprocess=([^\s]+)", re.IGNORECASE)
+EXIT_REASON_RE = re.compile(
+    r"\breason=(?:(\d+)\s*\(\s*([A-Z_ ]+)\s*\)|([A-Z_]+)\b)",
+    re.IGNORECASE,
+)
+
+KNOWN_EXIT_REASONS: frozenset[str] = frozenset(
+    {
+        "UNKNOWN",
+        "EXIT_SELF",
+        "SIGNALED",
+        "LOW_MEMORY",
+        "CRASH",
+        "REASON_CRASH",
+        "CRASH_NATIVE",
+        "REASON_CRASH_NATIVE",
+        "ANR",
+        "REASON_ANR",
+        "INITIALIZATION_FAILURE",
+        "REASON_INITIALIZATION_FAILURE",
+        "PERMISSION_CHANGE",
+        "EXCESSIVE_RESOURCE_USAGE",
+        "USER_REQUESTED",
+        "USER_STOPPED",
+        "DEPENDENCY_DIED",
+        "OTHER",
+        "FREEZER",
+        "PACKAGE_STATE_CHANGE",
+        "PACKAGE_UPDATED",
+    }
+)
 
 
 def redact_serial(serial: str, salt: str = "colony-autonomy-device-lab-v1") -> str:
     """Produce a deterministic schema-valid redacted device alias (`device-<12-hex>`)."""
     digest = hashlib.sha256(f"{salt}:{serial}".encode("utf-8")).hexdigest()[:12]
     return f"device-{digest}"
+
+
+def validate_adb_serial(serial: str, *, reject_emulator: bool = True) -> str:
+    """Validate an explicit ADB serial string, preventing CLI option injection and emulators."""
+    if not isinstance(serial, str):
+        raise ValueError("ADB device serial must be a string.")
+    cleaned = serial.strip()
+    if not cleaned:
+        raise ValueError("Explicit ADB device serial is required and must not be empty.")
+    if cleaned.startswith("-"):
+        raise ValueError("Invalid ADB device serial (leading '-' option injection refused).")
+    if not SERIAL_FORMAT_RE.fullmatch(cleaned):
+        raise ValueError("Invalid ADB device serial characters.")
+    if reject_emulator and EMULATOR_SERIAL_RE.fullmatch(cleaned):
+        raise PermissionError(
+            "Refused Android emulator target; CA Device Lab requires an authorized physical ARM64 Android device."
+        )
+    return cleaned
+
+
+def normalize_and_validate_remote_path(
+    remote_path: str,
+    package_id: str,
+    *,
+    purpose: Literal["push", "remove", "pull", "rmdir"],
+) -> tuple[str, str]:
+    """Normalize and allowlist an isolated remote path under `/sdcard/Android/data/<lab_pkg>/files/`.
+
+    Rejects traversal (`..`, `.`), duplicate slashes, control characters, backslashes, shell/glob
+    metacharacters, protected personal packages, and any path not explicitly allowlisted for `purpose`.
+    Returns `(normalized_remote_path, relative_path_under_files)`.
+    """
+    safe_pkg = validate_test_package(package_id)
+    if not isinstance(remote_path, str) or not remote_path:
+        raise PermissionError("Remote device path must be a non-empty string.")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in remote_path):
+        raise PermissionError("Refused remote device path containing control characters.")
+    if UNSAFE_PATH_CHARS_RE.search(remote_path):
+        raise PermissionError("Refused remote device path containing shell/glob metacharacters or backslashes.")
+
+    for protected in PROTECTED_PERSONAL_PACKAGES:
+        if f"/{protected}/" in remote_path or remote_path.endswith(f"/{protected}"):
+            raise PermissionError(f"Refused path touching protected personal package '{protected}'.")
+
+    expected_prefix = f"/sdcard/Android/data/{safe_pkg}/files/"
+    if not remote_path.startswith(expected_prefix):
+        raise PermissionError(
+            f"Refused device path outside isolated lab package files root ({expected_prefix})."
+        )
+
+    rel_part = remote_path[len(expected_prefix) :]
+    if not rel_part or rel_part.endswith("/"):
+        raise PermissionError("Remote device path must name a concrete allowlisted entry, not a root/trailing slash.")
+
+    segments = rel_part.split("/")
+    for seg in segments:
+        if not seg or seg in (".", ".."):
+            raise PermissionError("Refused remote device path containing traversal or empty path segments.")
+
+    normalized = posixpath.normpath(remote_path)
+    if normalized != remote_path:
+        raise PermissionError("Refused non-canonical remote device path.")
+
+    if purpose == "push":
+        allowed = (
+            rel_part in OWNED_TEMP_GAME_FILES
+            or rel_part in OWNED_SMOKE_MOD_FILES
+            or rel_part in OWNED_CONFIG_FILES
+            or bool(OWNED_LAB_SAVE_REL_RE.fullmatch(rel_part))
+        )
+        if not allowed:
+            raise PermissionError(f"Refused write to non-allowlisted lab path '{rel_part}'.")
+    elif purpose == "remove":
+        allowed = (
+            rel_part in OWNED_TEMP_GAME_FILES
+            or rel_part in OWNED_SMOKE_MOD_FILES
+            or rel_part in OWNED_CONFIG_FILES
+            or bool(OWNED_LAB_SAVE_REL_RE.fullmatch(rel_part))
+        )
+        if not allowed:
+            raise PermissionError(
+                f"Refused removal of non-owned path '{rel_part}'; removal is restricted strictly to owned temporary lab files."
+            )
+    elif purpose == "rmdir":
+        if rel_part not in OWNED_SMOKE_MOD_DIRS_ORDERED:
+            raise PermissionError(f"Refused rmdir on non-owned directory '{rel_part}'.")
+    elif purpose == "pull":
+        allowed = (
+            rel_part in READABLE_LOG_FILES
+            or rel_part in OWNED_CONFIG_FILES
+            or rel_part in OWNED_TEMP_GAME_FILES
+            or bool(OWNED_LAB_SAVE_REL_RE.fullmatch(rel_part))
+        )
+        if not allowed:
+            raise PermissionError(f"Refused pull of non-allowlisted device path '{rel_part}'.")
+    else:
+        raise ValueError(f"Unknown remote path purpose: {purpose!r}")
+
+    return normalized, rel_part
 
 
 def parse_adb_devices(output: str) -> list[dict[str, str]]:
@@ -68,8 +258,59 @@ def parse_adb_devices(output: str) -> list[dict[str, str]]:
     return devices
 
 
-def parse_meminfo(output: str) -> MeminfoSnapshot:
-    """Parse `adb shell dumpsys meminfo <pkg>` into MiB metrics (missing fields remain None)."""
+def parse_adb_forwards(output: str, *, serial: str | None = None) -> list[dict[str, Any]]:
+    """Parse `adb forward --list` output into structured forward mappings."""
+    entries: list[dict[str, Any]] = []
+    for raw in output.splitlines():
+        parts = raw.strip().split()
+        if len(parts) < 3:
+            continue
+        dev_serial, local_spec, remote_spec = parts[0], parts[1], parts[2]
+        if serial is not None and dev_serial != serial:
+            continue
+        local_port: int | None = None
+        if local_spec.startswith("tcp:") and local_spec[4:].isdigit():
+            local_port = int(local_spec[4:])
+        entries.append(
+            {
+                "serial": dev_serial,
+                "local": local_spec,
+                "remote": remote_spec,
+                "local_port": local_port,
+            }
+        )
+    return entries
+
+
+def parse_meminfo(
+    output: str,
+    *,
+    captured_while_running: bool = False,
+    expected_pid: int | None = None,
+) -> MeminfoSnapshot:
+    """Parse `adb shell dumpsys meminfo <pkg>` into MiB metrics (missing/dead-process fields remain None)."""
+    if not output.strip() or "no process found" in output.lower():
+        return MeminfoSnapshot(
+            android_pss_mib=None,
+            native_heap_mib=None,
+            gpu_allocated_mib=None,
+            process_rss_mib=None,
+            captured_while_running=False,
+            captured_pid=None,
+        )
+
+    header_match = MEMINFO_HEADER_PID_RE.search(output)
+    observed_pid = int(header_match.group(1)) if header_match else expected_pid
+    if expected_pid is not None and header_match and observed_pid != expected_pid:
+        return MeminfoSnapshot(
+            android_pss_mib=None,
+            native_heap_mib=None,
+            gpu_allocated_mib=None,
+            process_rss_mib=None,
+            captured_while_running=False,
+            captured_pid=observed_pid,
+        )
+
     def _kb_to_mib(match: re.Match[str] | None) -> float | None:
         if not match:
             return None
@@ -86,11 +327,13 @@ def parse_meminfo(output: str) -> MeminfoSnapshot:
         native_heap_mib=native_heap,
         gpu_allocated_mib=gpu_mib,
         process_rss_mib=rss,
+        captured_while_running=bool(captured_while_running and pss is not None),
+        captured_pid=observed_pid if (captured_while_running and pss is not None) else None,
     )
 
 
 def parse_thermal_and_battery(thermal_output: str, battery_output: str) -> ThermalSnapshot:
-    """Parse `dumpsys thermalservice` and `dumpsys battery` safely."""
+    """Parse `dumpsys thermalservice` and `dumpsys battery` safely (never inventing missing readings)."""
     status_match = THERMAL_STATUS_RE.search(thermal_output)
     thermal_status = int(status_match.group(1)) if status_match else None
 
@@ -108,17 +351,22 @@ def parse_thermal_and_battery(thermal_output: str, battery_output: str) -> Therm
         battery_temp_celsius=battery_temp_c,
         usb_powered=usb_powered,
         charge_counter_uah=charge_uah,
-        raw_status_text=f"status={thermal_status}" if thermal_status is not None else None,
+        raw_status_text=f"status={thermal_status}" if thermal_status is not None else "thermal_status_unavailable",
     )
 
 
-def parse_gfxinfo_framestats_probe(output: str) -> GfxinfoProbeResult:
+def parse_gfxinfo_framestats_probe(
+    output: str,
+    *,
+    captured_while_running: bool = False,
+) -> GfxinfoProbeResult:
     """Validate whether `dumpsys gfxinfo <pkg> framestats` returns real Vulkan swapchain rows."""
     if not output.strip():
         return GfxinfoProbeResult(
             supported=False,
             sample_rows=0,
             reason="dumpsys gfxinfo returned empty output; NativeActivity Vulkan swapchains bypass hwui View rendering.",
+            captured_while_running=captured_while_running,
         )
     in_profile = False
     valid_rows = 0
@@ -141,16 +389,27 @@ def parse_gfxinfo_framestats_probe(output: str) -> GfxinfoProbeResult:
                 "dumpsys gfxinfo PROFILEDATA contained 0 populated frame rows on Vulkan NativeActivity; "
                 "use PortMobile.Perf swapchain frameTimes as authoritative frame timing source."
             ),
+            captured_while_running=captured_while_running,
         )
     return GfxinfoProbeResult(
         supported=True,
         sample_rows=valid_rows,
         reason=f"dumpsys gfxinfo returned {valid_rows} non-empty framestats rows.",
+        captured_while_running=captured_while_running,
     )
 
 
-def parse_exit_info(output: str, package_id: str) -> ExitInfoResult:
-    """Parse `adb shell dumpsys activity exit-info <pkg>` without defaulting unverified runs to 0."""
+def parse_exit_info(
+    output: str,
+    package_id: str,
+    *,
+    target_pid: int | None = None,
+    since_timestamp: str | None = None,
+) -> ExitInfoResult:
+    """Parse Android 11+ `dumpsys activity exit-info <pkg>` scoped to PID/window.
+
+    Never defaults unrecognized, empty, or unmatched output to 0 crashes/ANRs.
+    """
     if not output.strip():
         return ExitInfoResult(
             crash_count=None,
@@ -159,26 +418,128 @@ def parse_exit_info(output: str, package_id: str) -> ExitInfoResult:
             verified=False,
             reason="dumpsys activity exit-info produced empty output (Android < 11 or command failed).",
         )
-    if "not supported" in output.lower() or "unknown command" in output.lower():
+    lower = output.lower()
+    if "not supported" in lower or "unknown command" in lower or "permission denial" in lower:
         return ExitInfoResult(
             crash_count=None,
             anr_count=None,
             native_crash_count=None,
             verified=False,
-            reason="dumpsys activity exit-info is not supported on this Android build.",
+            reason="dumpsys activity exit-info is unavailable or denied on this Android build.",
+        )
+
+    blocks: list[list[str]] = []
+    current_block: list[str] | None = None
+    for raw_line in output.splitlines():
+        if EXIT_BLOCK_START_RE.match(raw_line):
+            if current_block is not None:
+                blocks.append(current_block)
+            current_block = [raw_line]
+        elif current_block is not None:
+            current_block.append(raw_line)
+    if current_block is not None:
+        blocks.append(current_block)
+
+    if not blocks:
+        return ExitInfoResult(
+            crash_count=None,
+            anr_count=None,
+            native_crash_count=None,
+            verified=False,
+            reason="dumpsys activity exit-info contained zero recognized ApplicationExitInfo records.",
+        )
+
+    parsed_records: list[dict[str, Any]] = []
+    for block in blocks:
+        joined = "\n".join(block)
+        pid_m = EXIT_PID_RE.search(joined)
+        ts_m = EXIT_TIMESTAMP_RE.search(joined)
+        proc_m = EXIT_PROCESS_RE.search(joined)
+        reason_m = EXIT_REASON_RE.search(joined)
+        if reason_m is None:
+            return ExitInfoResult(
+                crash_count=None,
+                anr_count=None,
+                native_crash_count=None,
+                verified=False,
+                reason="Unrecognized ApplicationExitInfo record missing reason field; refusing to default to zero.",
+            )
+        reason_name = (reason_m.group(2) or reason_m.group(3) or "").strip().upper().replace(" ", "_")
+        if reason_name not in KNOWN_EXIT_REASONS:
+            return ExitInfoResult(
+                crash_count=None,
+                anr_count=None,
+                native_crash_count=None,
+                verified=False,
+                reason=f"Unrecognized ApplicationExitInfo reason '{reason_name}'; refusing to default to zero.",
+            )
+        rec_pid = int(pid_m.group(1)) if pid_m else None
+        rec_ts = ts_m.group(1).strip() if ts_m else None
+        rec_proc = proc_m.group(1).strip() if proc_m else None
+        if rec_proc and rec_proc != package_id and not rec_proc.startswith(f"{package_id}:"):
+            continue
+        parsed_records.append(
+            {
+                "pid": rec_pid,
+                "timestamp": rec_ts,
+                "process": rec_proc,
+                "reason": reason_name,
+            }
+        )
+
+    # Filter to current run window and/or exact PID
+    scoped: list[dict[str, Any]] = []
+    target_pid_seen = False
+    since_prefix = since_timestamp[:19] if since_timestamp and len(since_timestamp) >= 19 else None
+
+    for rec in parsed_records:
+        if target_pid is not None and rec["pid"] == target_pid:
+            target_pid_seen = True
+            scoped.append(rec)
+            continue
+        if since_prefix is not None:
+            rec_ts = rec["timestamp"]
+            if rec_ts is None:
+                continue
+            if rec_ts[:19] >= since_prefix:
+                if target_pid is None or (rec["process"] and rec["process"].startswith(f"{package_id}:")):
+                    scoped.append(rec)
+        elif target_pid is None:
+            scoped.append(rec)
+
+    if target_pid is not None and not target_pid_seen:
+        return ExitInfoResult(
+            crash_count=None,
+            anr_count=None,
+            native_crash_count=None,
+            verified=False,
+            reason=f"dumpsys activity exit-info did not contain exit record for run PID {target_pid}.",
+            matched_pid=None,
+            matched_entries=0,
+        )
+
+    if not scoped:
+        return ExitInfoResult(
+            crash_count=None,
+            anr_count=None,
+            native_crash_count=None,
+            verified=False,
+            reason=f"No ApplicationExitInfo records matched the current run window for {package_id}.",
+            matched_pid=None,
+            matched_entries=0,
         )
 
     crash_count = 0
     native_crash_count = 0
     anr_count = 0
-    for line in output.splitlines():
-        upper = line.upper()
-        if "REASON=CRASH_NATIVE" in upper or "REASON_CRASH_NATIVE" in upper:
+    for rec in scoped:
+        rname = rec["reason"]
+        if rname in ("CRASH_NATIVE", "REASON_CRASH_NATIVE"):
             native_crash_count += 1
             crash_count += 1
-        elif "REASON=CRASH" in upper or "REASON_CRASH" in upper:
+        elif rname in ("CRASH", "REASON_CRASH", "INITIALIZATION_FAILURE", "REASON_INITIALIZATION_FAILURE", "LOW_MEMORY", "SIGNALED"):
             crash_count += 1
-        elif "REASON=ANR" in upper or "REASON_ANR" in upper:
+        elif rname in ("ANR", "REASON_ANR", "EXCESSIVE_RESOURCE_USAGE"):
             anr_count += 1
 
     return ExitInfoResult(
@@ -186,7 +547,9 @@ def parse_exit_info(output: str, package_id: str) -> ExitInfoResult:
         anr_count=anr_count,
         native_crash_count=native_crash_count,
         verified=True,
-        reason=f"Inspected exit-info for {package_id}.",
+        reason=f"Verified {len(scoped)} ApplicationExitInfo record(s) for {package_id}.",
+        matched_pid=target_pid if target_pid_seen else scoped[0]["pid"],
+        matched_entries=len(scoped),
     )
 
 
@@ -198,7 +561,7 @@ def _decode_vulkan_version(raw_int: int) -> str:
 
 
 class SafeAdbClient:
-    """Guarded ADB client enforcing explicit target selection, package isolation, and write auth."""
+    """Guarded ADB client enforcing explicit serial validation, lab package/path allowlists, and typed reads."""
 
     def __init__(
         self,
@@ -206,10 +569,13 @@ class SafeAdbClient:
         *,
         policy: SafetyPolicy | None = None,
         runner: CommandRunner | None = None,
+        owned_forwards_file: Path | None = None,
     ) -> None:
         self.adb_binary = adb_binary
         self.policy = policy or SafetyPolicy()
         self.runner = runner or SubprocessRunner()
+        self.owned_forwards_file = owned_forwards_file
+        self._session_owned_forwards: dict[tuple[str, int], int] = {}
 
     def _run_adb(
         self,
@@ -217,12 +583,15 @@ class SafeAdbClient:
         *,
         serial: str | None = None,
         timeout: float | None = None,
+        reject_emulator: bool = True,
     ) -> Any:
         cmd = [self.adb_binary]
-        if serial:
-            cmd.extend(["-s", serial])
+        if serial is not None:
+            safe_serial = validate_adb_serial(serial, reject_emulator=reject_emulator)
+            cmd.extend(["-s", safe_serial])
         cmd.extend(args)
-        return self.runner.run(cmd, timeout=timeout or self.policy.command_timeout_s)
+        eff_timeout = min(timeout or self.policy.command_timeout_s, 300.0)
+        return self.runner.run(cmd, timeout=eff_timeout)
 
     def _assert_write_authorized(self, action: str) -> None:
         if not self.policy.authorize_device_writes:
@@ -231,27 +600,84 @@ class SafeAdbClient:
             )
 
     def _assert_safe_package(self, package_id: str) -> str:
-        return validate_test_package(package_id)
-
-    def _assert_safe_device_path(self, remote_path: str, package_id: str) -> None:
-        safe_pkg = self._assert_safe_package(package_id)
-        for protected in PROTECTED_PERSONAL_PACKAGES:
-            if f"/{protected}/" in remote_path or remote_path.endswith(f"/{protected}"):
-                raise PermissionError(f"Refused path touching protected personal package '{protected}'.")
-        expected_prefix = f"/sdcard/Android/data/{safe_pkg}/"
-        if not remote_path.startswith(expected_prefix):
+        safe_pkg = validate_test_package(package_id)
+        if safe_pkg != self.policy.test_package:
             raise PermissionError(
-                f"Refused device write outside isolated test package storage ({expected_prefix})."
+                f"Package '{safe_pkg}' does not match policy-configured lab package '{self.policy.test_package}'."
             )
+        return safe_pkg
 
-    def _assert_safe_shell(self, shell_cmd: str) -> None:
-        lower = shell_cmd.lower()
-        for token in PROHIBITED_SHELL_TOKENS:
-            if token in lower:
-                raise PermissionError(f"Refused prohibited Android system mutation command containing '{token.strip()}'.")
-        for protected in PROTECTED_PERSONAL_PACKAGES:
-            if protected in shell_cmd and any(op in lower for op in ("pm clear", "uninstall", "rm ", "mv ", "cp ")):
-                raise PermissionError(f"Refused destructive command referencing protected package '{protected}'.")
+    def _load_persisted_forwards(self) -> dict[str, dict[str, int]]:
+        if self.owned_forwards_file is None or not self.owned_forwards_file.is_file():
+            return {}
+        try:
+            data = json.loads(self.owned_forwards_file.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _save_persisted_forwards(self, state: dict[str, dict[str, int]]) -> None:
+        if self.owned_forwards_file is None:
+            return
+        self.owned_forwards_file.parent.mkdir(parents=True, exist_ok=True)
+        self.owned_forwards_file.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    def _record_owned_forward(self, serial: str, local_port: int, remote_port: int) -> None:
+        alias = redact_serial(serial)
+        self._session_owned_forwards[(alias, local_port)] = remote_port
+        state = self._load_persisted_forwards()
+        dev_map = state.setdefault(alias, {})
+        dev_map[str(local_port)] = int(remote_port)
+        self._save_persisted_forwards(state)
+
+    def _lookup_owned_forward(self, serial: str, local_port: int) -> int | None:
+        alias = redact_serial(serial)
+        if (alias, local_port) in self._session_owned_forwards:
+            return self._session_owned_forwards[(alias, local_port)]
+        state = self._load_persisted_forwards()
+        dev_map = state.get(alias, {})
+        val = dev_map.get(str(local_port))
+        return int(val) if isinstance(val, int) else None
+
+    def _clear_owned_forward(self, serial: str, local_port: int) -> None:
+        alias = redact_serial(serial)
+        self._session_owned_forwards.pop((alias, local_port), None)
+        state = self._load_persisted_forwards()
+        if alias in state and str(local_port) in state[alias]:
+            del state[alias][str(local_port)]
+            if not state[alias]:
+                del state[alias]
+            self._save_persisted_forwards(state)
+
+    def _assert_no_remote_symlink_escape(
+        self,
+        serial: str,
+        normalized_remote: str,
+        rel_part: str,
+        safe_pkg: str,
+    ) -> None:
+        """Verify on-device that `normalized_remote` is not a symlink and canonicalizes inside lab storage."""
+        safe_serial = validate_adb_serial(serial)
+        quoted = shlex.quote(normalized_remote)
+        link_res = self._run_adb(["shell", "test", "-L", quoted], serial=safe_serial, timeout=10.0)
+        if link_res.returncode == 0:
+            raise PermissionError(f"Refused symlink target at isolated lab path '{rel_part}'.")
+
+        rp_res = self._run_adb(["shell", "realpath", "-m", quoted], serial=safe_serial, timeout=10.0)
+        if rp_res.returncode != 0:
+            raise PermissionError(
+                f"Failed to verify canonical remote path via realpath (exit {rp_res.returncode}); failing closed."
+            )
+        resolved = rp_res.stdout.strip()
+        allowed_roots = (
+            f"/sdcard/Android/data/{safe_pkg}/files/{rel_part}",
+            f"/storage/emulated/0/Android/data/{safe_pkg}/files/{rel_part}",
+            f"/data/media/0/Android/data/{safe_pkg}/files/{rel_part}",
+        )
+        if not resolved or resolved not in allowed_roots:
+            raise PermissionError(
+                f"Refused remote path symlink/mount escape: resolved '{resolved}' outside '{safe_pkg}' files."
+            )
 
     def list_devices(self) -> list[dict[str, str]]:
         res = self._run_adb(["devices", "-l"], timeout=10.0)
@@ -260,7 +686,19 @@ class SafeAdbClient:
         return parse_adb_devices(res.stdout)
 
     def select_device(self, explicit_serial: str | None = None) -> dict[str, Any]:
-        """Resolve a single authorized target device or fail closed with LOCAL_REQUIRED / BLOCKED."""
+        """Resolve a single authorized physical Android target device or fail closed."""
+        if explicit_serial is not None:
+            try:
+                explicit_serial = validate_adb_serial(explicit_serial, reject_emulator=True)
+            except (ValueError, PermissionError) as exc:
+                return {
+                    "ok": False,
+                    "status": "BLOCKED",
+                    "serial": None,
+                    "serial_redacted": None,
+                    "reason": str(exc),
+                }
+
         devices = self.list_devices()
         if not devices:
             return {
@@ -294,52 +732,75 @@ class SafeAdbClient:
                 }
             chosen = devices[0]
 
-        if chosen["state"] != "device":
+        try:
+            clean_serial = validate_adb_serial(chosen["serial"], reject_emulator=True)
+        except (ValueError, PermissionError) as exc:
             return {
                 "ok": False,
                 "status": "BLOCKED",
                 "serial": None,
                 "serial_redacted": redact_serial(chosen["serial"]),
+                "reason": str(exc),
+            }
+
+        if chosen["state"] != "device":
+            return {
+                "ok": False,
+                "status": "BLOCKED",
+                "serial": None,
+                "serial_redacted": redact_serial(clean_serial),
                 "reason": f"Target Android device is in state '{chosen['state']}' (expected authorized 'device').",
             }
 
         return {
             "ok": True,
             "status": "LOCAL_VERIFIED",
-            "serial": chosen["serial"],
-            "serial_redacted": redact_serial(chosen["serial"]),
-            "reason": "Authorized physical Android device selected.",
+            "serial": clean_serial,
+            "serial_redacted": redact_serial(clean_serial),
+            "reason": "Authorized Android device transport selected.",
         }
 
-    def shell_read(self, serial: str, shell_cmd: str, *, timeout: float | None = None) -> Any:
-        self._assert_safe_shell(shell_cmd)
-        return self._run_adb(["shell", shell_cmd], serial=serial, timeout=timeout)
+    # ---- Narrow typed read-only ADB queries (no arbitrary shell execution) ----
+
+    def get_prop(self, serial: str, prop_name: str) -> str | None:
+        safe_serial = validate_adb_serial(serial)
+        if not ALLOWED_GETPROP_RE.fullmatch(prop_name):
+            raise ValueError(f"Refused non-allowlisted Android system property '{prop_name}'.")
+        res = self._run_adb(["shell", "getprop", prop_name], serial=safe_serial, timeout=8.0)
+        val = res.stdout.strip() if res.returncode == 0 else ""
+        return val or None
 
     def discover_device_profile(self, serial: str) -> DeviceProfile:
-        """Collect read-only hardware, OS, storage, and Vulkan driver properties via ADB."""
-        def _getprop(prop: str) -> str | None:
-            r = self.shell_read(serial, f"getprop {prop}", timeout=8.0)
-            val = r.stdout.strip() if r.returncode == 0 else ""
+        """Collect read-only hardware, OS, storage, emulator flags, and Vulkan properties via typed ADB reads."""
+        safe_serial = validate_adb_serial(serial, reject_emulator=False)
+        is_emulator_serial = bool(EMULATOR_SERIAL_RE.fullmatch(safe_serial))
+
+        def _prop(name: str) -> str | None:
+            res = self._run_adb(["shell", "getprop", name], serial=safe_serial, timeout=8.0, reject_emulator=False)
+            val = res.stdout.strip() if res.returncode == 0 else ""
             return val or None
 
-        model = _getprop("ro.product.model")
-        manufacturer = _getprop("ro.product.manufacturer")
-        soc = _getprop("ro.soc.model") or _getprop("ro.board.platform") or _getprop("ro.hardware")
-        cpu_abi = _getprop("ro.product.cpu.abi")
-        abi_list_raw = _getprop("ro.product.cpu.abilist") or ""
+        model = _prop("ro.product.model")
+        manufacturer = _prop("ro.product.manufacturer")
+        hardware = _prop("ro.hardware")
+        soc = _prop("ro.soc.model") or _prop("ro.board.platform") or hardware
+        cpu_abi = _prop("ro.product.cpu.abi")
+        abi_list_raw = _prop("ro.product.cpu.abilist") or ""
         supported_abis = [a.strip() for a in abi_list_raw.split(",") if a.strip()] or ([cpu_abi] if cpu_abi else [])
-        android_version = _getprop("ro.build.version.release")
-        sdk_str = _getprop("ro.build.version.sdk")
+        android_version = _prop("ro.build.version.release")
+        sdk_str = _prop("ro.build.version.sdk")
         sdk_int = int(sdk_str) if sdk_str and sdk_str.isdigit() else None
+        qemu_flag = _prop("ro.kernel.qemu")
+        characteristics = _prop("ro.build.characteristics") or ""
 
-        mem_res = self.shell_read(serial, "cat /proc/meminfo", timeout=8.0)
+        mem_res = self._run_adb(["shell", "cat", "/proc/meminfo"], serial=safe_serial, timeout=8.0, reject_emulator=False)
         ram_mib: int | None = None
         if mem_res.returncode == 0:
             m = MEMTOTAL_RE.search(mem_res.stdout)
             if m:
                 ram_mib = int(m.group(1)) // 1024
 
-        df_res = self.shell_read(serial, "df -k /sdcard", timeout=8.0)
+        df_res = self._run_adb(["shell", "df", "-k", "/sdcard"], serial=safe_serial, timeout=8.0, reject_emulator=False)
         storage_free_mib: int | None = None
         if df_res.returncode == 0:
             lines = [ln.strip() for ln in df_res.stdout.splitlines() if ln.strip()]
@@ -348,7 +809,7 @@ class SafeAdbClient:
                 if len(cols) >= 4 and cols[3].isdigit():
                     storage_free_mib = int(cols[3]) // 1024
 
-        sf_res = self.shell_read(serial, "dumpsys SurfaceFlinger", timeout=10.0)
+        sf_res = self._run_adb(["shell", "dumpsys", "SurfaceFlinger"], serial=safe_serial, timeout=10.0, reject_emulator=False)
         gpu_model: str | None = None
         gpu_driver_version: str | None = None
         if sf_res.returncode == 0:
@@ -357,23 +818,45 @@ class SafeAdbClient:
                 gpu_model = gm.group(2).strip()
                 gpu_driver_version = gm.group(3).strip()
 
-        feat_res = self.shell_read(serial, "pm list features", timeout=10.0)
+        feat_res = self._run_adb(["shell", "pm", "list", "features"], serial=safe_serial, timeout=10.0, reject_emulator=False)
         vulkan_api_version: str | None = None
         if feat_res.returncode == 0:
             vm = VULKAN_FEATURE_RE.search(feat_res.stdout)
             if vm:
                 vulkan_api_version = _decode_vulkan_version(int(vm.group(1)))
 
-        arm64_ok = "arm64-v8a" in supported_abis
+        arm64_ok = cpu_abi == "arm64-v8a" and "arm64-v8a" in supported_abis
         sdk_ok = sdk_int is not None and sdk_int >= 26
-        combined_gpu_soc = " ".join(x for x in (soc, gpu_model, gpu_driver_version, model) if x)
-        mali_risk = bool(MALI_G720_RISK_RE.search(combined_gpu_soc))
+        combined_hw = " ".join(x for x in (soc, hardware, gpu_model, gpu_driver_version, model, manufacturer) if x)
+        is_emulator_hw = (
+            is_emulator_serial
+            or qemu_flag == "1"
+            or "emulator" in characteristics.lower()
+            or bool(EMULATOR_HARDWARE_RE.search(combined_hw))
+        )
+        # Require measured core properties before marking physical=True
+        has_core_hw_identity = all(
+            [
+                bool(model),
+                bool(soc),
+                ram_mib is not None and ram_mib >= 256,
+                bool(android_version),
+                sdk_ok,
+                arm64_ok,
+            ]
+        )
+        is_physical = bool(has_core_hw_identity and not is_emulator_hw)
+        mali_risk = bool(MALI_G720_RISK_RE.search(combined_hw))
 
         warnings: list[str] = []
+        if is_emulator_hw:
+            warnings.append("Detected Android emulator/virtualized target; physical ARM64 Android hardware is required.")
         if not arm64_ok:
-            warnings.append("Device does not advertise arm64-v8a ABI; Port17 requires ARM64.")
+            warnings.append("Device primary ABI is not arm64-v8a; Port17 requires physical ARM64.")
         if not sdk_ok:
             warnings.append(f"Android SDK level {sdk_int} is below Port17 minimum API 26 (Android 8.0).")
+        if ram_mib is None:
+            warnings.append("Failed to measure device RAM from /proc/meminfo.")
         if storage_free_mib is not None and storage_free_mib < 3072:
             warnings.append(f"Free storage {storage_free_mib} MiB is below Port17's recommended 3,072 MiB for game import.")
         if mali_risk:
@@ -382,7 +865,7 @@ class SafeAdbClient:
             )
 
         return DeviceProfile(
-            serial_redacted=redact_serial(serial),
+            serial_redacted=redact_serial(safe_serial),
             state="device",
             model=model,
             manufacturer=manufacturer,
@@ -399,65 +882,322 @@ class SafeAdbClient:
             arm64_compatible=arm64_ok,
             sdk_compatible=sdk_ok,
             mali_g720_risk_detected=mali_risk,
+            is_physical_device=is_physical,
             warnings=warnings,
         )
 
     def read_thermal(self, serial: str) -> ThermalSnapshot:
-        t_res = self.shell_read(serial, "dumpsys thermalservice", timeout=10.0)
-        b_res = self.shell_read(serial, "dumpsys battery", timeout=10.0)
-        return parse_thermal_and_battery(
-            t_res.stdout if t_res.returncode == 0 else "",
-            b_res.stdout if b_res.returncode == 0 else "",
+        safe_serial = validate_adb_serial(serial)
+        t_res = self._run_adb(["shell", "dumpsys", "thermalservice"], serial=safe_serial, timeout=10.0)
+        b_res = self._run_adb(["shell", "dumpsys", "battery"], serial=safe_serial, timeout=10.0)
+        t_out = t_res.stdout if (t_res.returncode == 0 and not t_res.timed_out) else ""
+        b_out = b_res.stdout if (b_res.returncode == 0 and not b_res.timed_out) else ""
+        return parse_thermal_and_battery(t_out, b_out)
+
+    def read_pidof(self, serial: str, package_id: str) -> int | None:
+        safe_serial = validate_adb_serial(serial)
+        safe_pkg = self._assert_safe_package(package_id)
+        res = self._run_adb(["shell", "pidof", safe_pkg], serial=safe_serial, timeout=8.0)
+        if res.returncode != 0 or not res.stdout.strip():
+            return None
+        for tok in res.stdout.strip().split():
+            if tok.isdigit() and int(tok) > 0:
+                return int(tok)
+        return None
+
+    def read_meminfo(
+        self,
+        serial: str,
+        package_id: str,
+        *,
+        expected_pid: int | None = None,
+    ) -> MeminfoSnapshot:
+        """Read `dumpsys meminfo` strictly while the target lab process is confirmed alive."""
+        safe_serial = validate_adb_serial(serial)
+        safe_pkg = self._assert_safe_package(package_id)
+        pid_before = self.read_pidof(safe_serial, safe_pkg)
+        if pid_before is None or (expected_pid is not None and pid_before != expected_pid):
+            return MeminfoSnapshot(
+                android_pss_mib=None,
+                native_heap_mib=None,
+                gpu_allocated_mib=None,
+                process_rss_mib=None,
+                captured_while_running=False,
+                captured_pid=None,
+            )
+        res = self._run_adb(["shell", "dumpsys", "meminfo", str(pid_before)], serial=safe_serial, timeout=10.0)
+        pid_after = self.read_pidof(safe_serial, safe_pkg)
+        still_running = res.returncode == 0 and pid_after == pid_before
+        return parse_meminfo(
+            res.stdout if res.returncode == 0 else "",
+            captured_while_running=still_running,
+            expected_pid=pid_before,
         )
 
-    def read_meminfo(self, serial: str, package_id: str) -> MeminfoSnapshot:
+    def probe_gfxinfo(
+        self,
+        serial: str,
+        package_id: str,
+        *,
+        expected_pid: int | None = None,
+    ) -> GfxinfoProbeResult:
+        safe_serial = validate_adb_serial(serial)
         safe_pkg = self._assert_safe_package(package_id)
-        res = self.shell_read(serial, f"dumpsys meminfo {safe_pkg}", timeout=10.0)
-        return parse_meminfo(res.stdout if res.returncode == 0 else "")
+        live_pid = self.read_pidof(safe_serial, safe_pkg)
+        is_live = live_pid is not None and (expected_pid is None or live_pid == expected_pid)
+        if not is_live:
+            return GfxinfoProbeResult(
+                supported=False,
+                sample_rows=0,
+                reason="Process was not running during gfxinfo probe.",
+                captured_while_running=False,
+            )
+        res = self._run_adb(["shell", "dumpsys", "gfxinfo", safe_pkg, "framestats"], serial=safe_serial, timeout=10.0)
+        return parse_gfxinfo_framestats_probe(
+            res.stdout if res.returncode == 0 else "",
+            captured_while_running=True,
+        )
 
-    def probe_gfxinfo(self, serial: str, package_id: str) -> GfxinfoProbeResult:
+    def read_device_logcat_time(self, serial: str) -> str | None:
+        safe_serial = validate_adb_serial(serial)
+        res = self._run_adb(["shell", "date", "+%Y-%m-%d %H:%M:%S.000"], serial=safe_serial, timeout=8.0)
+        candidate = res.stdout.strip() if res.returncode == 0 else ""
+        if LOGCAT_TIMESTAMP_RE.fullmatch(candidate):
+            return candidate
+        return None
+
+    def read_display_size(self, serial: str) -> str | None:
+        """Read physical/override landscape display resolution (`<W>x<H>`) via `adb shell wm size`."""
+        safe_serial = validate_adb_serial(serial)
+        res = self._run_adb(["shell", "wm", "size"], serial=safe_serial, timeout=8.0)
+        if res.returncode != 0 or not res.stdout.strip():
+            return None
+        matches = list(WM_SIZE_RE.finditer(res.stdout))
+        if not matches:
+            return None
+        # Prefer last match (`Override size` follows `Physical size` in `wm size` output)
+        m = matches[-1]
+        dim_a, dim_b = int(m.group(1)), int(m.group(2))
+        if dim_a <= 0 or dim_b <= 0:
+            return None
+        return f"{max(dim_a, dim_b)}x{min(dim_a, dim_b)}"
+
+    def read_logcat_for_pid(
+        self,
+        serial: str,
+        *,
+        pid: int,
+        since_timestamp: str | None = None,
+    ) -> str:
+        """Read `port17` logcat lines scoped strictly to `pid` (and optional device timestamp)."""
+        safe_serial = validate_adb_serial(serial)
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+            raise ValueError(f"Invalid process PID for logcat query: {pid!r}")
+        args = ["shell", "logcat", "-d", "-v", "threadtime", f"--pid={pid}"]
+        if since_timestamp is not None:
+            if not LOGCAT_TIMESTAMP_RE.fullmatch(since_timestamp):
+                raise ValueError(f"Invalid logcat timestamp anchor: {since_timestamp!r}")
+            args.extend(["-T", shlex.quote(since_timestamp)])
+        args.extend(["port17:I", "*:S"])
+        res = self._run_adb(args, serial=safe_serial, timeout=15.0)
+        return res.stdout if res.returncode == 0 else ""
+
+    def read_exit_info(
+        self,
+        serial: str,
+        package_id: str,
+        *,
+        target_pid: int | None = None,
+        since_timestamp: str | None = None,
+    ) -> ExitInfoResult:
+        safe_serial = validate_adb_serial(serial)
         safe_pkg = self._assert_safe_package(package_id)
-        res = self.shell_read(serial, f"dumpsys gfxinfo {safe_pkg} framestats", timeout=10.0)
-        return parse_gfxinfo_framestats_probe(res.stdout if res.returncode == 0 else "")
+        res = self._run_adb(["shell", "dumpsys", "activity", "exit-info", safe_pkg], serial=safe_serial, timeout=10.0)
+        return parse_exit_info(
+            res.stdout if res.returncode == 0 else "",
+            safe_pkg,
+            target_pid=target_pid,
+            since_timestamp=since_timestamp,
+        )
 
-    def read_exit_info(self, serial: str, package_id: str) -> ExitInfoResult:
+    def pull_isolated_file(
+        self,
+        serial: str,
+        remote_path: str,
+        local_path: Path,
+        package_id: str,
+    ) -> Any:
+        safe_serial = validate_adb_serial(serial)
         safe_pkg = self._assert_safe_package(package_id)
-        res = self.shell_read(serial, f"dumpsys activity exit-info {safe_pkg}", timeout=10.0)
-        return parse_exit_info(res.stdout if res.returncode == 0 else "", safe_pkg)
+        normalized_remote, rel_part = normalize_and_validate_remote_path(
+            remote_path, safe_pkg, purpose="pull"
+        )
+        self._assert_no_remote_symlink_escape(safe_serial, normalized_remote, rel_part, safe_pkg)
+        local_path.parent.mkdir(parents=True, exist_ok=True)
+        return self._run_adb(["pull", normalized_remote, str(local_path)], serial=safe_serial, timeout=30.0)
 
-    def install_test_apk(self, serial: str, apk_path: str, package_id: str) -> Any:
-        self._assert_safe_package(package_id)
-        self._assert_write_authorized(f"install isolated test APK ({package_id})")
-        return self._run_adb(["install", "-r", apk_path], serial=serial, timeout=180.0)
+    def list_forwards(self, serial: str) -> list[dict[str, Any]]:
+        safe_serial = validate_adb_serial(serial)
+        res = self._run_adb(["forward", "--list"], serial=safe_serial, timeout=10.0)
+        if res.returncode != 0:
+            raise RuntimeError(f"adb forward --list failed (exit {res.returncode}): {res.stderr.strip()}")
+        return parse_adb_forwards(res.stdout, serial=safe_serial)
+
+    # ---- Guarded write / mutation operations (strictly isolated to dedicated lab package) ----
+
+    def install_test_apk(
+        self,
+        serial: str,
+        apk_path: str | Path,
+        package_id: str,
+        *,
+        build_manifest_path: Path | None = None,
+        expected_apk_sha256: str | None = None,
+        trusted_signing_cert_sha256: str | None = None,
+        apksigner_binary: Path | None = None,
+        aapt2_binary: Path | None = None,
+        require_apksigner: bool = False,
+    ) -> Any:
+        """Verify actual APK manifest package ID, trusted digest, and lab signing cert BEFORE installing."""
+        safe_serial = validate_adb_serial(serial)
+        safe_pkg = self._assert_safe_package(package_id)
+        self._assert_write_authorized(f"install isolated test APK ({safe_pkg})")
+        apk_file = Path(apk_path)
+        verify_apk_before_install(
+            apk_file,
+            expected_package_id=safe_pkg,
+            build_manifest_path=build_manifest_path,
+            expected_apk_sha256=expected_apk_sha256,
+            trusted_signing_cert_sha256=trusted_signing_cert_sha256,
+            apksigner_binary=apksigner_binary,
+            aapt2_binary=aapt2_binary,
+            require_apksigner=require_apksigner,
+            runner=self.runner,
+        )
+        return self._run_adb(["install", "-r", str(apk_file)], serial=safe_serial, timeout=180.0)
 
     def launch_test_app(self, serial: str, package_id: str) -> Any:
+        safe_serial = validate_adb_serial(serial)
         safe_pkg = self._assert_safe_package(package_id)
         self._assert_write_authorized(f"launch isolated test package ({safe_pkg})")
         return self._run_adb(
             ["shell", "am", "start", "-n", f"{safe_pkg}/com.local.waylith.port.MainActivity"],
-            serial=serial,
+            serial=safe_serial,
             timeout=20.0,
         )
 
     def force_stop_test_app(self, serial: str, package_id: str) -> Any:
+        safe_serial = validate_adb_serial(serial)
         safe_pkg = self._assert_safe_package(package_id)
         self._assert_write_authorized(f"force-stop isolated test package ({safe_pkg})")
-        return self._run_adb(["shell", "am", "force-stop", safe_pkg], serial=serial, timeout=15.0)
+        return self._run_adb(["shell", "am", "force-stop", safe_pkg], serial=safe_serial, timeout=15.0)
 
-    def push_isolated_file(self, serial: str, local_path: str, remote_path: str, package_id: str) -> Any:
-        self._assert_safe_device_path(remote_path, package_id)
-        self._assert_write_authorized(f"push file to isolated test package storage ({package_id})")
-        return self._run_adb(["push", local_path, remote_path], serial=serial, timeout=60.0)
+    def push_isolated_file(self, serial: str, local_path: str | Path, remote_path: str, package_id: str) -> Any:
+        safe_serial = validate_adb_serial(serial)
+        safe_pkg = self._assert_safe_package(package_id)
+        normalized_remote, rel_part = normalize_and_validate_remote_path(
+            remote_path, safe_pkg, purpose="push"
+        )
+        self._assert_write_authorized(f"push allowlisted file '{rel_part}' to isolated lab package ({safe_pkg})")
+        local_file = Path(local_path)
+        if not local_file.is_file() or local_file.is_symlink():
+            raise PermissionError("Local file for push must be an existing regular non-symlink file.")
+        self._assert_no_remote_symlink_escape(safe_serial, normalized_remote, rel_part, safe_pkg)
+        parent_dir = posixpath.dirname(normalized_remote)
+        mk_res = self._run_adb(["shell", "mkdir", "-p", shlex.quote(parent_dir)], serial=safe_serial, timeout=10.0)
+        if mk_res.returncode != 0:
+            return mk_res
+        return self._run_adb(["push", str(local_file), normalized_remote], serial=safe_serial, timeout=60.0)
 
     def remove_isolated_file(self, serial: str, remote_path: str, package_id: str) -> Any:
-        self._assert_safe_device_path(remote_path, package_id)
-        self._assert_write_authorized(f"remove temporary file in isolated test package storage ({package_id})")
-        return self._run_adb(["shell", f"rm -f {remote_path}"], serial=serial, timeout=15.0)
+        safe_serial = validate_adb_serial(serial)
+        safe_pkg = self._assert_safe_package(package_id)
+        normalized_remote, rel_part = normalize_and_validate_remote_path(
+            remote_path, safe_pkg, purpose="remove"
+        )
+        self._assert_write_authorized(f"remove owned temporary file '{rel_part}' in isolated lab package ({safe_pkg})")
+        self._assert_no_remote_symlink_escape(safe_serial, normalized_remote, rel_part, safe_pkg)
+        return self._run_adb(
+            ["shell", "rm", "-f", "--", shlex.quote(normalized_remote)],
+            serial=safe_serial,
+            timeout=15.0,
+        )
+
+    def remove_owned_smoke_mod_dirs(self, serial: str, package_id: str) -> list[str]:
+        """Remove empty allowlisted `ColonyAutonomy.SmokeTest` directories via safe `rmdir` (never `rm -rf`)."""
+        safe_serial = validate_adb_serial(serial)
+        safe_pkg = self._assert_safe_package(package_id)
+        self._assert_write_authorized(f"clean empty smoke mod directories ({safe_pkg})")
+        errors: list[str] = []
+        for rel_dir in OWNED_SMOKE_MOD_DIRS_ORDERED:
+            remote_dir = f"/sdcard/Android/data/{safe_pkg}/files/{rel_dir}"
+            normalized, rel_part = normalize_and_validate_remote_path(remote_dir, safe_pkg, purpose="rmdir")
+            self._assert_no_remote_symlink_escape(safe_serial, normalized, rel_part, safe_pkg)
+            # Only rmdir if directory exists; ignore absence cleanly
+            res = self._run_adb(
+                ["shell", "rmdir", shlex.quote(normalized)],
+                serial=safe_serial,
+                timeout=10.0,
+            )
+            if res.returncode != 0 and "no such file" not in (res.stderr + res.stdout).lower():
+                errors.append(f"rmdir {rel_part} returned exit {res.returncode}")
+        return errors
 
     def forward_loopback_port(self, serial: str, local_port: int, remote_port: int) -> Any:
+        safe_serial = validate_adb_serial(serial)
+        self._assert_write_authorized(f"configure ADB loopback forward tcp:{local_port}->tcp:{remote_port}")
+        if isinstance(local_port, bool) or isinstance(remote_port, bool):
+            raise ValueError("Forward ports must be integers.")
         if not (1024 <= local_port <= 65535 and 1024 <= remote_port <= 65535):
             raise ValueError("Forward ports must be non-privileged TCP ports (1024..65535).")
-        return self._run_adb(["forward", f"tcp:{local_port}", f"tcp:{remote_port}"], serial=serial, timeout=10.0)
+
+        existing = self.list_forwards(safe_serial)
+        for entry in existing:
+            if entry["local"] == f"tcp:{local_port}":
+                raise PermissionError(
+                    f"Refused to overwrite existing ADB forward on tcp:{local_port} (-> {entry['remote']})."
+                )
+
+        res = self._run_adb(
+            ["forward", "--no-rebind", f"tcp:{local_port}", f"tcp:{remote_port}"],
+            serial=safe_serial,
+            timeout=10.0,
+        )
+        if res.returncode == 0:
+            self._record_owned_forward(safe_serial, local_port, remote_port)
+        return res
 
     def remove_forward(self, serial: str, local_port: int) -> Any:
-        return self._run_adb(["forward", "--remove", f"tcp:{local_port}"], serial=serial, timeout=10.0)
+        safe_serial = validate_adb_serial(serial)
+        self._assert_write_authorized(f"remove owned ADB loopback forward tcp:{local_port}")
+        if isinstance(local_port, bool) or not (1024 <= local_port <= 65535):
+            raise ValueError("local_port must be an integer in 1024..65535.")
+
+        owned_remote = self._lookup_owned_forward(safe_serial, local_port)
+        if owned_remote is None:
+            raise PermissionError(
+                f"Refused to remove tcp:{local_port}: forward is not owned by CA Device Lab."
+            )
+
+        existing = self.list_forwards(safe_serial)
+        matched = [e for e in existing if e["local"] == f"tcp:{local_port}"]
+        if not matched:
+            self._clear_owned_forward(safe_serial, local_port)
+            return CommandResult(
+                command=[self.adb_binary, "forward", "--list"],
+                returncode=0,
+                stdout="",
+                stderr="",
+                duration_s=0.0,
+            )
+
+        if matched[0]["remote"] != f"tcp:{owned_remote}":
+            raise PermissionError(
+                f"Refused to remove tcp:{local_port}: active mapping '{matched[0]['remote']}' "
+                f"does not match owned target 'tcp:{owned_remote}'."
+            )
+
+        res = self._run_adb(["forward", "--remove", f"tcp:{local_port}"], serial=safe_serial, timeout=10.0)
+        if res.returncode == 0:
+            self._clear_owned_forward(safe_serial, local_port)
+        return res

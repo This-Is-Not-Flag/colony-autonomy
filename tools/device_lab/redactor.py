@@ -10,7 +10,9 @@ import re
 import sys
 from typing import Any
 
+from . import DEVICE_LAB_VERSION
 from .adb import redact_serial
+from .integrity import load_port17_lock
 from .models import (
     DeviceProfile,
     ExitInfoResult,
@@ -18,9 +20,10 @@ from .models import (
     MeminfoSnapshot,
     REPO_ROOT,
     ThermalSnapshot,
+    validate_physical_device_profile,
+    validate_test_package,
 )
 from .parsers import nominal_target_tps
-from . import DEVICE_LAB_VERSION
 
 # Import foundation validators directly without modifying them
 if str(REPO_ROOT) not in sys.path:
@@ -80,6 +83,14 @@ def hash_bundle_directory(bundle_dir: Path) -> str:
     return f"sha256:{digest.hexdigest()}"
 
 
+def _default_modprep_rules_version(repo_root: Path = REPO_ROOT) -> int:
+    try:
+        lock = load_port17_lock(repo_root)
+        return int(lock.get("runtime_target", {}).get("modprep_rules_version", 14))
+    except Exception:  # noqa: BLE001
+        return 14
+
+
 def build_baseline_benchmark_report(
     *,
     report_id: str,
@@ -116,6 +127,8 @@ def build_baseline_benchmark_report(
     thermal_end: ThermalSnapshot,
     gfxinfo_probe: GfxinfoProbeResult,
     exit_info: ExitInfoResult,
+    peak_temp_celsius: float | None = None,
+    modprep_rules_version: int | None = None,
     startup_ms: float | None = None,
     save_write_ms: float | None = None,
     save_load_ms: float | None = None,
@@ -124,9 +137,30 @@ def build_baseline_benchmark_report(
     notes: str = "",
     generated_at_utc: str | None = None,
     verification_status: str = "LOCAL_VERIFIED",
+    repo_root: Path = REPO_ROOT,
 ) -> dict[str, Any]:
-    """Assemble a redacted, schema-v1.1.0-compliant baseline-only physical Android benchmark report."""
+    """Assemble a redacted, schema-v1.1.0-compliant baseline-only physical Android benchmark report.
+
+    Fail-closed contract: never substitutes fake `4096` MiB RAM or `'Unknown...'` hardware strings,
+    and rejects non-ARM64, virtualized, or incomplete device profiles.
+    """
+    safe_pkg = validate_test_package(package_id)
+    hw_errors = validate_physical_device_profile(device)
+    if hw_errors:
+        raise ValueError("Refused report generation with unverified/incomplete device hardware: " + "; ".join(hw_errors))
+
+    assert (
+        device.model is not None
+        and device.soc is not None
+        and device.ram_mib is not None
+        and device.android_version is not None
+        and device.cpu_abi == "arm64-v8a"
+    )
+
     timestamp = generated_at_utc or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    eff_modprep_version = (
+        modprep_rules_version if modprep_rules_version is not None else _default_modprep_rules_version(repo_root)
+    )
 
     unmeasured: list[str] = list(perf_summary.get("unmeasured_reasons", []))
     unmeasured.append("Baseline-only CA-002 run: AI overhead delta and ai_budget fields are NOT_APPLICABLE (left null).")
@@ -152,22 +186,38 @@ def build_baseline_benchmark_report(
         thermal_power_source = "adb_thermalservice_usb_powered"
         unmeasured.append("USB-powered ADB run: battery_drain_mah and avg_power_mw are intentionally null per protocol.")
 
-    if meminfo.android_pss_mib is None:
-        unmeasured.append("memory_mib.android_pss unavailable from dumpsys meminfo.")
+    live_mem_ok = bool(meminfo.captured_while_running and meminfo.android_pss_mib is not None)
+    if not live_mem_ok:
+        unmeasured.append("memory_mib.android_pss unavailable while target process was running.")
     if not exit_info.verified:
         unmeasured.append(exit_info.reason or "stability crash/ANR counts could not be verified via exit-info.")
     if save_roundtrip_verified is None:
         unmeasured.append("save_roundtrip_verified was not executed in this run.")
 
-    peak_temp: float | None = None
-    temps = [t for t in (thermal_start.battery_temp_celsius, thermal_end.battery_temp_celsius) if t is not None]
-    if temps:
-        peak_temp = max(temps)
+    observed_temps = [
+        t
+        for t in (thermal_start.battery_temp_celsius, thermal_end.battery_temp_celsius, peak_temp_celsius)
+        if t is not None
+    ]
+    resolved_peak_temp: float | None = max(observed_temps) if observed_temps else None
 
-    samples_captured = int(perf_summary.get("samples_total", 0))
-    frame_source = "port17_perf_frametimes" if samples_captured > 0 else "not_measured"
+    steady_samples = int(perf_summary.get("samples_steady_state", 0))
+    frame_source = "port17_perf_frametimes" if steady_samples > 0 else "not_measured"
     tps_source = "port17_perf_ticks_delta" if perf_summary.get("actual_tps") is not None else "not_measured"
-    memory_source = "adb_dumpsys_meminfo_and_gc" if meminfo.android_pss_mib is not None else "not_measured"
+    memory_source = "adb_dumpsys_meminfo_and_gc" if live_mem_ok else "not_measured"
+
+    base_note = (
+        notes.strip()
+        or "CA-002 stock Port17 baseline measurement collected via CA Device Lab. Baseline-only AI delta is NOT_APPLICABLE."
+    )
+    interval_summary = perf_summary.get("interval_frame_time_summary_ms")
+    if isinstance(interval_summary, dict) and int(interval_summary.get("interval_count", 0)) > 1:
+        base_note += (
+            f" 5s-interval PortMobile.Perf frame summary ({interval_summary['interval_count']} intervals, not pooled): "
+            f"median_of_interval_p50={interval_summary['median_of_interval_p50_ms']} ms, "
+            f"median_of_interval_p99={interval_summary['median_of_interval_p99_ms']} ms, "
+            f"max_of_interval_p99={interval_summary['max_of_interval_p99_ms']} ms."
+        )
 
     report: dict[str, Any] = {
         "schema_version": "1.1.0",
@@ -180,13 +230,13 @@ def build_baseline_benchmark_report(
             "execution_environment": {
                 "platform_kind": "physical_android_arm64",
                 "host_os": "android",
-                "cpu_arch": "arm64-v8a",
+                "cpu_arch": device.cpu_abi,
             },
             "device": {
-                "model": device.model or "Unknown Android Device",
-                "soc": device.soc or "Unknown SoC",
-                "ram_mib": device.ram_mib or 4096,
-                "android_version": device.android_version or "Unknown",
+                "model": device.model,
+                "soc": device.soc,
+                "ram_mib": device.ram_mib,
+                "android_version": device.android_version,
                 "gpu_model": device.gpu_model,
                 "gpu_driver_version": device.gpu_driver_version,
                 "vulkan_api_version": device.vulkan_api_version,
@@ -195,9 +245,9 @@ def build_baseline_benchmark_report(
             "build_artifact": {
                 "artifact_kind": "port17_sideload_apk",
                 "build_configuration": "Release",
-                "package_id": package_id,
+                "package_id": safe_pkg,
                 "artifact_sha256": artifact_sha256,
-                "modprep_rules_version": 14,
+                "modprep_rules_version": eff_modprep_version,
             },
             "software": {
                 "rimworld_version": rimworld_version,
@@ -251,7 +301,7 @@ def build_baseline_benchmark_report(
             "evidence_provenance": {
                 "collector_execution_host": "local_owner_workstation",
                 "raw_log_bundle_sha256": raw_log_bundle_sha256,
-                "port17_perf_samples_captured": samples_captured,
+                "port17_perf_samples_captured": steady_samples,
             },
         },
         "comparison": {
@@ -295,18 +345,18 @@ def build_baseline_benchmark_report(
             "cpu_usage_pct": perf_summary["cpu_usage_pct"],
             "gpu_usage_pct": None,
             "memory_mib": {
-                "android_pss": meminfo.android_pss_mib,
-                "process_rss": meminfo.process_rss_mib,
+                "android_pss": meminfo.android_pss_mib if live_mem_ok else None,
+                "process_rss": meminfo.process_rss_mib if live_mem_ok else None,
                 "managed_heap": None,
-                "native_heap": meminfo.native_heap_mib,
-                "gpu_allocated": meminfo.gpu_allocated_mib,
+                "native_heap": meminfo.native_heap_mib if live_mem_ok else None,
+                "gpu_allocated": meminfo.gpu_allocated_mib if live_mem_ok else None,
                 "steady_state_ai_delta": None,
             },
             "gc": perf_summary["gc"],
             "thermal_and_power": {
                 "end_thermal_status": thermal_end.thermal_status,
                 "start_temp_celsius": thermal_start.battery_temp_celsius,
-                "peak_temp_celsius": peak_temp,
+                "peak_temp_celsius": resolved_peak_temp,
                 "battery_drain_mah": battery_drain_mah,
                 "avg_power_mw": avg_power_mw,
             },
@@ -333,10 +383,7 @@ def build_baseline_benchmark_report(
         "variance_and_limitations": {
             "redaction_applied": True,
             "unmeasured_metrics_reasons": unmeasured,
-            "notes": redact_text(
-                notes
-                or "CA-002 stock Port17 baseline measurement collected via CA Device Lab. Baseline-only AI delta is NOT_APPLICABLE."
-            ),
+            "notes": redact_text(base_note),
         },
     }
     return report

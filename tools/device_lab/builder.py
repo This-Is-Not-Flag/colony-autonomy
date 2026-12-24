@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 from typing import Any
 
+from .apk_verify import extract_apk_manifest_package, extract_apk_signing_cert_sha256s
 from .command_runner import CommandRunner, SubprocessRunner
 from .integrity import load_port17_lock, sha256_file, verify_port17_checkout, verify_rimworld_installation
 from .models import (
@@ -19,7 +20,7 @@ from .models import (
     validate_test_package,
 )
 
-# Exact ordered 9-step build graph from pinned Port17 `host/build-all.sh` + side-by-side TEST_PACKAGE
+# Exact ordered 9-step build graph from pinned Port17 `26f3d587` (`host/build-all.sh`) + side-by-side TEST_PACKAGE
 PORT17_BUILD_STEPS: tuple[tuple[str, list[str], dict[str, str]], ...] = (
     ("patch", ["bash", "patch/build.sh"], {}),
     ("hooks", ["bash", "hooks/build.sh"], {}),
@@ -59,10 +60,12 @@ def build_port17_test_apk(
     assert_outside_repo(lab_paths.lab_home, repo_root)
     cmd_runner = runner or SubprocessRunner()
     lock = load_port17_lock(repo_root)
+    modprep_rules_version = int(lock.get("runtime_target", {}).get("modprep_rules_version", 14))
 
     expected_apk_rel = "build/port17-tester-test.apk"
     expected_apk_path = lab_paths.upstream_port17 / expected_apk_rel
-    staged_apk_path = lab_paths.staging_dir / f"{safe_pkg}-port17-tester.apk"
+    staged_apk_path = lab_paths.staged_apk_path(safe_pkg)
+    manifest_path = lab_paths.build_manifest_path(safe_pkg)
 
     port17_check = verify_port17_checkout(
         lab_paths.upstream_port17,
@@ -86,15 +89,18 @@ def build_port17_test_apk(
             "dry_run": True,
             "status": "NOT_TESTED",
             "upstream_commit": lock["pinned_commit_sha"],
+            "modprep_rules_version": modprep_rules_version,
             "test_package": safe_pkg,
             "test_label": policy.test_label,
             "upstream_verified": port17_check["ok"],
             "game_inputs_verified": game_check["ok"],
             "keystore_outside_repo": True,
+            "keystore_present": lab_paths.keystore_path.is_file(),
             "planned_steps": planned_steps,
             "expected_apk_name": staged_apk_path.name,
             "apk_built": False,
             "apk_sha256": None,
+            "signing_cert_sha256": None,
             "blockers": port17_check["errors"] + game_check["errors"],
         }
 
@@ -106,6 +112,11 @@ def build_port17_test_apk(
     if not os.environ.get("PORT17_KS_PASS"):
         blockers.append(
             "PORT17_KS_PASS environment variable is unset (required to sign isolated TEST_PACKAGE APK without storing passwords on disk)."
+        )
+    if not lab_paths.keystore_path.is_file() and not policy.authorize_key_creation:
+        blockers.append(
+            "Dedicated lab signing keystore (<LAB_HOME>/keys/calab.keystore) does not exist; "
+            "automatic signing key creation is refused without explicit --authorize-key-creation."
         )
     bash_exe = _find_git_bash()
     if bash_exe is None:
@@ -121,10 +132,12 @@ def build_port17_test_apk(
             "dry_run": False,
             "status": "LOCAL_REQUIRED",
             "upstream_commit": lock["pinned_commit_sha"],
+            "modprep_rules_version": modprep_rules_version,
             "test_package": safe_pkg,
             "test_label": policy.test_label,
             "apk_built": False,
             "apk_sha256": None,
+            "signing_cert_sha256": None,
             "step_results": [],
             "blockers": blockers,
         }
@@ -137,44 +150,64 @@ def build_port17_test_apk(
     base_env["RIMWORLD_DIR"] = rimworld_dir.resolve().as_posix()
     base_env["HARMONY_DLL"] = harmony_dll.resolve().as_posix()
 
+    upstream_ks = lab_paths.upstream_port17 / "port17.keystore"
+    had_upstream_ks = upstream_ks.exists()
     step_results: list[dict[str, Any]] = []
-    for name, argv, extra_env in PORT17_BUILD_STEPS:
-        step_env = dict(base_env)
-        step_env.update(extra_env)
-        if name == "apk":
-            step_env["TEST_PACKAGE"] = safe_pkg
-            step_env["TEST_LABEL"] = policy.test_label
-        actual_cmd = [bash_exe, *argv[1:]]
-        res = cmd_runner.run(
-            actual_cmd,
-            timeout=DEFAULT_BUILD_STEP_TIMEOUT_S,
-            cwd=lab_paths.upstream_port17,
-            env=step_env,
-        )
-        step_results.append(
-            {
-                "step": name,
-                "command": argv,
-                "returncode": res.returncode,
-                "duration_s": res.duration_s,
-                "timed_out": res.timed_out,
-                "cancelled": res.cancelled,
-            }
-        )
-        if res.returncode != 0:
-            return {
-                "ok": False,
-                "dry_run": False,
-                "status": "BLOCKED",
-                "upstream_commit": lock["pinned_commit_sha"],
-                "test_package": safe_pkg,
-                "test_label": policy.test_label,
-                "apk_built": False,
-                "apk_sha256": None,
-                "failed_step": name,
-                "step_results": step_results,
-                "blockers": [f"Port17 build step '{name}' failed with exit code {res.returncode}."],
-            }
+
+    try:
+        if lab_paths.keystore_path.is_file() and not had_upstream_ks:
+            shutil.copy2(lab_paths.keystore_path, upstream_ks)
+
+        for name, argv, extra_env in PORT17_BUILD_STEPS:
+            step_env = dict(base_env)
+            step_env.update(extra_env)
+            if name == "apk":
+                step_env["TEST_PACKAGE"] = safe_pkg
+                step_env["TEST_LABEL"] = policy.test_label
+            actual_cmd = [bash_exe, *argv[1:]]
+            res = cmd_runner.run(
+                actual_cmd,
+                timeout=DEFAULT_BUILD_STEP_TIMEOUT_S,
+                cwd=lab_paths.upstream_port17,
+                env=step_env,
+            )
+            step_results.append(
+                {
+                    "step": name,
+                    "command": argv,
+                    "returncode": res.returncode,
+                    "duration_s": res.duration_s,
+                    "timed_out": res.timed_out,
+                    "cancelled": res.cancelled,
+                }
+            )
+            if res.returncode != 0:
+                return {
+                    "ok": False,
+                    "dry_run": False,
+                    "status": "BLOCKED",
+                    "upstream_commit": lock["pinned_commit_sha"],
+                    "modprep_rules_version": modprep_rules_version,
+                    "test_package": safe_pkg,
+                    "test_label": policy.test_label,
+                    "apk_built": False,
+                    "apk_sha256": None,
+                    "signing_cert_sha256": None,
+                    "failed_step": name,
+                    "step_results": step_results,
+                    "blockers": [f"Port17 build step '{name}' failed with exit code {res.returncode}."],
+                }
+
+        # Persist newly created lab keystore outside upstream checkout if authorized
+        if not lab_paths.keystore_path.is_file() and policy.authorize_key_creation and upstream_ks.is_file():
+            shutil.copy2(upstream_ks, lab_paths.keystore_path)
+    finally:
+        # Never leave a temporary keystore inside the pinned upstream checkout
+        if not had_upstream_ks and upstream_ks.exists():
+            try:
+                upstream_ks.unlink()
+            except OSError:
+                pass
 
     if not expected_apk_path.is_file():
         return {
@@ -182,38 +215,81 @@ def build_port17_test_apk(
             "dry_run": False,
             "status": "BLOCKED",
             "upstream_commit": lock["pinned_commit_sha"],
+            "modprep_rules_version": modprep_rules_version,
             "test_package": safe_pkg,
             "test_label": policy.test_label,
             "apk_built": False,
             "apk_sha256": None,
+            "signing_cert_sha256": None,
             "step_results": step_results,
             "blockers": [f"Build completed without producing expected APK '{expected_apk_rel}'."],
         }
 
     shutil.copy2(expected_apk_path, staged_apk_path)
+    try:
+        actual_manifest_pkg = extract_apk_manifest_package(staged_apk_path)
+        sig_certs = extract_apk_signing_cert_sha256s(staged_apk_path)
+    except ValueError as exc:
+        return {
+            "ok": False,
+            "dry_run": False,
+            "status": "BLOCKED",
+            "upstream_commit": lock["pinned_commit_sha"],
+            "modprep_rules_version": modprep_rules_version,
+            "test_package": safe_pkg,
+            "test_label": policy.test_label,
+            "apk_built": False,
+            "apk_sha256": None,
+            "signing_cert_sha256": None,
+            "step_results": step_results,
+            "blockers": [f"Built APK failed post-build manifest/signature inspection: {exc}"],
+        }
+
+    if actual_manifest_pkg != safe_pkg or len(sig_certs) != 1:
+        return {
+            "ok": False,
+            "dry_run": False,
+            "status": "BLOCKED",
+            "upstream_commit": lock["pinned_commit_sha"],
+            "modprep_rules_version": modprep_rules_version,
+            "test_package": safe_pkg,
+            "test_label": policy.test_label,
+            "apk_built": False,
+            "apk_sha256": None,
+            "signing_cert_sha256": None,
+            "step_results": step_results,
+            "blockers": [
+                f"Built APK package/signature mismatch (manifest_pkg={actual_manifest_pkg!r}, signers={sig_certs})."
+            ],
+        }
+
     apk_digest = f"sha256:{sha256_file(staged_apk_path)}"
+    signing_cert_sha256 = sig_certs[0]
     manifest = {
         "upstream_commit": lock["pinned_commit_sha"],
+        "modprep_rules_version": modprep_rules_version,
         "test_package": safe_pkg,
+        "manifest_package_verified": actual_manifest_pkg,
         "apk_name": staged_apk_path.name,
         "apk_sha256": apk_digest,
+        "signing_cert_sha256": signing_cert_sha256,
         "apk_size_bytes": staged_apk_path.stat().st_size,
         "rimworld_version": game_check["detected_version"],
         "input_digests": game_check["input_digests"],
         "step_results": step_results,
     }
-    (lab_paths.staging_dir / f"{safe_pkg}-build-manifest.json").write_text(
-        json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-    )
+    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return {
         "ok": True,
         "dry_run": False,
         "status": "LOCAL_VERIFIED",
         "upstream_commit": lock["pinned_commit_sha"],
+        "modprep_rules_version": modprep_rules_version,
         "test_package": safe_pkg,
         "test_label": policy.test_label,
         "apk_built": True,
         "apk_sha256": apk_digest,
+        "signing_cert_sha256": signing_cert_sha256,
         "apk_size_bytes": staged_apk_path.stat().st_size,
         "step_results": step_results,
         "blockers": [],

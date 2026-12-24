@@ -56,6 +56,7 @@ def _build_policy(args: argparse.Namespace) -> SafetyPolicy:
         max_run_temp_c=getattr(args, "max_run_temp", DEFAULT_MAX_RUN_TEMP_C),
         authorize_device_writes=bool(getattr(args, "authorize_device_writes", False)),
         authorize_downloads=bool(getattr(args, "authorize_downloads", False)),
+        authorize_key_creation=bool(getattr(args, "authorize_key_creation", False)),
         allow_local_dirty=bool(getattr(args, "allow_local_dirty", False)),
     )
 
@@ -106,6 +107,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bld.add_argument("--test-label", default=DEFAULT_TEST_LABEL)
     p_bld.add_argument("--rimworld-dir", default=None)
     p_bld.add_argument("--harmony-dll", default=None)
+    p_bld.add_argument("--authorize-key-creation", action="store_true")
     p_bld.add_argument("--allow-local-dirty", action="store_true")
     p_bld.add_argument("--dry-run", action="store_true")
 
@@ -117,6 +119,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_smk.add_argument("--serial", default=None)
     p_smk.add_argument("--test-package", default=DEFAULT_TEST_PACKAGE)
     p_smk.add_argument("--apk", type=Path, default=None)
+    p_smk.add_argument("--expected-apk-sha256", default=None)
+    p_smk.add_argument("--trusted-signing-cert-sha256", default=None)
+    p_smk.add_argument("--seed-save-file", type=Path, default=None)
+    p_smk.add_argument("--seed-save-name", default=None)
+    p_smk.add_argument("--roundtrip-save-name", default="ca_lab_smoke_roundtrip")
     p_smk.add_argument("--with-smoke-mod", action="store_true")
     p_smk.add_argument("--authorize-device-writes", action="store_true")
     p_smk.add_argument("--dry-run", action="store_true")
@@ -127,12 +134,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_bmk.add_argument("--scenario-id", default="ca002-baseline-normal")
     p_bmk.add_argument("--scenario-category", default="normal_operation")
     p_bmk.add_argument("--tier", type=int, default=10, choices=(3, 10, 30, 50, 100, 200))
-    p_bmk.add_argument("--save-name", default="ca002_baseline_10p")
+    p_bmk.add_argument("--save-name", default="ca_lab_baseline_10p")
+    p_bmk.add_argument("--save-file", type=Path, default=None)
     p_bmk.add_argument("--repeats", type=int, default=3)
     p_bmk.add_argument("--warmup", type=float, default=30.0)
     p_bmk.add_argument("--duration", type=float, default=120.0)
     p_bmk.add_argument("--speed", default="3x", choices=("paused", "1x", "2x", "3x", "4x"))
     p_bmk.add_argument("--fps-cap", type=int, default=60, choices=(30, 60, 90, 120))
+    p_bmk.add_argument("--schedule-mode", default="default", choices=("default", "frames", "ticks"))
     p_bmk.add_argument("--max-start-temp", type=float, default=DEFAULT_MAX_START_TEMP_C)
     p_bmk.add_argument("--max-run-temp", type=float, default=DEFAULT_MAX_RUN_TEMP_C)
     p_bmk.add_argument("--authorize-device-writes", action="store_true")
@@ -143,7 +152,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_red.add_argument("--metadata", type=Path, required=True)
     p_red.add_argument("--output", type=Path, required=True)
 
-    p_cln = sub.add_parser("cleanup", parents=[common], help="Remove temporary agent.txt, perftest.txt, and adb forwards safely.")
+    p_cln = sub.add_parser("cleanup", parents=[common], help="Remove temporary agent.txt, perftest.txt, and owned adb forwards safely.")
     p_cln.add_argument("--serial", default=None)
     p_cln.add_argument("--test-package", default=DEFAULT_TEST_PACKAGE)
     p_cln.add_argument("--authorize-device-writes", action="store_true")
@@ -186,21 +195,25 @@ def main(argv: list[str] | None = None) -> int:
             res = {"ok": False, "status": "LOCAL_REQUIRED", "errors": ["ADB binary not found on workstation."]}
             _emit(res, args.json)
             return 1
-        adb = SafeAdbClient(str(adb_bin))
+        adb = SafeAdbClient(str(adb_bin), owned_forwards_file=lab_paths.owned_forwards_file)
         sel = adb.select_device(args.serial)
         if not sel["ok"]:
             _emit({"ok": False, "status": sel["status"], "errors": [sel["reason"]]}, args.json)
             return 1
         profile = adb.discover_device_profile(sel["serial"])
         thermal = adb.read_thermal(sel["serial"])
+        valid_thermal, thermal_reason = thermal.monitoring_valid()
+        ok = profile.is_physical_device and valid_thermal
         res = {
-            "ok": True,
-            "status": "LOCAL_VERIFIED",
+            "ok": ok,
+            "status": "LOCAL_VERIFIED" if ok else "BLOCKED",
             "device": profile.to_dict(),
             "thermal": thermal.to_dict(),
+            "errors": ([] if profile.is_physical_device else profile.warnings)
+            + ([] if valid_thermal else [thermal_reason or "Thermal monitoring unavailable."]),
         }
         _emit(res, args.json)
-        return 0
+        return 0 if ok else 1
 
     try:
         policy = _build_policy(args)
@@ -231,40 +244,59 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if res["ok"] else 1
 
     adb_bin = _detect_adb_binary(lab_paths.deps_dir)
-    adb_client = SafeAdbClient(str(adb_bin), policy=policy) if adb_bin else None
+    adb_client = (
+        SafeAdbClient(str(adb_bin), policy=policy, owned_forwards_file=lab_paths.owned_forwards_file)
+        if adb_bin
+        else None
+    )
 
     if args.command == "smoke":
-        res = run_smoke_workflow(
-            adb_client,
-            lab_paths=lab_paths,
-            policy=policy,
-            serial=args.serial,
-            apk_path=args.apk,
-            with_smoke_mod=args.with_smoke_mod,
-            dry_run=args.dry_run,
-            repo_root=REPO_ROOT,
-        )
+        try:
+            res = run_smoke_workflow(
+                adb_client,
+                lab_paths=lab_paths,
+                policy=policy,
+                serial=args.serial,
+                apk_path=args.apk,
+                expected_apk_sha256=args.expected_apk_sha256,
+                trusted_signing_cert_sha256=args.trusted_signing_cert_sha256,
+                with_smoke_mod=args.with_smoke_mod,
+                seed_save_file=args.seed_save_file,
+                seed_save_name=args.seed_save_name,
+                save_roundtrip_name=args.roundtrip_save_name,
+                dry_run=args.dry_run,
+                repo_root=REPO_ROOT,
+            )
+        except ValueError as exc:
+            _emit({"ok": False, "status": "BLOCKED", "errors": [str(exc)]}, args.json)
+            return 2
         _emit(res, args.json)
         return 0 if res["ok"] else 1
 
     if args.command == "benchmark":
-        res = run_benchmark_workflow(
-            adb_client,
-            lab_paths=lab_paths,
-            policy=policy,
-            scenario_id=args.scenario_id,
-            scenario_category=args.scenario_category,
-            population_tier=args.tier,
-            save_name=args.save_name,
-            repeats=args.repeats,
-            warmup_seconds=args.warmup,
-            measurement_seconds=args.duration,
-            simulation_speed=args.speed,
-            target_fps_cap=args.fps_cap,
-            serial=args.serial,
-            dry_run=args.dry_run,
-            repo_root=REPO_ROOT,
-        )
+        try:
+            res = run_benchmark_workflow(
+                adb_client,
+                lab_paths=lab_paths,
+                policy=policy,
+                scenario_id=args.scenario_id,
+                scenario_category=args.scenario_category,
+                population_tier=args.tier,
+                save_name=args.save_name,
+                save_file=args.save_file,
+                repeats=args.repeats,
+                warmup_seconds=args.warmup,
+                measurement_seconds=args.duration,
+                simulation_speed=args.speed,
+                target_fps_cap=args.fps_cap,
+                port17_schedule_mode=args.schedule_mode,
+                serial=args.serial,
+                dry_run=args.dry_run,
+                repo_root=REPO_ROOT,
+            )
+        except ValueError as exc:
+            _emit({"ok": False, "status": "BLOCKED", "errors": [str(exc)]}, args.json)
+            return 2
         _emit(res, args.json)
         return 0 if res["ok"] else 1
 
