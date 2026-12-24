@@ -6,6 +6,27 @@ using ColonyAutonomy.Core.State;
 
 namespace ColonyAutonomy.Core.Profiles;
 
+/// <summary>Explicit implementation tier of a catalogued strategic profile in <see cref="ColonyAutonomy.Core"/>.</summary>
+public enum ProfileImplementationStatus : byte
+{
+    /// <summary>Preserved catalog identifier only; NOT operational in CA-004 and blocked fail-closed if selected.</summary>
+    PlaceholderUnavailable = 0,
+    /// <summary>Operational core survival profile (<c>CA-G01</c>).</summary>
+    OperationalCoreMvp = 1,
+    /// <summary>Illustrative contrasting profile sharing the same Utility + HTN core (<c>CA-G06</c>).</summary>
+    IllustrativeCoreMvp = 2,
+}
+
+/// <summary>Runtime availability verdict when an observer inspects or selects a strategic profile.</summary>
+public enum ProfileAvailabilityStatus : byte
+{
+    Available = 0,
+    UnselectedNone = 1,
+    InvalidProfileId = 2,
+    MissingRequiredDlc = 3,
+    UnimplementedPlaceholder = 4,
+}
+
 /// <summary>Immutable catalog entry preserving all 26 CA-G01..CA-G26 strategic profile identities.</summary>
 public sealed record StrategicProfileMetadata(
     ProfileId Id,
@@ -14,7 +35,8 @@ public sealed record StrategicProfileMetadata(
     ColonyCapabilityFlags RequiredDlcFlag,
     float DefaultRiskTolerance,
     PermissionCategory RecommendedPermissions,
-    bool IsImplementedInCoreMvp);
+    bool IsImplementedInCoreMvp,
+    ProfileImplementationStatus ImplementationStatus = ProfileImplementationStatus.PlaceholderUnavailable);
 
 /// <summary>Declarative domain weight parameterization evaluated by the single shared planning engine.</summary>
 public sealed class StrategicProfileWeights
@@ -75,39 +97,41 @@ public sealed class StrategicProfileWeights
 }
 
 /// <summary>
-/// Registry preserving all 26 Strategic Profile IDs (CA-G01..CA-G26) while implementing representative
-/// parameterizations for <c>CA-G01 (Survival)</c> and illustrative <c>CA-G06 (Military Power)</c> in CA-004.
+/// Registry preserving all 26 Strategic Profile IDs (CA-G01..CA-G26) while implementing concrete
+/// parameterizations ONLY for <c>CA-G01 (Survival)</c> and illustrative <c>CA-G06 (Military Power)</c> in CA-004.
+/// All remaining 24 profiles are explicitly registered as unavailable placeholders (<see cref="ProfileImplementationStatus.PlaceholderUnavailable"/>)
+/// and NEVER silently impersonate <c>CA-G01</c>.
 /// </summary>
 public static class StrategicProfileCatalog
 {
     private static readonly StrategicProfileMetadata[] AllMetadataArray =
     [
-        new(ProfileId.Survival, "Survival", "CA.Profile.CA_G01.Title", ColonyCapabilityFlags.None, 0.20f, PermissionCategory.None, IsImplementedInCoreMvp: true),
-        new(ProfileId.UtopianSociety, "Utopian Society", "CA.Profile.CA_G02.Title", ColonyCapabilityFlags.None, 0.25f, PermissionCategory.None, IsImplementedInCoreMvp: false),
-        new(ProfileId.TechnologicalCivilization, "Technological Civilization", "CA.Profile.CA_G03.Title", ColonyCapabilityFlags.None, 0.45f, PermissionCategory.None, IsImplementedInCoreMvp: false),
-        new(ProfileId.IndustrialPower, "Industrial Power", "CA.Profile.CA_G04.Title", ColonyCapabilityFlags.None, 0.50f, PermissionCategory.None, IsImplementedInCoreMvp: false),
-        new(ProfileId.TradingRepublic, "Trading Republic", "CA.Profile.CA_G05.Title", ColonyCapabilityFlags.None, 0.50f, PermissionCategory.Trade | PermissionCategory.Diplomacy, IsImplementedInCoreMvp: false),
-        new(ProfileId.MilitaryPower, "Military Power", "CA.Profile.CA_G06.Title", ColonyCapabilityFlags.None, 0.60f, PermissionCategory.OffensiveOperations, IsImplementedInCoreMvp: true),
-        new(ProfileId.AgrarianSociety, "Agrarian Society", "CA.Profile.CA_G07.Title", ColonyCapabilityFlags.None, 0.25f, PermissionCategory.None, IsImplementedInCoreMvp: false),
-        new(ProfileId.Megacity, "Megacity", "CA.Profile.CA_G08.Title", ColonyCapabilityFlags.None, 0.50f, PermissionCategory.Recruitment, IsImplementedInCoreMvp: false),
-        new(ProfileId.NomadicSociety, "Nomadic Society", "CA.Profile.CA_G09.Title", ColonyCapabilityFlags.None, 0.70f, PermissionCategory.Expeditions | PermissionCategory.Relocation, IsImplementedInCoreMvp: false),
-        new(ProfileId.FreeDevelopment, "Free Development", "CA.Profile.CA_G10.Title", ColonyCapabilityFlags.None, 0.40f, PermissionCategory.None, IsImplementedInCoreMvp: false),
-        new(ProfileId.Monarchy, "Monarchy", "CA.Profile.CA_G11.Title", ColonyCapabilityFlags.DlcRoyalty, 0.45f, PermissionCategory.Diplomacy, IsImplementedInCoreMvp: false),
-        new(ProfileId.PsionicCivilization, "Psionic Civilization", "CA.Profile.CA_G12.Title", ColonyCapabilityFlags.DlcRoyalty, 0.45f, PermissionCategory.None, IsImplementedInCoreMvp: false),
-        new(ProfileId.Theocracy, "Theocracy", "CA.Profile.CA_G13.Title", ColonyCapabilityFlags.DlcIdeology, 0.40f, PermissionCategory.None, IsImplementedInCoreMvp: false),
-        new(ProfileId.TranshumanistSociety, "Transhumanist Society", "CA.Profile.CA_G14.Title", ColonyCapabilityFlags.DlcIdeology, 0.50f, PermissionCategory.None, IsImplementedInCoreMvp: false),
-        new(ProfileId.NatureOrientedSociety, "Nature-Oriented Society", "CA.Profile.CA_G15.Title", ColonyCapabilityFlags.DlcIdeology, 0.30f, PermissionCategory.None, IsImplementedInCoreMvp: false),
-        new(ProfileId.UndergroundCivilization, "Underground Civilization", "CA.Profile.CA_G16.Title", ColonyCapabilityFlags.DlcIdeology, 0.35f, PermissionCategory.None, IsImplementedInCoreMvp: false),
-        new(ProfileId.RaiderSociety, "Raider Society", "CA.Profile.CA_G17.Title", ColonyCapabilityFlags.DlcIdeology, 0.80f, PermissionCategory.Expeditions | PermissionCategory.OffensiveOperations, IsImplementedInCoreMvp: false),
-        new(ProfileId.MachineCivilization, "Machine Civilization", "CA.Profile.CA_G18.Title", ColonyCapabilityFlags.DlcBiotech, 0.50f, PermissionCategory.None, IsImplementedInCoreMvp: false),
-        new(ProfileId.GeneticEnhancement, "Genetic Enhancement", "CA.Profile.CA_G19.Title", ColonyCapabilityFlags.DlcBiotech, 0.50f, PermissionCategory.GeneticModification, IsImplementedInCoreMvp: false),
-        new(ProfileId.GenerationalSociety, "Generational Society", "CA.Profile.CA_G20.Title", ColonyCapabilityFlags.DlcBiotech, 0.30f, PermissionCategory.None, IsImplementedInCoreMvp: false),
-        new(ProfileId.LongLivedSociety, "Long-Lived Society", "CA.Profile.CA_G21.Title", ColonyCapabilityFlags.DlcBiotech, 0.40f, PermissionCategory.GeneticModification, IsImplementedInCoreMvp: false),
-        new(ProfileId.AnomalyResearchComplex, "Anomaly Research Complex", "CA.Profile.CA_G22.Title", ColonyCapabilityFlags.DlcAnomaly, 0.55f, PermissionCategory.None, IsImplementedInCoreMvp: false),
-        new(ProfileId.VoidCult, "Void Cult", "CA.Profile.CA_G23.Title", ColonyCapabilityFlags.DlcAnomaly, 0.85f, PermissionCategory.None, IsImplementedInCoreMvp: false),
-        new(ProfileId.MobileCivilization, "Mobile Civilization", "CA.Profile.CA_G24.Title", ColonyCapabilityFlags.DlcOdyssey, 0.65f, PermissionCategory.Expeditions | PermissionCategory.Relocation, IsImplementedInCoreMvp: false),
-        new(ProfileId.SpaceExplorers, "Space Explorers", "CA.Profile.CA_G25.Title", ColonyCapabilityFlags.DlcOdyssey, 0.70f, PermissionCategory.Expeditions, IsImplementedInCoreMvp: false),
-        new(ProfileId.MechanoidHunters, "Mechanoid Hunters", "CA.Profile.CA_G26.Title", ColonyCapabilityFlags.DlcOdyssey, 0.75f, PermissionCategory.Expeditions | PermissionCategory.OffensiveOperations, IsImplementedInCoreMvp: false),
+        new(ProfileId.Survival, "Survival", "CA.Profile.CA_G01.Title", ColonyCapabilityFlags.None, 0.20f, PermissionCategory.None, IsImplementedInCoreMvp: true, ProfileImplementationStatus.OperationalCoreMvp),
+        new(ProfileId.UtopianSociety, "Utopian Society", "CA.Profile.CA_G02.Title", ColonyCapabilityFlags.None, 0.25f, PermissionCategory.None, IsImplementedInCoreMvp: false, ProfileImplementationStatus.PlaceholderUnavailable),
+        new(ProfileId.TechnologicalCivilization, "Technological Civilization", "CA.Profile.CA_G03.Title", ColonyCapabilityFlags.None, 0.45f, PermissionCategory.None, IsImplementedInCoreMvp: false, ProfileImplementationStatus.PlaceholderUnavailable),
+        new(ProfileId.IndustrialPower, "Industrial Power", "CA.Profile.CA_G04.Title", ColonyCapabilityFlags.None, 0.50f, PermissionCategory.None, IsImplementedInCoreMvp: false, ProfileImplementationStatus.PlaceholderUnavailable),
+        new(ProfileId.TradingRepublic, "Trading Republic", "CA.Profile.CA_G05.Title", ColonyCapabilityFlags.None, 0.50f, PermissionCategory.Trade | PermissionCategory.Diplomacy, IsImplementedInCoreMvp: false, ProfileImplementationStatus.PlaceholderUnavailable),
+        new(ProfileId.MilitaryPower, "Military Power", "CA.Profile.CA_G06.Title", ColonyCapabilityFlags.None, 0.60f, PermissionCategory.OffensiveOperations, IsImplementedInCoreMvp: true, ProfileImplementationStatus.IllustrativeCoreMvp),
+        new(ProfileId.AgrarianSociety, "Agrarian Society", "CA.Profile.CA_G07.Title", ColonyCapabilityFlags.None, 0.25f, PermissionCategory.None, IsImplementedInCoreMvp: false, ProfileImplementationStatus.PlaceholderUnavailable),
+        new(ProfileId.Megacity, "Megacity", "CA.Profile.CA_G08.Title", ColonyCapabilityFlags.None, 0.50f, PermissionCategory.Recruitment, IsImplementedInCoreMvp: false, ProfileImplementationStatus.PlaceholderUnavailable),
+        new(ProfileId.NomadicSociety, "Nomadic Society", "CA.Profile.CA_G09.Title", ColonyCapabilityFlags.None, 0.70f, PermissionCategory.Expeditions | PermissionCategory.Relocation, IsImplementedInCoreMvp: false, ProfileImplementationStatus.PlaceholderUnavailable),
+        new(ProfileId.FreeDevelopment, "Free Development", "CA.Profile.CA_G10.Title", ColonyCapabilityFlags.None, 0.40f, PermissionCategory.None, IsImplementedInCoreMvp: false, ProfileImplementationStatus.PlaceholderUnavailable),
+        new(ProfileId.Monarchy, "Monarchy", "CA.Profile.CA_G11.Title", ColonyCapabilityFlags.DlcRoyalty, 0.45f, PermissionCategory.Diplomacy, IsImplementedInCoreMvp: false, ProfileImplementationStatus.PlaceholderUnavailable),
+        new(ProfileId.PsionicCivilization, "Psionic Civilization", "CA.Profile.CA_G12.Title", ColonyCapabilityFlags.DlcRoyalty, 0.45f, PermissionCategory.None, IsImplementedInCoreMvp: false, ProfileImplementationStatus.PlaceholderUnavailable),
+        new(ProfileId.Theocracy, "Theocracy", "CA.Profile.CA_G13.Title", ColonyCapabilityFlags.DlcIdeology, 0.40f, PermissionCategory.None, IsImplementedInCoreMvp: false, ProfileImplementationStatus.PlaceholderUnavailable),
+        new(ProfileId.TranshumanistSociety, "Transhumanist Society", "CA.Profile.CA_G14.Title", ColonyCapabilityFlags.DlcIdeology, 0.50f, PermissionCategory.None, IsImplementedInCoreMvp: false, ProfileImplementationStatus.PlaceholderUnavailable),
+        new(ProfileId.NatureOrientedSociety, "Nature-Oriented Society", "CA.Profile.CA_G15.Title", ColonyCapabilityFlags.DlcIdeology, 0.30f, PermissionCategory.None, IsImplementedInCoreMvp: false, ProfileImplementationStatus.PlaceholderUnavailable),
+        new(ProfileId.UndergroundCivilization, "Underground Civilization", "CA.Profile.CA_G16.Title", ColonyCapabilityFlags.DlcIdeology, 0.35f, PermissionCategory.None, IsImplementedInCoreMvp: false, ProfileImplementationStatus.PlaceholderUnavailable),
+        new(ProfileId.RaiderSociety, "Raider Society", "CA.Profile.CA_G17.Title", ColonyCapabilityFlags.DlcIdeology, 0.80f, PermissionCategory.Expeditions | PermissionCategory.OffensiveOperations, IsImplementedInCoreMvp: false, ProfileImplementationStatus.PlaceholderUnavailable),
+        new(ProfileId.MachineCivilization, "Machine Civilization", "CA.Profile.CA_G18.Title", ColonyCapabilityFlags.DlcBiotech, 0.50f, PermissionCategory.None, IsImplementedInCoreMvp: false, ProfileImplementationStatus.PlaceholderUnavailable),
+        new(ProfileId.GeneticEnhancement, "Genetic Enhancement", "CA.Profile.CA_G19.Title", ColonyCapabilityFlags.DlcBiotech, 0.50f, PermissionCategory.GeneticModification, IsImplementedInCoreMvp: false, ProfileImplementationStatus.PlaceholderUnavailable),
+        new(ProfileId.GenerationalSociety, "Generational Society", "CA.Profile.CA_G20.Title", ColonyCapabilityFlags.DlcBiotech, 0.30f, PermissionCategory.None, IsImplementedInCoreMvp: false, ProfileImplementationStatus.PlaceholderUnavailable),
+        new(ProfileId.LongLivedSociety, "Long-Lived Society", "CA.Profile.CA_G21.Title", ColonyCapabilityFlags.DlcBiotech, 0.40f, PermissionCategory.GeneticModification, IsImplementedInCoreMvp: false, ProfileImplementationStatus.PlaceholderUnavailable),
+        new(ProfileId.AnomalyResearchComplex, "Anomaly Research Complex", "CA.Profile.CA_G22.Title", ColonyCapabilityFlags.DlcAnomaly, 0.55f, PermissionCategory.None, IsImplementedInCoreMvp: false, ProfileImplementationStatus.PlaceholderUnavailable),
+        new(ProfileId.VoidCult, "Void Cult", "CA.Profile.CA_G23.Title", ColonyCapabilityFlags.DlcAnomaly, 0.85f, PermissionCategory.None, IsImplementedInCoreMvp: false, ProfileImplementationStatus.PlaceholderUnavailable),
+        new(ProfileId.MobileCivilization, "Mobile Civilization", "CA.Profile.CA_G24.Title", ColonyCapabilityFlags.DlcOdyssey, 0.65f, PermissionCategory.Expeditions | PermissionCategory.Relocation, IsImplementedInCoreMvp: false, ProfileImplementationStatus.PlaceholderUnavailable),
+        new(ProfileId.SpaceExplorers, "Space Explorers", "CA.Profile.CA_G25.Title", ColonyCapabilityFlags.DlcOdyssey, 0.70f, PermissionCategory.Expeditions, IsImplementedInCoreMvp: false, ProfileImplementationStatus.PlaceholderUnavailable),
+        new(ProfileId.MechanoidHunters, "Mechanoid Hunters", "CA.Profile.CA_G26.Title", ColonyCapabilityFlags.DlcOdyssey, 0.75f, PermissionCategory.Expeditions | PermissionCategory.OffensiveOperations, IsImplementedInCoreMvp: false, ProfileImplementationStatus.PlaceholderUnavailable),
     ];
 
     private static readonly Dictionary<ProfileId, StrategicProfileMetadata> MetadataById = BuildMetadataIndex();
@@ -140,11 +164,56 @@ public static class StrategicProfileCatalog
 
     public static IReadOnlyList<StrategicProfileMetadata> AllProfiles => AllMetadataArray;
 
-    public static bool TryGetMetadata(ProfileId id, out StrategicProfileMetadata metadata) =>
-        MetadataById.TryGetValue(id, out metadata!);
+    public static bool TryGetMetadata(ProfileId id, out StrategicProfileMetadata metadata)
+    {
+        if (!id.IsWellFormed || id.IsNone)
+        {
+            metadata = null!;
+            return false;
+        }
+
+        return MetadataById.TryGetValue(id, out metadata!);
+    }
+
+    public static bool IsOperationalInCore(ProfileId id) =>
+        id.IsWellFormed && (id == ProfileId.Survival || id == ProfileId.MilitaryPower);
+
+    public static ProfileAvailabilityStatus EvaluateAvailability(ProfileId id, ColonyCapabilityFlags activeCapabilities)
+    {
+        if (!id.IsWellFormed)
+        {
+            return ProfileAvailabilityStatus.InvalidProfileId;
+        }
+
+        if (id.IsNone)
+        {
+            return ProfileAvailabilityStatus.UnselectedNone;
+        }
+
+        if (!TryGetMetadata(id, out StrategicProfileMetadata metadata))
+        {
+            return ProfileAvailabilityStatus.InvalidProfileId;
+        }
+
+        if (metadata.RequiredDlcFlag != ColonyCapabilityFlags.None &&
+            (activeCapabilities & metadata.RequiredDlcFlag) != metadata.RequiredDlcFlag)
+        {
+            return ProfileAvailabilityStatus.MissingRequiredDlc;
+        }
+
+        return metadata.IsImplementedInCoreMvp
+            ? ProfileAvailabilityStatus.Available
+            : ProfileAvailabilityStatus.UnimplementedPlaceholder;
+    }
 
     public static bool TryGetWeights(ProfileId id, out StrategicProfileWeights weights)
     {
+        if (!id.IsWellFormed)
+        {
+            weights = null!;
+            return false;
+        }
+
         if (id == ProfileId.Survival)
         {
             weights = SurvivalWeights;
@@ -157,23 +226,36 @@ public static class StrategicProfileCatalog
             return true;
         }
 
-        weights = SurvivalWeights;
+        weights = null!;
         return false;
     }
 
     public static float EvaluateBlendedWeight(
         DirectiveDomain domain,
         in ColonyPolicyConfig policy,
-        out bool unsupportedPrimaryFallbackUsed,
+        ColonyCapabilityFlags activeCapabilities,
+        out bool unimplementedProfileBlocked,
         out bool missingDlcBlocked)
     {
-        unsupportedPrimaryFallbackUsed = false;
+        unimplementedProfileBlocked = false;
         missingDlcBlocked = false;
 
-        if (!TryGetWeights(policy.PrimaryProfile, out StrategicProfileWeights primary))
+        ProfileAvailabilityStatus primaryStatus = EvaluateAvailability(policy.PrimaryProfile, activeCapabilities);
+        if (primaryStatus == ProfileAvailabilityStatus.MissingRequiredDlc)
         {
-            unsupportedPrimaryFallbackUsed = !policy.PrimaryProfile.IsNone;
-            primary = SurvivalWeights;
+            missingDlcBlocked = true;
+            if (!IsOperationalInCore(policy.PrimaryProfile))
+            {
+                unimplementedProfileBlocked = true;
+            }
+
+            return domain == DirectiveDomain.IdleAndRecovery ? SurvivalWeights.IdleRecoveryWeight : 0.0f;
+        }
+
+        if (primaryStatus != ProfileAvailabilityStatus.Available || !TryGetWeights(policy.PrimaryProfile, out StrategicProfileWeights primary))
+        {
+            unimplementedProfileBlocked = true;
+            return domain == DirectiveDomain.IdleAndRecovery ? SurvivalWeights.IdleRecoveryWeight : 0.0f;
         }
 
         float primaryW = primary.GetWeight(domain);
@@ -182,9 +264,22 @@ public static class StrategicProfileCatalog
             return primaryW;
         }
 
-        if (!TryGetWeights(policy.SecondaryProfile, out StrategicProfileWeights secondary))
+        ProfileAvailabilityStatus secondaryStatus = EvaluateAvailability(policy.SecondaryProfile, activeCapabilities);
+        if (secondaryStatus == ProfileAvailabilityStatus.MissingRequiredDlc)
         {
-            return primaryW;
+            missingDlcBlocked = true;
+            if (!IsOperationalInCore(policy.SecondaryProfile))
+            {
+                unimplementedProfileBlocked = true;
+            }
+
+            return domain == DirectiveDomain.IdleAndRecovery ? SurvivalWeights.IdleRecoveryWeight : 0.0f;
+        }
+
+        if (secondaryStatus != ProfileAvailabilityStatus.Available || !TryGetWeights(policy.SecondaryProfile, out StrategicProfileWeights secondary))
+        {
+            unimplementedProfileBlocked = true;
+            return domain == DirectiveDomain.IdleAndRecovery ? SurvivalWeights.IdleRecoveryWeight : 0.0f;
         }
 
         float blend = Math.Clamp(policy.SecondaryProfileBlendWeight, 0.0f, 0.5f);

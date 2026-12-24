@@ -17,11 +17,12 @@ public sealed class PolicyModesAndPermissionsTests
     public void ClassicAssistedObserverAndExperimenterModes_EnforceStrictDeliveryAndIsolationContracts()
     {
         var schedule = new PlannerScheduleConfig(60, 1, 0, 1, 0, 1000, 0);
+        var detBudget = PlannerBudgetConfig.CreateDeterministicDefault();
         ColonyStateSnapshot snap = SyntheticScenarioHarness.CreateSnapshot(
             new WorldId(1), new MapId(1), new SnapshotGeneration(1), gameTick: 10, livingColonists: 8, nutritionDays: 3.0f, cookedMeals: 2);
 
         // 1. Classic Mode: zero scoring, zero proposals, rejects critical event enqueueing
-        var classicEngine = new ColonyPlannerEngine(ColonyPolicyConfig.CreateClassicDefaults(), schedule);
+        var classicEngine = new ColonyPlannerEngine(ColonyPolicyConfig.CreateClassicDefaults(), schedule, detBudget);
         Assert.False(classicEngine.EnqueueCriticalEvent(CriticalEventKind.IndoorFireDetected, 1, 1.0f, 10));
         TickStepSummary classicStep = classicEngine.StepTick(in snap);
         Assert.Equal(0, classicStep.ProposalsEmitted);
@@ -34,7 +35,7 @@ public sealed class PolicyModesAndPermissionsTests
             Mode = AutonomyOperatingMode.Assisted,
             AssistedEnabledDomains = DirectiveDomainMask.FoodSecurity,
         };
-        var assistedEngine = new ColonyPlannerEngine(assistedPolicy, schedule);
+        var assistedEngine = new ColonyPlannerEngine(assistedPolicy, schedule, detBudget);
         _ = assistedEngine.StepTick(in snap);
         Assert.False(assistedEngine.LastStepProposals.IsEmpty);
         foreach (ProposedCommand c in assistedEngine.LastStepProposals)
@@ -55,7 +56,7 @@ public sealed class PolicyModesAndPermissionsTests
         Assert.Throws<InvalidOperationException>(() => invalidExp.ValidateAndClamp());
 
         ColonyPolicyConfig validExp = invalidExp with { ExplicitExperimenterOptIn = true };
-        var expEngine = new ColonyPlannerEngine(validExp, schedule);
+        var expEngine = new ColonyPlannerEngine(validExp, schedule, detBudget);
         _ = expEngine.StepTick(in snap);
         Assert.False(expEngine.LastStepProposals.IsEmpty);
         Assert.True(expEngine.LastStepProposals[0].IsExperimentalSessionTagged);
@@ -70,7 +71,7 @@ public sealed class PolicyModesAndPermissionsTests
         ColonyPolicyConfig policy = ColonyPolicyConfig.CreateConservativeObserverDefaults(
             primaryProfile: ProfileId.Survival,
             terminalObjective: ObjectiveId.ConstructedStarshipLaunch);
-        var engine = new ColonyPlannerEngine(policy, schedule);
+        var engine = new ColonyPlannerEngine(policy, schedule, PlannerBudgetConfig.CreateDeterministicDefault());
 
         ColonyStateSnapshot snap = SyntheticScenarioHarness.CreateSnapshot(
             new WorldId(1),
@@ -107,10 +108,11 @@ public sealed class PolicyModesAndPermissionsTests
     public void ContradictoryProfilePermissionsAndMissingDlcCapabilities_LogMilestoneAndFallbackSafely()
     {
         var schedule = new PlannerScheduleConfig(60, 1, 0, 1, 0, 1000, 0);
+        var detBudget = PlannerBudgetConfig.CreateDeterministicDefault();
 
         // 1. CA-G06 Military Power with high surplus readiness (wants OffensiveOperations) while OffensiveOperations is DENIED
         ColonyPolicyConfig milDenied = ColonyPolicyConfig.CreateConservativeObserverDefaults(primaryProfile: ProfileId.MilitaryPower);
-        var milEngine = new ColonyPlannerEngine(milDenied, schedule);
+        var milEngine = new ColonyPlannerEngine(milDenied, schedule, detBudget);
         ColonyStateSnapshot surplusSnap = SyntheticScenarioHarness.CreateSnapshot(
             new WorldId(1), new MapId(1), new SnapshotGeneration(1), gameTick: 10,
             livingColonists: 10, nutritionDays: 18.0f, enclosedBeds: 12, defenseReadiness: 0.95f,
@@ -127,7 +129,7 @@ public sealed class PolicyModesAndPermissionsTests
 
         // 2. Biotech profile CA-G18 Machine Civilization selected when DlcBiotech capability flag is absent
         ColonyPolicyConfig biotechPolicy = ColonyPolicyConfig.CreateConservativeObserverDefaults(primaryProfile: ProfileId.MachineCivilization);
-        var dlcEngine = new ColonyPlannerEngine(biotechPolicy, schedule);
+        var dlcEngine = new ColonyPlannerEngine(biotechPolicy, schedule, detBudget);
         ColonyStateSnapshot noBiotechSnap = SyntheticScenarioHarness.CreateSnapshot(
             new WorldId(2), new MapId(1), new SnapshotGeneration(1), gameTick: 10,
             livingColonists: 8, nutritionDays: 3.0f, capabilities: ColonyCapabilityFlags.BaseSurvivalDefault);
@@ -144,7 +146,10 @@ public sealed class PolicyModesAndPermissionsTests
     public void ManualDomainOverrideAndEmergencyStop_SuppressProposalsAndClearStateSafely()
     {
         var schedule = new PlannerScheduleConfig(60, 1, 0, 1, 0, 1000, 0);
-        var engine = new ColonyPlannerEngine(schedule: schedule);
+        var engine = new ColonyPlannerEngine(
+            initialPolicy: ColonyPolicyConfig.CreateConservativeObserverDefaults(),
+            schedule: schedule,
+            budget: PlannerBudgetConfig.CreateDeterministicDefault());
         var world = new WorldId(1);
         var map = new MapId(1);
 

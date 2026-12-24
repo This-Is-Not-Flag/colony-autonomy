@@ -40,11 +40,26 @@ public readonly record struct SocialAnalyticsSummary(
 
 /// <summary>
 /// Deterministic, zero-external-dependency colony-level planning engine (<c>ColonyAutonomy.Core</c>).
-/// Coordinates T0..T4 multi-frequency scheduling, policy/permission gates, Utility AI scoring,
+/// Coordinates T0..T4 multi-frequency scheduling, fail-closed policy/permission gates, Utility AI scoring,
 /// bounded shallow HTN decomposition, exponential failure backoff, and preallocated decision ring buffers.
+/// Inactive (<see cref="AutonomyOperatingMode.Classic"/>) by default until explicitly enabled by the observer.
 /// </summary>
 public sealed class ColonyPlannerEngine
 {
+    private const int ProposalAuditRingSize = 64;
+
+    private readonly record struct IssuedProposalAuditEntry(
+        ulong Sequence,
+        ActionSignatureKey Signature,
+        AuthorityEpoch Epoch,
+        CommandDeliverySemantics DeliveryMode);
+
+    private readonly record struct FeedbackAuditEntry(
+        ulong Sequence,
+        ActionFeedbackOutcome Outcome,
+        long ReportedAtTick,
+        FailureBackoffEntry ResultEntry);
+
     private readonly IMonotonicClock _clock;
     private readonly UtilityScorer _scorer;
     private readonly BoundedHtnDecomposer _decomposer;
@@ -55,10 +70,17 @@ public sealed class ColonyPlannerEngine
     private readonly BoundedRingBuffer<DecisionRecord> _decisionLedger;
     private readonly BoundedRingBuffer<HistoricalMilestoneRecord> _milestoneLedger;
 
-    // Preallocated scratch buffers ensuring 0 steady-state per-tick heap allocations
+    // Preallocated scratch and replay-audit buffers ensuring 0 steady-state per-tick heap allocations
     private readonly ScoredDirectiveCandidate[] _scoredScratch = new ScoredDirectiveCandidate[UtilityScorer.DirectiveCount];
     private readonly ProposedCommand[] _htnProposalScratch = new ProposedCommand[16];
     private readonly ProposedCommand[] _emittedProposalsBuffer = new ProposedCommand[16];
+    private readonly IssuedProposalAuditEntry[] _issuedProposalsRing = new IssuedProposalAuditEntry[ProposalAuditRingSize];
+    private readonly ulong[] _consumedCommandIds = new ulong[ProposalAuditRingSize];
+    private readonly FeedbackAuditEntry[] _feedbackAuditRing = new FeedbackAuditEntry[ProposalAuditRingSize];
+
+    private int _issuedProposalsCursor;
+    private int _consumedCursor;
+    private int _feedbackCursor;
 
     private ColonyPolicyConfig _policy;
     private ManualOverrideState _manualOverride = ManualOverrideState.None;
@@ -71,11 +93,20 @@ public sealed class ColonyPlannerEngine
     private SnapshotGeneration _lastAcceptedGeneration = SnapshotGeneration.Zero;
     private long _lastProcessedTick = -1L;
 
+    private long _lastCompletedT0HeartbeatTick = -1L;
+    private long _lastCompletedT1Tick = -1L;
+    private long _lastCompletedT2Tick = -1L;
+    private long _lastCompletedT3Tick = -1L;
+
+    private AuthorityEpoch _authorityEpoch = AuthorityEpoch.Initial;
+    private ulong _minimumValidCommandSequence = 1UL;
     private ulong _nextCommandSequence;
     private ulong _nextDecisionSequence;
 
     private ActiveDirectiveCommitment _activeCommitment = ActiveDirectiveCommitment.None;
     private HtnResumeCursor _htnResumeCursor = HtnResumeCursor.None;
+    private bool _pendingDeferredPlanningRetry;
+    private bool _pendingDeferredAllowSpatial;
     private SocialAnalyticsSummary _latestAnalytics;
 
     private long _currentFrameId = -1L;
@@ -88,6 +119,10 @@ public sealed class ColonyPlannerEngine
     public PlannerScheduleConfig Schedule => _schedule;
     public PlannerBudgetConfig Budget => _budget;
     public HtnPlannerLimits HtnLimits => _htnLimits;
+    public AuthorityEpoch CurrentAuthorityEpoch => _authorityEpoch;
+    public WorldId BoundWorldId => _boundWorldId;
+    public MapId BoundMapId => _boundMapId;
+    public SnapshotGeneration LastAcceptedGeneration => _lastAcceptedGeneration;
 
     public CriticalEventQueue EventQueue => _eventQueue;
     public FailureBackoffTable BackoffTable => _backoffTable;
@@ -96,6 +131,7 @@ public sealed class ColonyPlannerEngine
 
     public ActiveDirectiveCommitment ActiveCommitment => _activeCommitment;
     public HtnResumeCursor HtnResumeCursor => _htnResumeCursor;
+    public bool HasPendingDeferredPlanningWork => _pendingDeferredPlanningRetry || _htnResumeCursor.IsActive;
     public SocialAnalyticsSummary LatestAnalytics => _latestAnalytics;
     public long TotalWallClockDeferrals { get; private set; }
     public long TotalOperationCapDeferrals { get; private set; }
@@ -103,6 +139,11 @@ public sealed class ColonyPlannerEngine
     public ReadOnlySpan<ProposedCommand> LastStepProposals =>
         _emittedProposalsBuffer.AsSpan(0, _emittedCountThisTick);
 
+    /// <summary>
+    /// Initializes a new <see cref="ColonyPlannerEngine"/>.
+    /// Defaults to <see cref="AutonomyOperatingMode.Classic"/> (inactive until observer opt-in) and
+    /// <see cref="PlannerBudgetConfig.CreateCooperativeRuntimeDefault"/> (cooperative runtime time budget enabled).
+    /// </summary>
     public ColonyPlannerEngine(
         ColonyPolicyConfig? initialPolicy = null,
         PlannerScheduleConfig? schedule = null,
@@ -116,9 +157,9 @@ public sealed class ColonyPlannerEngine
         int decisionLedgerCapacity = 256,
         int milestoneLedgerCapacity = 128)
     {
-        _policy = (initialPolicy ?? ColonyPolicyConfig.CreateConservativeObserverDefaults()).ValidateAndClamp();
+        _policy = (initialPolicy ?? ColonyPolicyConfig.CreateClassicDefaults()).ValidateAndClamp();
         _schedule = (schedule ?? PlannerScheduleConfig.CreateDefault()).Validate();
-        _budget = (budget ?? PlannerBudgetConfig.CreateDeterministicDefault()).Validate();
+        _budget = (budget ?? PlannerBudgetConfig.CreateCooperativeRuntimeDefault()).Validate();
         _htnLimits = (htnLimits ?? HtnPlannerLimits.CreateDefault()).Validate();
         _clock = clock ?? SystemStopwatchClock.Instance;
         _scorer = new UtilityScorer();
@@ -134,18 +175,31 @@ public sealed class ColonyPlannerEngine
     public void UpdatePolicy(in ColonyPolicyConfig newPolicy, long currentTick = 0)
     {
         ColonyPolicyConfig validated = newPolicy.ValidateAndClamp();
-        bool modeChanged = validated.Mode != _policy.Mode || validated.PrimaryProfile != _policy.PrimaryProfile;
+        bool modeOrProfileChanged =
+            validated.Mode != _policy.Mode ||
+            validated.PrimaryProfile != _policy.PrimaryProfile ||
+            validated.SecondaryProfile != _policy.SecondaryProfile;
+
         _policy = validated;
         _contradictionLoggedForCurrentPolicy = false;
 
-        if (_policy.Mode == AutonomyOperatingMode.Classic)
+        // Immediately invalidate outstanding LastStepProposals and prior-epoch proposals
+        InvalidateOutstandingProposals(advanceAuthorityEpoch: true);
+        _htnResumeCursor = HtnResumeCursor.None;
+        _pendingDeferredPlanningRetry = false;
+        _pendingDeferredAllowSpatial = false;
+
+        if (modeOrProfileChanged || _policy.Mode == AutonomyOperatingMode.Classic)
         {
             _activeCommitment = ActiveDirectiveCommitment.None;
-            _htnResumeCursor = HtnResumeCursor.None;
+        }
+
+        if (_policy.Mode == AutonomyOperatingMode.Classic)
+        {
             _eventQueue.ClearAll();
         }
 
-        if (modeChanged && currentTick >= 0)
+        if (modeOrProfileChanged && currentTick >= 0)
         {
             _milestoneLedger.Append(new HistoricalMilestoneRecord(
                 currentTick,
@@ -159,8 +213,18 @@ public sealed class ColonyPlannerEngine
 
     public void SetManualOverride(in ManualOverrideState overrideState)
     {
-        _manualOverride = overrideState;
-        if (overrideState.IsPausedByPlayer || overrideState.IsEmergencyStopped)
+        ManualOverrideState validated = overrideState.Validate();
+        _manualOverride = validated;
+
+        InvalidateOutstandingProposals(advanceAuthorityEpoch: true);
+        if (validated.IsPausedByPlayer || validated.IsEmergencyStopped)
+        {
+            _htnResumeCursor = HtnResumeCursor.None;
+            _pendingDeferredPlanningRetry = false;
+            _pendingDeferredAllowSpatial = false;
+        }
+        else if (_htnResumeCursor.IsActive &&
+                 validated.IsDomainOverridden(_htnResumeCursor.Domain, Math.Max(0L, _lastProcessedTick)))
         {
             _htnResumeCursor = HtnResumeCursor.None;
         }
@@ -168,17 +232,22 @@ public sealed class ColonyPlannerEngine
 
     public void EngageEmergencyStop(bool clearPendingQueuesAndCommitments, long currentTick)
     {
-        _manualOverride = new ManualOverrideState(
-            IsPausedByPlayer: true,
-            IsEmergencyStopped: true,
-            OverriddenDomains: DirectiveDomainMask.All,
-            OverrideExpiresAtTick: -1L);
+        // Preserve user's existing IsPausedByPlayer, OverriddenDomains, and OverrideExpiresAtTick
+        // so clearing ONLY emergency stop later does not erase independent manual overrides.
+        _manualOverride = _manualOverride with
+        {
+            IsEmergencyStopped = true,
+        };
+
+        InvalidateOutstandingProposals(advanceAuthorityEpoch: true);
+        _htnResumeCursor = HtnResumeCursor.None;
+        _pendingDeferredPlanningRetry = false;
+        _pendingDeferredAllowSpatial = false;
 
         if (clearPendingQueuesAndCommitments)
         {
             _eventQueue.ClearAll();
             _activeCommitment = ActiveDirectiveCommitment.None;
-            _htnResumeCursor = HtnResumeCursor.None;
         }
 
         _milestoneLedger.Append(new HistoricalMilestoneRecord(
@@ -190,8 +259,20 @@ public sealed class ColonyPlannerEngine
             clearPendingQueuesAndCommitments ? 1.0f : 0.0f));
     }
 
-    public void ClearEmergencyStopAndResume() =>
-        _manualOverride = ManualOverrideState.None;
+    /// <summary>
+    /// Clears only <see cref="ManualOverrideState.IsEmergencyStopped"/>, preserving any active player pause
+    /// or per-domain manual overrides while advancing <see cref="CurrentAuthorityEpoch"/> so proposals emitted
+    /// prior to emergency stop cannot become executable again after resume.
+    /// </summary>
+    public void ClearEmergencyStopAndResume()
+    {
+        _manualOverride = _manualOverride with
+        {
+            IsEmergencyStopped = false,
+        };
+
+        InvalidateOutstandingProposals(advanceAuthorityEpoch: true);
+    }
 
     public bool EnqueueCriticalEvent(CriticalEventKind kind, int targetKey, float severityNormalized, long currentTick)
     {
@@ -217,8 +298,138 @@ public sealed class ColonyPlannerEngine
         return queued;
     }
 
-    public FailureBackoffEntry RecordCommandFeedback(in ActionExecutionFeedback feedback, int successCooldownTicks = 250) =>
-        _backoffTable.RecordFeedback(in feedback, successCooldownTicks);
+    /// <summary>
+    /// Validates an emitted <see cref="ProposedCommand"/> against the engine's live authority epoch,
+    /// bound world/map/generation, single-consumption ledger, and canonical policy/risk gates without mutating consumption state.
+    /// </summary>
+    public PreconditionValidationStatus ValidateProposalForExecution(
+        in ProposedCommand proposal,
+        in ColonyStateSnapshot liveSnapshot)
+    {
+        if (!CommandPolicyRegistry.ValidateProposalEnvelope(in proposal, out _))
+        {
+            return PreconditionValidationStatus.MalformedProposalOrPolicy;
+        }
+
+        if (proposal.DeliveryMode == CommandDeliverySemantics.AdvisorySuggestionOnly)
+        {
+            return PreconditionValidationStatus.AdvisoryOnlyNotExecutable;
+        }
+
+        if (proposal.Id.Sequence > _nextCommandSequence)
+        {
+            return PreconditionValidationStatus.MalformedProposalOrPolicy;
+        }
+
+        if (IsCommandConsumed(proposal.Id.Sequence))
+        {
+            return PreconditionValidationStatus.AlreadyConsumedOrSuperseded;
+        }
+
+        if (proposal.Precondition.ExpectedAuthorityEpoch != _authorityEpoch)
+        {
+            return PreconditionValidationStatus.StaleAuthorityEpoch;
+        }
+
+        if (proposal.Id.Sequence < _minimumValidCommandSequence)
+        {
+            return PreconditionValidationStatus.StaleAuthorityEpoch;
+        }
+
+        if (TryFindIssuedProposalAudit(proposal.Id.Sequence, out IssuedProposalAuditEntry audit))
+        {
+            if (audit.Signature != proposal.Signature ||
+                audit.DeliveryMode != proposal.DeliveryMode)
+            {
+                return PreconditionValidationStatus.MalformedProposalOrPolicy;
+            }
+
+            if (audit.Epoch != _authorityEpoch)
+            {
+                return PreconditionValidationStatus.StaleAuthorityEpoch;
+            }
+        }
+
+        if (!liveSnapshot.HasValidIdentity)
+        {
+            return PreconditionValidationStatus.InvalidSnapshotIdentity;
+        }
+
+        if (_boundWorldId.IsValid && liveSnapshot.Header.WorldId != _boundWorldId)
+        {
+            return PreconditionValidationStatus.WorldMismatch;
+        }
+
+        if (_boundMapId.IsValid && liveSnapshot.Header.MapId != _boundMapId)
+        {
+            return PreconditionValidationStatus.MapMismatch;
+        }
+
+        if (_lastAcceptedGeneration.IsValid && liveSnapshot.Header.Generation.Value < _lastAcceptedGeneration.Value)
+        {
+            return PreconditionValidationStatus.StaleSnapshotGeneration;
+        }
+
+        return proposal.Precondition.ValidateAtExecutionBoundary(
+            in proposal,
+            in liveSnapshot,
+            in _policy,
+            in _manualOverride,
+            _authorityEpoch);
+    }
+
+    /// <summary>
+    /// Atomically validates and consumes a <see cref="ProposedCommand"/> for single-use main-thread execution,
+    /// preventing same-tick duplicate execution and stale proposal replay.
+    /// </summary>
+    public PreconditionValidationStatus TryConsumeProposalForExecution(
+        in ProposedCommand proposal,
+        in ColonyStateSnapshot liveSnapshot)
+    {
+        PreconditionValidationStatus status = ValidateProposalForExecution(in proposal, in liveSnapshot);
+        if (status == PreconditionValidationStatus.ValidForExecution)
+        {
+            MarkCommandConsumed(proposal.Id.Sequence);
+        }
+
+        return status;
+    }
+
+    public FailureBackoffEntry RecordCommandFeedback(in ActionExecutionFeedback feedback, int successCooldownTicks = 250)
+    {
+        if (!feedback.CommandId.IsValid || feedback.CommandId.Sequence > _nextCommandSequence)
+        {
+            throw new ArgumentOutOfRangeException(nameof(feedback), "Feedback CommandId must reference an issued non-zero CommandId.");
+        }
+
+        if (TryFindIssuedProposalAudit(feedback.CommandId.Sequence, out IssuedProposalAuditEntry audit) &&
+            audit.Signature != feedback.Signature)
+        {
+            throw new ArgumentException("Feedback ActionSignatureKey does not match the emitted ProposedCommand signature.", nameof(feedback));
+        }
+
+        // Idempotency guard: suppress accidental duplicate feedback delivery for the exact same (CommandId, Outcome, ReportedAtTick)
+        for (int i = 0; i < _feedbackAuditRing.Length; i++)
+        {
+            ref readonly FeedbackAuditEntry prev = ref _feedbackAuditRing[i];
+            if (prev.Sequence == feedback.CommandId.Sequence &&
+                prev.Outcome == feedback.Outcome &&
+                prev.ReportedAtTick == feedback.ReportedAtTick)
+            {
+                return prev.ResultEntry;
+            }
+        }
+
+        MarkCommandConsumed(feedback.CommandId.Sequence);
+        FailureBackoffEntry entry = _backoffTable.RecordFeedback(in feedback, successCooldownTicks);
+        _feedbackAuditRing[_feedbackCursor] = new FeedbackAuditEntry(
+            feedback.CommandId.Sequence,
+            feedback.Outcome,
+            feedback.ReportedAtTick,
+            entry);
+        _feedbackCursor = (_feedbackCursor + 1) % _feedbackAuditRing.Length;
+        return entry;
+    }
 
     /// <summary>
     /// Advances the colony planner by one game tick.
@@ -231,7 +442,7 @@ public sealed class ColonyPlannerEngine
         CancellationToken cancellationToken = default)
     {
         long startStamp = _clock.GetTimestampTicks();
-        _emittedCountThisTick = 0;
+        ClearStepOutputBuffer();
 
         if (frameId != _currentFrameId)
         {
@@ -243,10 +454,11 @@ public sealed class ColonyPlannerEngine
 
         if (cancellationToken.IsCancellationRequested)
         {
+            bool hadPending = _eventQueue.Count > 0 || _htnResumeCursor.IsActive || _pendingDeferredPlanningRetry;
             double elapsedCancel = _clock.ElapsedMicroseconds(startStamp, _clock.GetTimestampTicks());
             _frameCumulativeMicroseconds += elapsedCancel;
             return new TickStepSummary(
-                tick, frameId, false, 0, 0, 0, 0, 0, 0, false, false, true,
+                tick, frameId, false, 0, 0, 0, 0, 0, 0, hadPending, false, true,
                 elapsedCancel, _frameCumulativeMicroseconds, DecisionOutcome.DeferredByBudget);
         }
 
@@ -271,7 +483,7 @@ public sealed class ColonyPlannerEngine
         }
 
         // Validate snapshot identity, world/map continuity, and generation monotonicity fail-closed
-        if (!ValidateAndBindSnapshotIdentity(in snapshot))
+        if (!ValidateAndBindSnapshotIdentity(in snapshot, out bool isRepeatSameTick))
         {
             AppendDecision(
                 in snapshot,
@@ -292,6 +504,23 @@ public sealed class ColonyPlannerEngine
                 elapsedBadSnap, _frameCumulativeMicroseconds, DecisionOutcome.BlockedByStaleOrUnknownState);
         }
 
+        bool t0HeartbeatDue = _schedule.IsTierDue(ScheduleTier.T0CriticalEvents, tick) && (_lastCompletedT0HeartbeatTick != tick);
+        bool t2Scheduled = _schedule.IsTierDue(ScheduleTier.T2Strategic, tick) && (_lastCompletedT2Tick != tick);
+        bool t1Scheduled = _schedule.IsTierDue(ScheduleTier.T1Operational, tick) && (_lastCompletedT1Tick != tick);
+        bool deferredWorkDue = !isRepeatSameTick && (_htnResumeCursor.IsActive || _pendingDeferredPlanningRetry);
+        bool t3Due = observerAnalyticsRequested && _schedule.IsTierDue(ScheduleTier.T3SocialAnalytics, tick) && (_lastCompletedT3Tick != tick);
+
+        // Idempotent guard on repeated same-tick calls when no new T0 events or uncompleted tiers remain
+        if (isRepeatSameTick && _eventQueue.Count == 0 && !t0HeartbeatDue && !t1Scheduled && !t2Scheduled && !t3Due)
+        {
+            double elapsedDup = _clock.ElapsedMicroseconds(startStamp, _clock.GetTimestampTicks());
+            _frameCumulativeMicroseconds += elapsedDup;
+            return new TickStepSummary(
+                tick, frameId, false, 0, 0, 0, 0, 0, 0,
+                _htnResumeCursor.IsActive || _pendingDeferredPlanningRetry,
+                false, false, elapsedDup, _frameCumulativeMicroseconds, DecisionOutcome.NoOpHoldSteady);
+        }
+
         int eventsDrained = 0;
         int directivesEvaluated = 0;
         int htnNodesExpanded = 0;
@@ -299,48 +528,23 @@ public sealed class ColonyPlannerEngine
         int spatialMutations = 0;
         bool deferredByBudget = false;
         bool deferredByWallClock = false;
+        bool executedAnyTier = false;
         DecisionOutcome lastOutcome = DecisionOutcome.NoOpHoldSteady;
 
-        // 1. T0 Critical Events Slice (drains at most MaxEventsProcessedPerTick; never bypasses permissions!)
-        bool hasQueuedEvents = _eventQueue.Count > 0;
-        bool t0HeartbeatDue = _schedule.IsTierDue(ScheduleTier.T0CriticalEvents, tick);
-        if (hasQueuedEvents)
+        // 1. T0 Safety Heartbeat: clear genuinely resolved crisis flags AND rediscover still-active overflowed/persistent crises
+        if (t0HeartbeatDue)
         {
-            while (eventsDrained < _budget.MaxEventsProcessedPerTick && _eventQueue.TryDequeue(out CriticalEvent ev))
+            if (cancellationToken.IsCancellationRequested)
             {
-                if (cancellationToken.IsCancellationRequested)
-                {
-                    double elapsedC = _clock.ElapsedMicroseconds(startStamp, _clock.GetTimestampTicks());
-                    _frameCumulativeMicroseconds += elapsedC;
-                    return new TickStepSummary(
-                        tick, frameId, true, eventsDrained, directivesEvaluated, htnNodesExpanded,
-                        _emittedCountThisTick, lightMutations, spatialMutations, deferredByBudget, deferredByWallClock, true,
-                        elapsedC, _frameCumulativeMicroseconds, DecisionOutcome.DeferredByBudget);
-                }
-
-                eventsDrained++;
-                ProcessCriticalEvent(
-                    in ev,
-                    in snapshot,
-                    ref lightMutations,
-                    ref spatialMutations,
-                    ref deferredByBudget,
-                    ref lastOutcome);
+                double elapsedHbCancel = _clock.ElapsedMicroseconds(startStamp, _clock.GetTimestampTicks());
+                _frameCumulativeMicroseconds += elapsedHbCancel;
+                return new TickStepSummary(
+                    tick, frameId, executedAnyTier, eventsDrained, directivesEvaluated, htnNodesExpanded,
+                    _emittedCountThisTick, lightMutations, spatialMutations, true, deferredByWallClock, true,
+                    elapsedHbCancel, _frameCumulativeMicroseconds, DecisionOutcome.DeferredByBudget);
             }
-        }
-        else if (t0HeartbeatDue && _eventQueue.ActiveCrisisFlags != ColonyCrisisFlags.None)
-        {
-            ClearResolvedCrisisFlagsIfSafe(in snapshot);
-        }
 
-        // 2. Determine whether T1 (Operational) or T2 (Strategic) or HtnResumeCursor is due
-        bool t2Due = _schedule.IsTierDue(ScheduleTier.T2Strategic, tick) || _htnResumeCursor.IsActive;
-        bool t1Due = _schedule.IsTierDue(ScheduleTier.T1Operational, tick);
-        bool t3Due = observerAnalyticsRequested && _schedule.IsTierDue(ScheduleTier.T3SocialAnalytics, tick);
-
-        if (t1Due || t2Due)
-        {
-            if (IsWallClockBudgetExhausted(startStamp))
+            if (_eventQueue.ActiveCrisisFlags != ColonyCrisisFlags.None && IsWallClockBudgetExhausted(startStamp))
             {
                 deferredByBudget = true;
                 deferredByWallClock = true;
@@ -349,23 +553,183 @@ public sealed class ColonyPlannerEngine
             }
             else
             {
+                executedAnyTier = true;
+                if (_eventQueue.ActiveCrisisFlags != ColonyCrisisFlags.None)
+                {
+                    ClearResolvedCrisisFlagsIfSafe(in snapshot);
+                    RediscoverActiveCrisisEventsOnHeartbeat(in snapshot);
+                }
+
+                _lastCompletedT0HeartbeatTick = tick;
+            }
+        }
+
+        // 2. T0 Critical Events Slice: peek BEFORE dequeueing so cancellation, wall-clock caps, or mutation caps NEVER drop events!
+        if (_eventQueue.Count > 0)
+        {
+            while (_eventQueue.TryPeek(out CriticalEvent ev))
+            {
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    double elapsedC = _clock.ElapsedMicroseconds(startStamp, _clock.GetTimestampTicks());
+                    _frameCumulativeMicroseconds += elapsedC;
+                    return new TickStepSummary(
+                        tick, frameId, executedAnyTier, eventsDrained, directivesEvaluated, htnNodesExpanded,
+                        _emittedCountThisTick, lightMutations, spatialMutations, true, deferredByWallClock, true,
+                        elapsedC, _frameCumulativeMicroseconds, DecisionOutcome.DeferredByBudget);
+                }
+
+                if (IsWallClockBudgetExhausted(startStamp))
+                {
+                    deferredByBudget = true;
+                    deferredByWallClock = true;
+                    TotalWallClockDeferrals++;
+                    if (lastOutcome == DecisionOutcome.NoOpHoldSteady)
+                    {
+                        lastOutcome = DecisionOutcome.DeferredByBudget;
+                    }
+
+                    break;
+                }
+
+                if (eventsDrained >= _budget.MaxEventsProcessedPerTick)
+                {
+                    deferredByBudget = true;
+                    TotalOperationCapDeferrals++;
+                    if (lastOutcome == DecisionOutcome.NoOpHoldSteady)
+                    {
+                        lastOutcome = DecisionOutcome.DeferredByBudget;
+                    }
+
+                    break;
+                }
+
+                TryProcessPeekedCriticalEvent(
+                    in ev,
+                    in snapshot,
+                    ref lightMutations,
+                    ref lastOutcome,
+                    out bool mustPreserveInQueue);
+
+                if (mustPreserveInQueue)
+                {
+                    deferredByBudget = true;
+                    TotalOperationCapDeferrals++;
+                    if (lastOutcome == DecisionOutcome.NoOpHoldSteady)
+                    {
+                        lastOutcome = DecisionOutcome.DeferredByBudget;
+                    }
+
+                    break;
+                }
+
+                _ = _eventQueue.TryDequeue(out _);
+                eventsDrained++;
+                executedAnyTier = true;
+
+                // Clear synthetic non-metric temperature crisis flag once its recovery event has been handled without remaining temperature events
+                if (ev.Kind == CriticalEventKind.ExtremeTemperatureHazard &&
+                    (_eventQueue.ActiveCrisisFlags & ColonyCrisisFlags.ExtremeTemperatureCrisis) != 0 &&
+                    !HasQueuedKind(CriticalEventKind.ExtremeTemperatureHazard))
+                {
+                    _eventQueue.ClearResolvedCrises(ColonyCrisisFlags.ExtremeTemperatureCrisis);
+                }
+            }
+        }
+
+        // 3. Determine whether T1 (Operational), T2 (Strategic), or deferred/resumable planning work is due
+        bool allowSpatial =
+            t2Scheduled ||
+            (_htnResumeCursor.IsActive && _htnResumeCursor.AllowSpatialMutations) ||
+            (_pendingDeferredPlanningRetry && _pendingDeferredAllowSpatial);
+        bool runPlanningSlice = t1Scheduled || t2Scheduled || deferredWorkDue;
+
+        if (runPlanningSlice)
+        {
+            if (cancellationToken.IsCancellationRequested)
+            {
+                _pendingDeferredPlanningRetry = true;
+                _pendingDeferredAllowSpatial |= allowSpatial;
+                double elapsedPlanCancel = _clock.ElapsedMicroseconds(startStamp, _clock.GetTimestampTicks());
+                _frameCumulativeMicroseconds += elapsedPlanCancel;
+                return new TickStepSummary(
+                    tick, frameId, executedAnyTier, eventsDrained, directivesEvaluated, htnNodesExpanded,
+                    _emittedCountThisTick, lightMutations, spatialMutations, true, deferredByWallClock, true,
+                    elapsedPlanCancel, _frameCumulativeMicroseconds, DecisionOutcome.DeferredByBudget);
+            }
+
+            if (IsWallClockBudgetExhausted(startStamp))
+            {
+                deferredByBudget = true;
+                deferredByWallClock = true;
+                TotalWallClockDeferrals++;
+                _pendingDeferredPlanningRetry = true;
+                _pendingDeferredAllowSpatial |= allowSpatial;
+                lastOutcome = DecisionOutcome.DeferredByBudget;
+            }
+            else
+            {
+                executedAnyTier = true;
+                _pendingDeferredPlanningRetry = false;
+                _pendingDeferredAllowSpatial = false;
+
                 RunUtilityAndHtnPlanningSlice(
                     in snapshot,
-                    allowSpatialMutations: t2Due,
+                    startStamp,
+                    allowSpatialMutations: allowSpatial,
                     ref directivesEvaluated,
                     ref htnNodesExpanded,
                     ref lightMutations,
                     ref spatialMutations,
                     ref deferredByBudget,
+                    ref deferredByWallClock,
                     ref lastOutcome,
                     cancellationToken);
+
+                if (!cancellationToken.IsCancellationRequested)
+                {
+                    if (t1Scheduled)
+                    {
+                        _lastCompletedT1Tick = tick;
+                    }
+
+                    if (t2Scheduled)
+                    {
+                        _lastCompletedT2Tick = tick;
+                    }
+                }
             }
         }
 
-        // 3. T3 Social & Population Analytics (skipped completely when observer panel is closed)
-        if (t3Due && !cancellationToken.IsCancellationRequested && !IsWallClockBudgetExhausted(startStamp))
+        // 4. T3 Social & Population Analytics (skipped completely when observer panel is closed)
+        if (t3Due)
         {
-            UpdateSocialAnalytics(in snapshot);
+            if (cancellationToken.IsCancellationRequested)
+            {
+                double elapsedT3Cancel = _clock.ElapsedMicroseconds(startStamp, _clock.GetTimestampTicks());
+                _frameCumulativeMicroseconds += elapsedT3Cancel;
+                return new TickStepSummary(
+                    tick, frameId, executedAnyTier, eventsDrained, directivesEvaluated, htnNodesExpanded,
+                    _emittedCountThisTick, lightMutations, spatialMutations, true, deferredByWallClock, true,
+                    elapsedT3Cancel, _frameCumulativeMicroseconds, DecisionOutcome.DeferredByBudget);
+            }
+
+            if (IsWallClockBudgetExhausted(startStamp))
+            {
+                deferredByBudget = true;
+                deferredByWallClock = true;
+                TotalWallClockDeferrals++;
+                if (lastOutcome == DecisionOutcome.NoOpHoldSteady)
+                {
+                    lastOutcome = DecisionOutcome.DeferredByBudget;
+                }
+            }
+            else
+            {
+                executedAnyTier = true;
+                UpdateSocialAnalytics(in snapshot);
+                _lastCompletedT3Tick = tick;
+            }
         }
 
         double totalElapsedUs = _clock.ElapsedMicroseconds(startStamp, _clock.GetTimestampTicks());
@@ -374,7 +738,7 @@ public sealed class ColonyPlannerEngine
         return new TickStepSummary(
             GameTick: tick,
             FrameId: frameId,
-            ExecutedAnyTier: hasQueuedEvents || t0HeartbeatDue || t1Due || t2Due || t3Due,
+            ExecutedAnyTier: executedAnyTier,
             CriticalEventsDrained: eventsDrained,
             DirectivesEvaluated: directivesEvaluated,
             HtnNodesExpanded: htnNodesExpanded,
@@ -397,12 +761,16 @@ public sealed class ColonyPlannerEngine
         var milestones = new HistoricalMilestoneRecord[_milestoneLedger.Count];
         _milestoneLedger.CopyChronologicalTo(milestones);
 
+        var pendingEvents = new CriticalEvent[_eventQueue.Count];
+        _eventQueue.CopyPendingTo(pendingEvents);
+
         return new PlannerPersistentStateDto(
             SchemaVersion: PlannerPersistentStateDto.CurrentSchemaVersion,
             BoundWorldId: _boundWorldId,
             BoundMapId: _boundMapId,
             LastAcceptedGeneration: _lastAcceptedGeneration,
             LastProcessedTick: _lastProcessedTick,
+            AuthorityEpoch: _authorityEpoch,
             NextCommandSequence: _nextCommandSequence,
             NextDecisionSequence: _nextDecisionSequence,
             Policy: _policy,
@@ -410,7 +778,8 @@ public sealed class ColonyPlannerEngine
             ActiveCommitment: _activeCommitment,
             ActiveCrisisFlags: _eventQueue.ActiveCrisisFlags,
             BackoffEntries: backoffs,
-            Milestones: milestones);
+            Milestones: milestones,
+            PendingCriticalEvents: pendingEvents);
     }
 
     public void RestorePersistentState(PlannerPersistentStateDto state)
@@ -418,22 +787,46 @@ public sealed class ColonyPlannerEngine
         ArgumentNullException.ThrowIfNull(state);
         state.ValidateForRestore();
 
+        // Advance authority epoch past both the live engine's current epoch AND the persisted epoch
+        // so NO proposal captured prior to RestorePersistentState can ever validate after restoration!
+        ulong nextEpoch = Math.Max(
+            checked(_authorityEpoch.Value + 1UL),
+            checked(state.AuthorityEpoch.Value + 1UL));
+        _authorityEpoch = new AuthorityEpoch(nextEpoch);
+
+        InvalidateOutstandingProposals(advanceAuthorityEpoch: false);
+        ClearAuditRings();
+
         _eventQueue.ClearAll();
         _decisionLedger.Clear();
         _milestoneLedger.Clear();
         _htnResumeCursor = HtnResumeCursor.None;
-        _emittedCountThisTick = 0;
+        _pendingDeferredPlanningRetry = false;
+        _pendingDeferredAllowSpatial = false;
+        _contradictionLoggedForCurrentPolicy = false;
 
         _boundWorldId = state.BoundWorldId;
         _boundMapId = state.BoundMapId;
         _lastAcceptedGeneration = state.LastAcceptedGeneration;
         _lastProcessedTick = state.LastProcessedTick;
+        _lastCompletedT0HeartbeatTick = -1L;
+        _lastCompletedT1Tick = -1L;
+        _lastCompletedT2Tick = -1L;
+        _lastCompletedT3Tick = -1L;
+
         _nextCommandSequence = state.NextCommandSequence;
+        _minimumValidCommandSequence = checked(state.NextCommandSequence + 1UL);
         _nextDecisionSequence = state.NextDecisionSequence;
         _policy = state.Policy.ValidateAndClamp();
-        _manualOverride = state.ManualOverride;
+        _manualOverride = state.ManualOverride.Validate();
         _activeCommitment = state.ActiveCommitment;
-        _eventQueue.RestoreCrisisFlags(state.ActiveCrisisFlags);
+
+        if (state.PendingCriticalEvents is { Length: > 0 })
+        {
+            _eventQueue.RestorePendingEvents(state.PendingCriticalEvents);
+        }
+
+        _eventQueue.RestoreCrisisFlags(_eventQueue.ActiveCrisisFlags | state.ActiveCrisisFlags);
         _backoffTable.RestoreEntries(state.BackoffEntries);
 
         for (int i = 0; i < state.Milestones.Length; i++)
@@ -449,18 +842,130 @@ public sealed class ColonyPlannerEngine
             throw new ArgumentException("WorldId and MapId must both be valid non-zero identifiers.");
         }
 
+        InvalidateOutstandingProposals(advanceAuthorityEpoch: true);
+        ClearAuditRings();
+
         _boundWorldId = worldId;
         _boundMapId = mapId;
         _lastAcceptedGeneration = SnapshotGeneration.Zero;
         _lastProcessedTick = -1L;
+        _lastCompletedT0HeartbeatTick = -1L;
+        _lastCompletedT1Tick = -1L;
+        _lastCompletedT2Tick = -1L;
+        _lastCompletedT3Tick = -1L;
+
         _activeCommitment = ActiveDirectiveCommitment.None;
         _htnResumeCursor = HtnResumeCursor.None;
+        _pendingDeferredPlanningRetry = false;
+        _pendingDeferredAllowSpatial = false;
+        _contradictionLoggedForCurrentPolicy = false;
         _eventQueue.ClearAll();
         _backoffTable.Clear();
     }
 
-    private bool ValidateAndBindSnapshotIdentity(in ColonyStateSnapshot snapshot)
+    private void ClearStepOutputBuffer()
     {
+        if (_emittedCountThisTick > 0)
+        {
+            Array.Clear(_emittedProposalsBuffer, 0, _emittedCountThisTick);
+            _emittedCountThisTick = 0;
+        }
+    }
+
+    private void InvalidateOutstandingProposals(bool advanceAuthorityEpoch)
+    {
+        ClearStepOutputBuffer();
+        if (advanceAuthorityEpoch)
+        {
+            _authorityEpoch = _authorityEpoch.Next();
+            _minimumValidCommandSequence = checked(_nextCommandSequence + 1UL);
+        }
+    }
+
+    private void ClearAuditRings()
+    {
+        Array.Clear(_issuedProposalsRing, 0, _issuedProposalsRing.Length);
+        Array.Clear(_consumedCommandIds, 0, _consumedCommandIds.Length);
+        Array.Clear(_feedbackAuditRing, 0, _feedbackAuditRing.Length);
+        _issuedProposalsCursor = 0;
+        _consumedCursor = 0;
+        _feedbackCursor = 0;
+    }
+
+    private void RecordIssuedProposalAudit(in ProposedCommand proposal)
+    {
+        _issuedProposalsRing[_issuedProposalsCursor] = new IssuedProposalAuditEntry(
+            proposal.Id.Sequence,
+            proposal.Signature,
+            _authorityEpoch,
+            proposal.DeliveryMode);
+        _issuedProposalsCursor = (_issuedProposalsCursor + 1) % _issuedProposalsRing.Length;
+    }
+
+    private bool TryFindIssuedProposalAudit(ulong sequence, out IssuedProposalAuditEntry entry)
+    {
+        for (int i = 0; i < _issuedProposalsRing.Length; i++)
+        {
+            if (_issuedProposalsRing[i].Sequence == sequence)
+            {
+                entry = _issuedProposalsRing[i];
+                return true;
+            }
+        }
+
+        entry = default;
+        return false;
+    }
+
+    private bool IsCommandConsumed(ulong sequence)
+    {
+        for (int i = 0; i < _consumedCommandIds.Length; i++)
+        {
+            if (_consumedCommandIds[i] == sequence)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private void MarkCommandConsumed(ulong sequence)
+    {
+        if (sequence == 0UL || IsCommandConsumed(sequence))
+        {
+            return;
+        }
+
+        _consumedCommandIds[_consumedCursor] = sequence;
+        _consumedCursor = (_consumedCursor + 1) % _consumedCommandIds.Length;
+    }
+
+    private bool HasQueuedKind(CriticalEventKind kind)
+    {
+        if (_eventQueue.Count == 0)
+        {
+            return false;
+        }
+
+        Span<CriticalEvent> scratch = _eventQueue.Count <= 32
+            ? stackalloc CriticalEvent[32]
+            : new CriticalEvent[_eventQueue.Count];
+        int copied = _eventQueue.CopyPendingTo(scratch);
+        for (int i = 0; i < copied; i++)
+        {
+            if (scratch[i].Kind == kind)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private bool ValidateAndBindSnapshotIdentity(in ColonyStateSnapshot snapshot, out bool isRepeatSameTick)
+    {
+        isRepeatSameTick = false;
         if (!snapshot.HasValidIdentity)
         {
             return false;
@@ -486,25 +991,24 @@ public sealed class ColonyPlannerEngine
             return false;
         }
 
+        isRepeatSameTick = _lastProcessedTick >= 0 && snapshot.Header.GameTick == _lastProcessedTick;
         _lastAcceptedGeneration = snapshot.Header.Generation;
         _lastProcessedTick = snapshot.Header.GameTick;
         return true;
     }
 
-    private void ProcessCriticalEvent(
+    private void TryProcessPeekedCriticalEvent(
         in CriticalEvent ev,
         in ColonyStateSnapshot snapshot,
         ref int lightMutations,
-        ref int spatialMutations,
-        ref bool deferredByBudget,
-        ref DecisionOutcome lastOutcome)
+        ref DecisionOutcome lastOutcome,
+        out bool mustPreserveInQueue)
     {
+        mustPreserveInQueue = false;
+
         DirectiveDomain domain;
         CommandKind cmdKind;
         WorkFocusTarget focus;
-        PermissionCategory reqPerm = PermissionCategory.None;
-        ColonyCapabilityFlags reqCap;
-        bool isEndgame = false;
         ExpectedStateGuard guard = ExpectedStateGuard.None;
         string cmdLocKey;
         string reasonKey;
@@ -515,7 +1019,6 @@ public sealed class ColonyPlannerEngine
                 domain = DirectiveDomain.MedicalCare;
                 cmdKind = CommandKind.PrioritizeMedicalTending;
                 focus = WorkFocusTarget.Doctoring;
-                reqCap = ColonyCapabilityFlags.MedicalTending;
                 guard = new ExpectedStateGuard(StateGuardKind.BleedingOrInjuredAboveZero, 0.0f);
                 cmdLocKey = "CA.Command.PrioritizeMedicalTending";
                 reasonKey = "CA.Explain.Reason.EventBleedingEmergency";
@@ -525,7 +1028,6 @@ public sealed class ColonyPlannerEngine
                 domain = DirectiveDomain.BasicSafetyAndDefense;
                 cmdKind = CommandKind.ExtinguishCriticalFire;
                 focus = WorkFocusTarget.Firefighting;
-                reqCap = ColonyCapabilityFlags.BasicDefense;
                 guard = new ExpectedStateGuard(StateGuardKind.ActiveFireAboveZero, 0.0f);
                 cmdLocKey = "CA.Command.ExtinguishCriticalFire";
                 reasonKey = "CA.Explain.Reason.EventIndoorFire";
@@ -535,7 +1037,6 @@ public sealed class ColonyPlannerEngine
                 domain = DirectiveDomain.BasicSafetyAndDefense;
                 cmdKind = CommandKind.DraftDefensiveReadiness;
                 focus = WorkFocusTarget.None;
-                reqCap = ColonyCapabilityFlags.BasicDefense;
                 guard = new ExpectedStateGuard(StateGuardKind.HostileThreatAbove, 0.05f);
                 cmdLocKey = "CA.Command.DraftDefensiveReadiness";
                 reasonKey = "CA.Explain.Reason.EventHostileThreat";
@@ -545,7 +1046,6 @@ public sealed class ColonyPlannerEngine
                 domain = DirectiveDomain.FoodSecurity;
                 cmdKind = CommandKind.EnsureMealProductionBill;
                 focus = WorkFocusTarget.Cooking;
-                reqCap = ColonyCapabilityFlags.ProductionBills;
                 guard = new ExpectedStateGuard(StateGuardKind.NutritionDaysBelow, 15.0f);
                 cmdLocKey = "CA.Command.EnsureMealProductionBill";
                 reasonKey = "CA.Explain.Reason.EventCriticalStarvation";
@@ -556,8 +1056,6 @@ public sealed class ColonyPlannerEngine
                 domain = DirectiveDomain.BasicSafetyAndDefense;
                 cmdKind = CommandKind.RelocateColonyEvacuation;
                 focus = WorkFocusTarget.None;
-                reqPerm = PermissionCategory.Relocation | PermissionCategory.Expeditions;
-                reqCap = ColonyCapabilityFlags.Relocation | ColonyCapabilityFlags.Expeditions;
                 cmdLocKey = "CA.Command.RelocateColonyEvacuation";
                 reasonKey = "CA.Explain.Reason.EventEvacuationRequested";
                 break;
@@ -567,22 +1065,27 @@ public sealed class ColonyPlannerEngine
                 domain = DirectiveDomain.EndgameActivation;
                 cmdKind = CommandKind.TriggerIrreversibleEndgame;
                 focus = WorkFocusTarget.None;
-                reqPerm = PermissionCategory.IrreversibleEndgameEvents;
-                reqCap = ColonyCapabilityFlags.EndgameTriggers;
-                isEndgame = true;
                 cmdLocKey = "CA.Command.TriggerIrreversibleEndgame";
                 reasonKey = "CA.Explain.Reason.EventEndgameRequested";
                 break;
 
             case CriticalEventKind.ExtremeTemperatureHazard:
-            default:
                 domain = DirectiveDomain.BasicSafetyAndDefense;
                 cmdKind = CommandKind.RouteCiviliansToSafeArea;
                 focus = WorkFocusTarget.None;
-                reqCap = ColonyCapabilityFlags.AllowedAreas;
                 cmdLocKey = "CA.Command.RouteCiviliansToSafeArea";
                 reasonKey = "CA.Explain.Reason.EventTemperatureHazard";
                 break;
+
+            default:
+                lastOutcome = DecisionOutcome.BlockedByPermission;
+                return;
+        }
+
+        if (!CommandPolicyRegistry.TryGetCanonicalSpec(cmdKind, focus, out CanonicalCommandSpec canonical))
+        {
+            lastOutcome = DecisionOutcome.BlockedByPermission;
+            return;
         }
 
         PolicyGateVerdict gate = PolicyEvaluator.EvaluateActionGate(
@@ -590,9 +1093,10 @@ public sealed class ColonyPlannerEngine
             in _manualOverride,
             in snapshot,
             domain,
-            reqPerm,
-            reqCap,
-            isEndgame);
+            canonical.RequiredPermissions,
+            canonical.RequiredCapabilities,
+            canonical.IsIrreversibleEndgameAction,
+            canonical.MinimumRiskLevel);
 
         if (!gate.Allowed)
         {
@@ -630,12 +1134,11 @@ public sealed class ColonyPlannerEngine
             return;
         }
 
+        // Preserve actionable T0 event in queue when per-tick mutation cap is exhausted rather than dropping it!
         if (lightMutations >= _budget.MaxLightweightMutationsPerTick ||
             _emittedCountThisTick >= _emittedProposalsBuffer.Length)
         {
-            deferredByBudget = true;
-            TotalOperationCapDeferrals++;
-            lastOutcome = DecisionOutcome.DeferredByBudget;
+            mustPreserveInQueue = true;
             return;
         }
 
@@ -651,24 +1154,29 @@ public sealed class ColonyPlannerEngine
             Kind: cmdKind,
             WorkFocus: focus,
             TargetQuantity: 1,
-            CostClass: MutationCostClass.LightweightO1Update,
+            CostClass: canonical.MinimumCostClass,
             DeliveryMode: delivery,
-            RequiredPermissions: reqPerm,
-            RequiredCapabilities: reqCap,
-            IsIrreversibleEndgameAction: isEndgame,
+            RequiredPermissions: canonical.RequiredPermissions,
+            RequiredCapabilities: canonical.RequiredCapabilities,
+            IsIrreversibleEndgameAction: canonical.IsIrreversibleEndgameAction,
+            ActionRiskLevel: canonical.MinimumRiskLevel,
             IsExperimentalSessionTagged: _policy.Mode == AutonomyOperatingMode.Experimenter,
-            UtilityScore: ev.SeverityNormalized,
+            UtilityScore: Math.Clamp(ev.SeverityNormalized, 0.0f, 1.0f),
             LocalizationKey: cmdLocKey,
             Precondition: new CommandPrecondition(
                 ExpectedWorldId: snapshot.Header.WorldId,
                 ExpectedMapId: snapshot.Header.MapId,
                 MinimumGeneration: snapshot.Header.Generation,
                 MaximumGeneration: new SnapshotGeneration(snapshot.Header.Generation.Value + 2UL),
+                ExpectedAuthorityEpoch: _authorityEpoch,
+                ExpectedOperatingMode: _policy.Mode,
+                ExpectedPrimaryProfile: _policy.PrimaryProfile,
                 IssuedAtTick: snapshot.Header.GameTick,
                 ExpiresAtTick: snapshot.Header.GameTick + 180L,
                 Guard: guard));
 
         _emittedProposalsBuffer[_emittedCountThisTick++] = proposal;
+        RecordIssuedProposalAudit(in proposal);
         lightMutations++;
         if (proposal.IsExecutableMutation)
         {
@@ -691,12 +1199,14 @@ public sealed class ColonyPlannerEngine
 
     private void RunUtilityAndHtnPlanningSlice(
         in ColonyStateSnapshot snapshot,
+        long stepStartStamp,
         bool allowSpatialMutations,
         ref int directivesEvaluated,
         ref int htnNodesExpanded,
         ref int lightMutations,
         ref int spatialMutations,
         ref bool deferredByBudget,
+        ref bool deferredByWallClock,
         ref DecisionOutcome lastOutcome,
         CancellationToken cancellationToken)
     {
@@ -731,6 +1241,7 @@ public sealed class ColonyPlannerEngine
         // fail closed with BlockedByStaleOrUnknownState rather than pretending the colony is healthy.
         if (winner.Domain == DirectiveDomain.IdleAndRecovery && staleOrUnknownSeen && !contradictionDetected)
         {
+            _htnResumeCursor = HtnResumeCursor.None;
             lastOutcome = DecisionOutcome.BlockedByStaleOrUnknownState;
             AppendDecision(
                 in snapshot,
@@ -750,6 +1261,7 @@ public sealed class ColonyPlannerEngine
         if (winner.Domain == DirectiveDomain.IdleAndRecovery)
         {
             _activeCommitment = ActiveDirectiveCommitment.None;
+            _htnResumeCursor = HtnResumeCursor.None;
         }
         else if (_activeCommitment.Domain != winner.Domain)
         {
@@ -758,6 +1270,27 @@ public sealed class ColonyPlannerEngine
                 winner.Domain,
                 snapshot.Header.GameTick,
                 snapshot.Header.GameTick + spec.MinimumCommitmentTicks);
+        }
+
+        // Cooperative inter-stage check between Utility AI scoring and bounded HTN decomposition
+        if (cancellationToken.IsCancellationRequested)
+        {
+            deferredByBudget = true;
+            _pendingDeferredPlanningRetry = true;
+            _pendingDeferredAllowSpatial |= allowSpatialMutations;
+            lastOutcome = DecisionOutcome.DeferredByBudget;
+            return;
+        }
+
+        if (IsWallClockBudgetExhausted(stepStartStamp))
+        {
+            deferredByBudget = true;
+            deferredByWallClock = true;
+            TotalWallClockDeferrals++;
+            _pendingDeferredPlanningRetry = true;
+            _pendingDeferredAllowSpatial |= allowSpatialMutations;
+            lastOutcome = DecisionOutcome.DeferredByBudget;
+            return;
         }
 
         int sliceNodeLimit = Math.Min(_htnLimits.MaxExpandedNodesPerSlice, _budget.MaxHtnNodesPerSlice);
@@ -776,7 +1309,10 @@ public sealed class ColonyPlannerEngine
             _htnProposalScratch,
             out int planCount,
             out int expanded,
-            cancellationToken);
+            cancellationToken,
+            _authorityEpoch,
+            winner.PrimaryMetricValue,
+            allowSpatialMutations);
 
         htnNodesExpanded += expanded;
 
@@ -784,7 +1320,9 @@ public sealed class ColonyPlannerEngine
         {
             lastOutcome = planOutcome switch
             {
-                HtnPlanOutcome.BlockedByPermission => DecisionOutcome.BlockedByPermission,
+                HtnPlanOutcome.BlockedByPermission => contradictionDetected
+                    ? DecisionOutcome.ContradictionFallback
+                    : DecisionOutcome.BlockedByPermission,
                 HtnPlanOutcome.BlockedByCapability => DecisionOutcome.BlockedByMissingCapability,
                 HtnPlanOutcome.BlockedByBackoff => DecisionOutcome.BlockedByBackoff,
                 HtnPlanOutcome.DeferredNodeLimitReached or HtnPlanOutcome.Cancelled => DecisionOutcome.DeferredByBudget,
@@ -795,6 +1333,8 @@ public sealed class ColonyPlannerEngine
             {
                 deferredByBudget = true;
                 TotalOperationCapDeferrals++;
+                _pendingDeferredPlanningRetry = true;
+                _pendingDeferredAllowSpatial |= allowSpatialMutations;
             }
 
             AppendDecision(
@@ -812,6 +1352,7 @@ public sealed class ColonyPlannerEngine
         }
 
         int acceptedFromPlan = 0;
+        bool deferredPlanElementByMutationCap = false;
         CommandKind primaryChosenCmd = CommandKind.None;
 
         for (int i = 0; i < planCount; i++)
@@ -820,6 +1361,7 @@ public sealed class ColonyPlannerEngine
             if (_emittedCountThisTick >= _emittedProposalsBuffer.Length)
             {
                 deferredByBudget = true;
+                deferredPlanElementByMutationCap = true;
                 TotalOperationCapDeferrals++;
                 break;
             }
@@ -831,6 +1373,7 @@ public sealed class ColonyPlannerEngine
                     if (allowSpatialMutations)
                     {
                         deferredByBudget = true;
+                        deferredPlanElementByMutationCap = true;
                         TotalOperationCapDeferrals++;
                     }
 
@@ -844,6 +1387,7 @@ public sealed class ColonyPlannerEngine
                 if (lightMutations >= _budget.MaxLightweightMutationsPerTick)
                 {
                     deferredByBudget = true;
+                    deferredPlanElementByMutationCap = true;
                     TotalOperationCapDeferrals++;
                     continue;
                 }
@@ -852,6 +1396,7 @@ public sealed class ColonyPlannerEngine
             }
 
             _emittedProposalsBuffer[_emittedCountThisTick++] = candidate;
+            RecordIssuedProposalAudit(in candidate);
             acceptedFromPlan++;
             if (primaryChosenCmd == CommandKind.None)
             {
@@ -862,6 +1407,12 @@ public sealed class ColonyPlannerEngine
             {
                 _backoffTable.RecordProposalCooldown(candidate.Signature, snapshot.Header.GameTick, cooldownTicks: 120);
             }
+        }
+
+        if (deferredPlanElementByMutationCap)
+        {
+            _pendingDeferredPlanningRetry = true;
+            _pendingDeferredAllowSpatial |= allowSpatialMutations;
         }
 
         if (acceptedFromPlan == 0)
@@ -954,6 +1505,75 @@ public sealed class ColonyPlannerEngine
                     _policy.TerminalObjective,
                     "CA.Milestone.CrisisResolved",
                     0.0f));
+            }
+        }
+    }
+
+    /// <summary>
+    /// Rediscovers and coalesces still-active crisis events during the T0 safety heartbeat whenever sticky
+    /// <see cref="ColonyCrisisFlags"/> remain raised (for example after a 32-slot burst overflow or cooldown expiry).
+    /// </summary>
+    private void RediscoverActiveCrisisEventsOnHeartbeat(in ColonyStateSnapshot snapshot)
+    {
+        ColonyCrisisFlags active = _eventQueue.ActiveCrisisFlags;
+        if (active == ColonyCrisisFlags.None)
+        {
+            return;
+        }
+
+        long tick = snapshot.Header.GameTick;
+        long maxStale = snapshot.Header.MaxMetricStalenessTicks;
+
+        if ((active & ColonyCrisisFlags.MassCasualtyCrisis) != 0 &&
+            snapshot.Safety.LifeThreateningBleedingCount.TryGetFresh(tick, maxStale, out int bleed, out _) &&
+            bleed > 0)
+        {
+            var sig = new ActionSignatureKey(CommandKind.PrioritizeMedicalTending, (int)DirectiveDomain.MedicalCare, 0);
+            if (!_backoffTable.IsBackedOffOrCoolingDown(sig, tick, out _))
+            {
+                _eventQueue.Enqueue(CriticalEventKind.LifeThreateningInjury, targetKey: 0, severityNormalized: 1.0f, currentTick: tick);
+            }
+        }
+
+        if ((active & ColonyCrisisFlags.MassFireCrisis) != 0 &&
+            snapshot.Safety.ActiveIndoorFiresCount.TryGetFresh(tick, maxStale, out int fires, out _) &&
+            fires > 0)
+        {
+            var sig = new ActionSignatureKey(CommandKind.ExtinguishCriticalFire, (int)DirectiveDomain.BasicSafetyAndDefense, 0);
+            if (!_backoffTable.IsBackedOffOrCoolingDown(sig, tick, out _))
+            {
+                _eventQueue.Enqueue(CriticalEventKind.IndoorFireDetected, targetKey: 0, severityNormalized: 0.96f, currentTick: tick);
+            }
+        }
+
+        if ((active & ColonyCrisisFlags.ActiveRaidCrisis) != 0 &&
+            snapshot.Safety.ActiveHostileThreatRatio.TryGetFresh(tick, maxStale, out float threat, out _) &&
+            threat > 0.05f)
+        {
+            var sig = new ActionSignatureKey(CommandKind.DraftDefensiveReadiness, (int)DirectiveDomain.BasicSafetyAndDefense, 0);
+            if (!_backoffTable.IsBackedOffOrCoolingDown(sig, tick, out _))
+            {
+                _eventQueue.Enqueue(CriticalEventKind.HostileThreatDetected, targetKey: 0, severityNormalized: Math.Clamp(threat, 0.85f, 1.0f), currentTick: tick);
+            }
+        }
+
+        if ((active & ColonyCrisisFlags.CriticalStarvationCrisis) != 0 &&
+            snapshot.Resources.NutritionDaysRemaining.TryGetFresh(tick, maxStale, out float food, out _) &&
+            food < 3.0f)
+        {
+            var sig = new ActionSignatureKey(CommandKind.EnsureMealProductionBill, (int)DirectiveDomain.FoodSecurity, 0);
+            if (!_backoffTable.IsBackedOffOrCoolingDown(sig, tick, out _))
+            {
+                _eventQueue.Enqueue(CriticalEventKind.CriticalStarvationAlert, targetKey: 0, severityNormalized: 0.95f, currentTick: tick);
+            }
+        }
+
+        if ((active & ColonyCrisisFlags.ExtremeTemperatureCrisis) != 0)
+        {
+            var sig = new ActionSignatureKey(CommandKind.RouteCiviliansToSafeArea, (int)DirectiveDomain.BasicSafetyAndDefense, 0);
+            if (!_backoffTable.IsBackedOffOrCoolingDown(sig, tick, out _))
+            {
+                _eventQueue.Enqueue(CriticalEventKind.ExtremeTemperatureHazard, targetKey: 0, severityNormalized: 0.90f, currentTick: tick);
             }
         }
     }

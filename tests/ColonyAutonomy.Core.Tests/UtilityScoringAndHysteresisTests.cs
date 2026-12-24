@@ -102,7 +102,10 @@ public sealed class UtilityScoringAndHysteresisTests
     public void HysteresisAndMinimumCommitment_PreventOscillationWhileAllowingCriticalEmergencyPreemption()
     {
         var schedule = new PlannerScheduleConfig(60, T1OperationalIntervalTicks: 10, 0, T2StrategicIntervalTicks: 10, 0, 15_000, 0);
-        var engine = new ColonyPlannerEngine(schedule: schedule);
+        var engine = new ColonyPlannerEngine(
+            initialPolicy: ColonyPolicyConfig.CreateConservativeObserverDefaults(),
+            schedule: schedule,
+            budget: PlannerBudgetConfig.CreateDeterministicDefault());
         var world = new WorldId(1);
         var map = new MapId(1);
 

@@ -37,6 +37,20 @@ public readonly record struct CommandId(ulong Sequence) : IComparable<CommandId>
     public int CompareTo(CommandId other) => Sequence.CompareTo(other.Sequence);
 }
 
+/// <summary>
+/// Monotonically advancing authority epoch incremented whenever policy, profile, mode, manual override,
+/// emergency stop/resume, world/map binding, or persistent-state restoration invalidates prior proposals.
+/// </summary>
+public readonly record struct AuthorityEpoch(ulong Value) : IComparable<AuthorityEpoch>
+{
+    public static AuthorityEpoch Invalid => new(0UL);
+    public static AuthorityEpoch Initial => new(1UL);
+    public bool IsValid => Value != 0UL;
+    public AuthorityEpoch Next() => new(checked(Value + 1UL));
+    public int CompareTo(AuthorityEpoch other) => Value.CompareTo(other.Value);
+    public override string ToString() => $"Epoch({Value})";
+}
+
 /// <summary>Stable Strategic Development Profile identifier aligned with CA-G01 .. CA-G26.</summary>
 public readonly record struct ProfileId : IComparable<ProfileId>
 {
@@ -57,6 +71,7 @@ public readonly record struct ProfileId : IComparable<ProfileId>
         Value = string.Intern(value);
     }
 
+    public bool IsWellFormed => Value is not null && IsValidCode(Value);
     public bool IsNone => string.IsNullOrEmpty(Value) || string.Equals(Value, "NONE", StringComparison.Ordinal);
 
     public static bool IsValidCode(string? code)
@@ -119,7 +134,7 @@ public readonly record struct ObjectiveId : IComparable<ObjectiveId>
 
     public ObjectiveId(string value)
     {
-        if (string.IsNullOrWhiteSpace(value) || (!value.StartsWith("CA-OBJ-", StringComparison.Ordinal) && !string.Equals(value, "NONE", StringComparison.Ordinal)))
+        if (!IsValidCode(value))
         {
             throw new ArgumentException($"Invalid terminal objective identifier '{value}'.", nameof(value));
         }
@@ -127,7 +142,41 @@ public readonly record struct ObjectiveId : IComparable<ObjectiveId>
         Value = string.Intern(value);
     }
 
+    public bool IsWellFormed => Value is not null && IsValidCode(Value);
+    public bool IsNone => string.IsNullOrEmpty(Value) || string.Equals(Value, "NONE", StringComparison.Ordinal);
     public bool IsOfficialEndgame => Value is not null && Value.StartsWith("CA-OBJ-END-", StringComparison.Ordinal);
+
+    public static bool IsValidCode(string? code)
+    {
+        if (string.Equals(code, "NONE", StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        if (string.IsNullOrWhiteSpace(code))
+        {
+            return false;
+        }
+
+        bool validPrefix = code.StartsWith("CA-OBJ-END-", StringComparison.Ordinal) ||
+                           code.StartsWith("CA-OBJ-CUS-", StringComparison.Ordinal);
+        if (!validPrefix || code.Length <= 11)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < code.Length; i++)
+        {
+            char c = code[i];
+            if (!char.IsAsciiLetterUpper(c) && !char.IsAsciiDigit(c) && c != '-')
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     public int CompareTo(ObjectiveId other) => string.CompareOrdinal(Value, other.Value);
     public override string ToString() => Value ?? "NONE";
 
@@ -181,6 +230,25 @@ public enum CommandKind : byte
     LaunchOffensiveExpedition = 11,
     RelocateColonyEvacuation = 12,
     TriggerIrreversibleEndgame = 13,
+}
+
+/// <summary>Zero-allocation enum range checks rejecting undefined cast values fail-closed.</summary>
+public static class EnumValidation
+{
+    public static bool IsDefinedDirectiveDomain(DirectiveDomain domain) =>
+        (byte)domain <= (byte)DirectiveDomain.IdleAndRecovery;
+
+    public static bool IsActiveDirectiveDomain(DirectiveDomain domain) =>
+        domain >= DirectiveDomain.MedicalCare && domain <= DirectiveDomain.IdleAndRecovery;
+
+    public static bool IsDefinedWorkFocusTarget(WorkFocusTarget focus) =>
+        (byte)focus <= (byte)WorkFocusTarget.HaulingAndCleaning;
+
+    public static bool IsDefinedCommandKind(CommandKind kind) =>
+        (byte)kind <= (byte)CommandKind.TriggerIrreversibleEndgame;
+
+    public static bool IsActionCommandKind(CommandKind kind) =>
+        kind >= CommandKind.HoldSteadyRecovery && kind <= CommandKind.TriggerIrreversibleEndgame;
 }
 
 /// <summary>Value-type deterministic action identity used for deduplication, cooldowns, and failure backoff.</summary>

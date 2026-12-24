@@ -33,6 +33,9 @@ public enum PreconditionValidationStatus : byte
     PolicyOrPermissionRevoked = 7,
     RequiredCapabilityLost = 8,
     StateGuardNoLongerHolds = 9,
+    MalformedProposalOrPolicy = 10,
+    StaleAuthorityEpoch = 11,
+    AlreadyConsumedOrSuperseded = 12,
 }
 
 public enum StateGuardKind : byte
@@ -46,6 +49,225 @@ public enum StateGuardKind : byte
     BuildingMaterialsAtLeast = 6,
 }
 
+/// <summary>Canonical non-downgradable policy, capability, cost, and risk floor for a <see cref="CommandKind"/>.</summary>
+public readonly record struct CanonicalCommandSpec(
+    CommandKind Kind,
+    PermissionCategory RequiredPermissions,
+    ColonyCapabilityFlags RequiredCapabilities,
+    MutationCostClass MinimumCostClass,
+    bool IsIrreversibleEndgameAction,
+    float MinimumRiskLevel);
+
+/// <summary>
+/// Authoritative command-kind policy registry enforced at BOTH proposal generation and execution boundaries.
+/// Callers and custom HTN nodes may tighten requirements above canonical floors, but can NEVER downgrade
+/// permissions, capabilities, irreversible-endgame flags, or risk levels for high-impact commands.
+/// </summary>
+public static class CommandPolicyRegistry
+{
+    public static bool IsDefinedCostClass(MutationCostClass costClass) =>
+        (byte)costClass <= (byte)MutationCostClass.SpatialOrReachabilityQuery;
+
+    public static bool IsDefinedDeliveryMode(CommandDeliverySemantics delivery) =>
+        (byte)delivery <= (byte)CommandDeliverySemantics.ExecutableInObserverMode;
+
+    public static bool IsDefinedStateGuardKind(StateGuardKind kind) =>
+        (byte)kind <= (byte)StateGuardKind.BuildingMaterialsAtLeast;
+
+    public static bool IsDefinedFeedbackOutcome(ActionFeedbackOutcome outcome) =>
+        (byte)outcome <= (byte)ActionFeedbackOutcome.FailedRejectedByEngine;
+
+    public static bool TryGetCanonicalSpec(
+        CommandKind kind,
+        WorkFocusTarget workFocus,
+        out CanonicalCommandSpec spec)
+    {
+        if (!EnumValidation.IsActionCommandKind(kind) || !EnumValidation.IsDefinedWorkFocusTarget(workFocus))
+        {
+            spec = default;
+            return false;
+        }
+
+        switch (kind)
+        {
+            case CommandKind.HoldSteadyRecovery:
+                spec = new CanonicalCommandSpec(
+                    kind,
+                    PermissionCategory.None,
+                    ColonyCapabilityFlags.None,
+                    MutationCostClass.ZeroMutationNoOp,
+                    IsIrreversibleEndgameAction: false,
+                    MinimumRiskLevel: 0.00f);
+                return true;
+
+            case CommandKind.AdjustWorkPriorityFocus:
+                if (workFocus == WorkFocusTarget.None)
+                {
+                    spec = default;
+                    return false;
+                }
+
+                ColonyCapabilityFlags workCaps = workFocus == WorkFocusTarget.MaterialGathering
+                    ? (ColonyCapabilityFlags.WorkPriorities | ColonyCapabilityFlags.MaterialGathering)
+                    : ColonyCapabilityFlags.WorkPriorities;
+                spec = new CanonicalCommandSpec(
+                    kind,
+                    PermissionCategory.None,
+                    workCaps,
+                    MutationCostClass.LightweightO1Update,
+                    IsIrreversibleEndgameAction: false,
+                    MinimumRiskLevel: 0.05f);
+                return true;
+
+            case CommandKind.EnsureMealProductionBill:
+                spec = new CanonicalCommandSpec(
+                    kind,
+                    PermissionCategory.None,
+                    ColonyCapabilityFlags.ProductionBills,
+                    MutationCostClass.LightweightO1Update,
+                    IsIrreversibleEndgameAction: false,
+                    MinimumRiskLevel: 0.05f);
+                return true;
+
+            case CommandKind.ExpandAgricultureTarget:
+                spec = new CanonicalCommandSpec(
+                    kind,
+                    PermissionCategory.None,
+                    ColonyCapabilityFlags.AgricultureZones,
+                    MutationCostClass.SpatialOrReachabilityQuery,
+                    IsIrreversibleEndgameAction: false,
+                    MinimumRiskLevel: 0.10f);
+                return true;
+
+            case CommandKind.BuildBasicShelterBeds:
+                spec = new CanonicalCommandSpec(
+                    kind,
+                    PermissionCategory.None,
+                    ColonyCapabilityFlags.ConstructionBlueprints,
+                    MutationCostClass.SpatialOrReachabilityQuery,
+                    IsIrreversibleEndgameAction: false,
+                    MinimumRiskLevel: 0.10f);
+                return true;
+
+            case CommandKind.PrioritizeMedicalTending:
+                spec = new CanonicalCommandSpec(
+                    kind,
+                    PermissionCategory.None,
+                    ColonyCapabilityFlags.MedicalTending,
+                    MutationCostClass.LightweightO1Update,
+                    IsIrreversibleEndgameAction: false,
+                    MinimumRiskLevel: 0.05f);
+                return true;
+
+            case CommandKind.ExtinguishCriticalFire:
+                spec = new CanonicalCommandSpec(
+                    kind,
+                    PermissionCategory.None,
+                    ColonyCapabilityFlags.BasicDefense,
+                    MutationCostClass.LightweightO1Update,
+                    IsIrreversibleEndgameAction: false,
+                    MinimumRiskLevel: 0.10f);
+                return true;
+
+            case CommandKind.RouteCiviliansToSafeArea:
+                spec = new CanonicalCommandSpec(
+                    kind,
+                    PermissionCategory.None,
+                    ColonyCapabilityFlags.AllowedAreas,
+                    MutationCostClass.LightweightO1Update,
+                    IsIrreversibleEndgameAction: false,
+                    MinimumRiskLevel: 0.05f);
+                return true;
+
+            case CommandKind.DraftDefensiveReadiness:
+                spec = new CanonicalCommandSpec(
+                    kind,
+                    PermissionCategory.None,
+                    ColonyCapabilityFlags.BasicDefense,
+                    MutationCostClass.LightweightO1Update,
+                    IsIrreversibleEndgameAction: false,
+                    MinimumRiskLevel: 0.15f);
+                return true;
+
+            case CommandKind.BuildDefensivePerimeter:
+                spec = new CanonicalCommandSpec(
+                    kind,
+                    PermissionCategory.None,
+                    ColonyCapabilityFlags.BasicDefense | ColonyCapabilityFlags.ConstructionBlueprints,
+                    MutationCostClass.SpatialOrReachabilityQuery,
+                    IsIrreversibleEndgameAction: false,
+                    MinimumRiskLevel: 0.15f);
+                return true;
+
+            case CommandKind.LaunchOffensiveExpedition:
+                spec = new CanonicalCommandSpec(
+                    kind,
+                    PermissionCategory.OffensiveOperations | PermissionCategory.Expeditions,
+                    ColonyCapabilityFlags.Expeditions,
+                    MutationCostClass.SpatialOrReachabilityQuery,
+                    IsIrreversibleEndgameAction: false,
+                    MinimumRiskLevel: 0.55f);
+                return true;
+
+            case CommandKind.RelocateColonyEvacuation:
+                spec = new CanonicalCommandSpec(
+                    kind,
+                    PermissionCategory.Relocation | PermissionCategory.Expeditions,
+                    ColonyCapabilityFlags.Relocation | ColonyCapabilityFlags.Expeditions,
+                    MutationCostClass.LightweightO1Update,
+                    IsIrreversibleEndgameAction: false,
+                    MinimumRiskLevel: 0.65f);
+                return true;
+
+            case CommandKind.TriggerIrreversibleEndgame:
+                spec = new CanonicalCommandSpec(
+                    kind,
+                    PermissionCategory.IrreversibleEndgameEvents,
+                    ColonyCapabilityFlags.EndgameTriggers,
+                    MutationCostClass.LightweightO1Update,
+                    IsIrreversibleEndgameAction: true,
+                    MinimumRiskLevel: 0.75f);
+                return true;
+
+            default:
+                spec = default;
+                return false;
+        }
+    }
+
+    public static bool ValidateProposalEnvelope(in ProposedCommand command, out CanonicalCommandSpec canonical)
+    {
+        if (!command.Id.IsValid ||
+            !EnumValidation.IsActiveDirectiveDomain(command.SourceDirective) ||
+            !IsDefinedCostClass(command.CostClass) ||
+            !IsDefinedDeliveryMode(command.DeliveryMode) ||
+            !PolicyEvaluator.IsValidPermissionMask(command.RequiredPermissions) ||
+            !PolicyEvaluator.IsValidCapabilityMask(command.RequiredCapabilities) ||
+            command.TargetQuantity < 0 ||
+            command.Signature.Kind != command.Kind ||
+            string.IsNullOrWhiteSpace(command.LocalizationKey) ||
+            !float.IsFinite(command.ActionRiskLevel) || command.ActionRiskLevel < 0.0f || command.ActionRiskLevel > 1.0f ||
+            !float.IsFinite(command.UtilityScore) || command.UtilityScore < 0.0f || command.UtilityScore > 1.0f ||
+            !TryGetCanonicalSpec(command.Kind, command.WorkFocus, out canonical))
+        {
+            canonical = default;
+            return false;
+        }
+
+        // Reject any tampered or downgraded proposal whose metadata understates canonical requirements
+        if ((command.RequiredPermissions & canonical.RequiredPermissions) != canonical.RequiredPermissions ||
+            (command.RequiredCapabilities & canonical.RequiredCapabilities) != canonical.RequiredCapabilities ||
+            (canonical.IsIrreversibleEndgameAction && !command.IsIrreversibleEndgameAction) ||
+            (byte)command.CostClass < (byte)canonical.MinimumCostClass ||
+            command.ActionRiskLevel + 1e-6f < canonical.MinimumRiskLevel)
+        {
+            return false;
+        }
+
+        return true;
+    }
+}
+
 /// <summary>Compact state predicate re-checked on the main game thread before executing a proposal.</summary>
 public readonly record struct ExpectedStateGuard(
     StateGuardKind Kind,
@@ -53,8 +275,17 @@ public readonly record struct ExpectedStateGuard(
 {
     public static ExpectedStateGuard None => new(StateGuardKind.None, 0.0f);
 
+    public bool IsWellFormed =>
+        CommandPolicyRegistry.IsDefinedStateGuardKind(Kind) &&
+        float.IsFinite(ThresholdValue);
+
     public bool Holds(in ColonyStateSnapshot snapshot)
     {
+        if (!IsWellFormed)
+        {
+            return false;
+        }
+
         long tick = snapshot.Header.GameTick;
         long maxStale = snapshot.Header.MaxMetricStalenessTicks;
         switch (Kind)
@@ -96,13 +327,16 @@ public readonly record struct ExpectedStateGuard(
 
 /// <summary>
 /// Precondition envelope attached to every <see cref="ProposedCommand"/> so the main-thread game adapter
-/// rejects stale-world, stale-map, superseded-generation, expired, or policy-revoked proposals fail-closed.
+/// rejects stale-world, stale-map, superseded-generation, stale-epoch, expired, tampered, or policy-revoked proposals fail-closed.
 /// </summary>
 public readonly record struct CommandPrecondition(
     WorldId ExpectedWorldId,
     MapId ExpectedMapId,
     SnapshotGeneration MinimumGeneration,
     SnapshotGeneration MaximumGeneration,
+    AuthorityEpoch ExpectedAuthorityEpoch,
+    AutonomyOperatingMode ExpectedOperatingMode,
+    ProfileId ExpectedPrimaryProfile,
     long IssuedAtTick,
     long ExpiresAtTick,
     ExpectedStateGuard Guard)
@@ -111,11 +345,45 @@ public readonly record struct CommandPrecondition(
         in ProposedCommand command,
         in ColonyStateSnapshot liveSnapshot,
         in ColonyPolicyConfig livePolicy,
-        in ManualOverrideState liveOverride)
+        in ManualOverrideState liveOverride,
+        AuthorityEpoch liveAuthorityEpoch = default)
     {
+        // 1. Validate proposal and precondition structural & canonical integrity first
+        if (!CommandPolicyRegistry.ValidateProposalEnvelope(in command, out CanonicalCommandSpec canonical) ||
+            !ExpectedWorldId.IsValid ||
+            !ExpectedMapId.IsValid ||
+            !MinimumGeneration.IsValid ||
+            (MaximumGeneration.IsValid && MaximumGeneration.Value < MinimumGeneration.Value) ||
+            !ExpectedAuthorityEpoch.IsValid ||
+            !PolicyEvaluator.IsDefinedOperatingMode(ExpectedOperatingMode) ||
+            !ExpectedPrimaryProfile.IsWellFormed ||
+            IssuedAtTick < 0 ||
+            ExpiresAtTick < IssuedAtTick ||
+            !Guard.IsWellFormed)
+        {
+            return PreconditionValidationStatus.MalformedProposalOrPolicy;
+        }
+
+        if (!PolicyEvaluator.IsStructurallyValidOverride(in liveOverride))
+        {
+            return PreconditionValidationStatus.MalformedProposalOrPolicy;
+        }
+
+        if (!PolicyEvaluator.IsStructurallyValidPolicy(in livePolicy, out PolicyConstraintFlags policyErr))
+        {
+            return (policyErr & PolicyConstraintFlags.PermissionDenied) != 0
+                ? PreconditionValidationStatus.PolicyOrPermissionRevoked
+                : PreconditionValidationStatus.MalformedProposalOrPolicy;
+        }
+
         if (command.DeliveryMode == CommandDeliverySemantics.AdvisorySuggestionOnly)
         {
             return PreconditionValidationStatus.AdvisoryOnlyNotExecutable;
+        }
+
+        if (liveAuthorityEpoch.IsValid && liveAuthorityEpoch != ExpectedAuthorityEpoch)
+        {
+            return PreconditionValidationStatus.StaleAuthorityEpoch;
         }
 
         if (!liveSnapshot.HasValidIdentity)
@@ -144,7 +412,18 @@ public readonly record struct CommandPrecondition(
             return PreconditionValidationStatus.ExpiredProposalWindow;
         }
 
-        if (!liveSnapshot.HasCapabilities(command.RequiredCapabilities))
+        // Reject if mode or primary profile changed since proposal issuance (even without liveAuthorityEpoch)
+        if (livePolicy.Mode != ExpectedOperatingMode || livePolicy.PrimaryProfile != ExpectedPrimaryProfile)
+        {
+            return PreconditionValidationStatus.PolicyOrPermissionRevoked;
+        }
+
+        PermissionCategory effectivePermissions = command.RequiredPermissions | canonical.RequiredPermissions;
+        ColonyCapabilityFlags effectiveCapabilities = command.RequiredCapabilities | canonical.RequiredCapabilities;
+        bool effectiveEndgame = command.IsIrreversibleEndgameAction || canonical.IsIrreversibleEndgameAction;
+        float effectiveRisk = Math.Max(command.ActionRiskLevel, canonical.MinimumRiskLevel);
+
+        if (!liveSnapshot.HasCapabilities(effectiveCapabilities))
         {
             return PreconditionValidationStatus.RequiredCapabilityLost;
         }
@@ -154,9 +433,10 @@ public readonly record struct CommandPrecondition(
             in liveOverride,
             in liveSnapshot,
             command.SourceDirective,
-            command.RequiredPermissions,
-            command.RequiredCapabilities,
-            command.IsIrreversibleEndgameAction);
+            effectivePermissions,
+            effectiveCapabilities,
+            effectiveEndgame,
+            effectiveRisk);
 
         if (!gate.Allowed || gate.AdvisoryOnly)
         {
@@ -188,6 +468,7 @@ public readonly record struct ProposedCommand(
     PermissionCategory RequiredPermissions,
     ColonyCapabilityFlags RequiredCapabilities,
     bool IsIrreversibleEndgameAction,
+    float ActionRiskLevel,
     bool IsExperimentalSessionTagged,
     float UtilityScore,
     string LocalizationKey,

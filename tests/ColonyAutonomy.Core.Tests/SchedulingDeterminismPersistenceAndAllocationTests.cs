@@ -18,7 +18,16 @@ public sealed class SchedulingDeterminismPersistenceAndAllocationTests
     [Fact]
     public void CriticalEventQueue_CoalescesDuplicatesBoundsOverflowRaisesStickyCrisesAndDrainsCappedPerTick()
     {
-        var engine = new ColonyPlannerEngine(eventQueueCapacity: 8);
+        var observerPolicy = ColonyPolicyConfig.CreateConservativeObserverDefaults();
+        var budget = PlannerBudgetConfig.CreateDeterministicDefault() with
+        {
+            MaxEventsProcessedPerTick = 4,
+            MaxLightweightMutationsPerTick = 4,
+        };
+        var engine = new ColonyPlannerEngine(
+            initialPolicy: observerPolicy,
+            budget: budget,
+            eventQueueCapacity: 8);
 
         // Coalescing: 5 identical fire events on target 42 occupy 1 slot with CoalescedCount == 5
         for (int i = 0; i < 5; i++)
@@ -40,18 +49,20 @@ public sealed class SchedulingDeterminismPersistenceAndAllocationTests
         Assert.True((engine.EventQueue.ActiveCrisisFlags & (ColonyCrisisFlags.MassFireCrisis | ColonyCrisisFlags.ActiveRaidCrisis)) ==
                     (ColonyCrisisFlags.MassFireCrisis | ColonyCrisisFlags.ActiveRaidCrisis));
 
-        // Draining is strictly capped at MaxEventsProcessedPerTick (4)
+        // Draining is strictly capped at MaxEventsProcessedPerTick (4) with all 4 proposals preserved and emitted
         ColonyStateSnapshot snap = SyntheticScenarioHarness.CreateSnapshot(
             new WorldId(1), new MapId(1), new SnapshotGeneration(1), gameTick: 25,
             livingColonists: 10, indoorFires: 2, hostileThreatRatio: 0.6f);
         TickStepSummary step1 = engine.StepTick(in snap);
         Assert.Equal(4, step1.CriticalEventsDrained);
+        Assert.Equal(4, step1.ProposalsEmitted);
         Assert.Equal(4, engine.EventQueue.Count);
 
-        // Drain remaining 4 events on next tick
+        // Drain remaining 4 events on next tick without losing a single queued event
         ColonyStateSnapshot snap2 = snap with { Header = snap.Header with { GameTick = 26, Generation = new SnapshotGeneration(2) } };
         TickStepSummary step2 = engine.StepTick(in snap2);
         Assert.Equal(4, step2.CriticalEventsDrained);
+        Assert.Equal(4, step2.ProposalsEmitted);
         Assert.Equal(0, engine.EventQueue.Count);
 
         // Once threats and fires clear, T0 safety heartbeat (tick 60) clears sticky crisis flags
@@ -72,7 +83,11 @@ public sealed class SchedulingDeterminismPersistenceAndAllocationTests
             MaxCumulativeFrameMicroseconds = 650.0,
         };
         var schedule = new PlannerScheduleConfig(60, T1OperationalIntervalTicks: 1, 0, 2500, 83, 15000, 197);
-        var engine = new ColonyPlannerEngine(schedule: schedule, budget: coopBudget, clock: fakeClock);
+        var engine = new ColonyPlannerEngine(
+            initialPolicy: ColonyPolicyConfig.CreateConservativeObserverDefaults(),
+            schedule: schedule,
+            budget: coopBudget,
+            clock: fakeClock);
 
         var world = new WorldId(5);
         var map = new MapId(1);
@@ -107,7 +122,9 @@ public sealed class SchedulingDeterminismPersistenceAndAllocationTests
         Assert.Equal([4, 5, 6, 7], ordered.ToArray());
 
         // T3 analytics due at tick (15,000 - 197) = 14,803: skipped when observerAnalyticsRequested=false
-        var engine = new ColonyPlannerEngine();
+        var engine = new ColonyPlannerEngine(
+            initialPolicy: ColonyPolicyConfig.CreateConservativeObserverDefaults(),
+            budget: PlannerBudgetConfig.CreateDeterministicDefault());
         ColonyStateSnapshot snap = SyntheticScenarioHarness.CreateSnapshot(
             new WorldId(1), new MapId(1), new SnapshotGeneration(1), gameTick: 14_803, livingColonists: 9);
         _ = engine.StepTick(in snap, observerAnalyticsRequested: false);
@@ -130,8 +147,10 @@ public sealed class SchedulingDeterminismPersistenceAndAllocationTests
     public void PersistentStateDto_RoundTripsDeterministicallyAndRejectsInvalidSchemas()
     {
         SyntheticWorkloadDescriptor workload = SyntheticScenarioHarness.StandardPopulationWorkloads[1]; // 10 pawns
-        var engineA = new ColonyPlannerEngine();
-        var engineB = new ColonyPlannerEngine();
+        var observerPolicy = ColonyPolicyConfig.CreateConservativeObserverDefaults();
+        var detBudget = PlannerBudgetConfig.CreateDeterministicDefault();
+        var engineA = new ColonyPlannerEngine(initialPolicy: observerPolicy, budget: detBudget);
+        var engineB = new ColonyPlannerEngine(initialPolicy: observerPolicy, budget: detBudget);
 
         // Run A cleanly for 3,000 ticks, export state at tick 1,500 in a split run, and verify restore matches continuous run!
         PawnObservationSample[] rosterFull = SyntheticScenarioHarness.CreateDeterministicRoster(10, 99U);
@@ -145,7 +164,7 @@ public sealed class SchedulingDeterminismPersistenceAndAllocationTests
         PlannerPersistentStateDto? checkpoint = null;
         int proposalsAfter1500A = 0;
         int proposalsAfter1500Restored = 0;
-        var engineRestored = new ColonyPlannerEngine();
+        var engineRestored = new ColonyPlannerEngine(budget: detBudget);
 
         for (int t = 1; t <= 3_000; t++)
         {
@@ -187,10 +206,13 @@ public sealed class SchedulingDeterminismPersistenceAndAllocationTests
     [Fact]
     public void LongRun50000Ticks_AcrossAllPopulationTiers_IsBitIdenticalAndStrictlyBounded()
     {
+        var observerPolicy = ColonyPolicyConfig.CreateConservativeObserverDefaults();
+        var detBudget = PlannerBudgetConfig.CreateDeterministicDefault();
+
         // 1. 50,000-tick endurance & determinism check on 30-pawn colony
         SyntheticWorkloadDescriptor tier30 = SyntheticScenarioHarness.StandardPopulationWorkloads[2];
-        var eng1 = new ColonyPlannerEngine(decisionLedgerCapacity: 256, milestoneLedgerCapacity: 128, backoffTableCapacity: 64, eventQueueCapacity: 32);
-        var eng2 = new ColonyPlannerEngine(decisionLedgerCapacity: 256, milestoneLedgerCapacity: 128, backoffTableCapacity: 64, eventQueueCapacity: 32);
+        var eng1 = new ColonyPlannerEngine(initialPolicy: observerPolicy, budget: detBudget, decisionLedgerCapacity: 256, milestoneLedgerCapacity: 128, backoffTableCapacity: 64, eventQueueCapacity: 32);
+        var eng2 = new ColonyPlannerEngine(initialPolicy: observerPolicy, budget: detBudget, decisionLedgerCapacity: 256, milestoneLedgerCapacity: 128, backoffTableCapacity: 64, eventQueueCapacity: 32);
 
         SyntheticRunOutcome run1 = SyntheticScenarioHarness.RunDeterministicWorkload(eng1, tier30, totalTicks: 50_000, seed: 20261210U);
         SyntheticRunOutcome run2 = SyntheticScenarioHarness.RunDeterministicWorkload(eng2, tier30, totalTicks: 50_000, seed: 20261210U);
@@ -212,8 +234,8 @@ public sealed class SchedulingDeterminismPersistenceAndAllocationTests
             SyntheticWorkloadDescriptor desc = SyntheticScenarioHarness.StandardPopulationWorkloads[i];
             Assert.Equal(expectedPops[i], desc.PopulationTier);
 
-            var eA = new ColonyPlannerEngine();
-            var eB = new ColonyPlannerEngine();
+            var eA = new ColonyPlannerEngine(initialPolicy: observerPolicy, budget: detBudget);
+            var eB = new ColonyPlannerEngine(initialPolicy: observerPolicy, budget: detBudget);
             SyntheticRunOutcome rA = SyntheticScenarioHarness.RunDeterministicWorkload(eA, desc, totalTicks: 3_000, seed: 777U);
             SyntheticRunOutcome rB = SyntheticScenarioHarness.RunDeterministicWorkload(eB, desc, totalTicks: 3_000, seed: 777U);
             Assert.Equal(rA.DeterministicDigestHash, rB.DeterministicDigestHash);
@@ -224,12 +246,14 @@ public sealed class SchedulingDeterminismPersistenceAndAllocationTests
     [Fact]
     public void SteadyStateStepTick_AllocatesZeroManagedHeapBytesPerTick()
     {
-        var engine = new ColonyPlannerEngine();
+        var engine = new ColonyPlannerEngine(
+            initialPolicy: ColonyPolicyConfig.CreateConservativeObserverDefaults(),
+            budget: PlannerBudgetConfig.CreateDeterministicDefault());
         var world = new WorldId(1);
         var map = new MapId(1);
         engine.BindNewWorldOrMap(world, map);
 
-        // Warm up JIT and touch all T0..T3 paths before measuring thread-local allocations
+        // Warm up JIT and touch all T0..T3 + consumption + feedback paths before measuring thread-local allocations
         for (int w = 1; w <= 600; w++)
         {
             if (w == 50)
@@ -241,10 +265,18 @@ public sealed class SchedulingDeterminismPersistenceAndAllocationTests
                 world, map, new SnapshotGeneration((ulong)w), w, livingColonists: 12,
                 nutritionDays: 5.0f, enclosedBeds: 10, indoorFires: w == 50 ? 1 : 0);
             _ = engine.StepTick(in warmSnap, frameId: w / 6, observerAnalyticsRequested: (w % 300) == 0);
+            ReadOnlySpan<ProposedCommand> warmProps = engine.LastStepProposals;
+            if (!warmProps.IsEmpty && warmProps[0].IsExecutableMutation)
+            {
+                _ = engine.TryConsumeProposalForExecution(in warmProps[0], in warmSnap);
+                _ = engine.RecordCommandFeedback(new ActionExecutionFeedback(
+                    warmProps[0].Id, warmProps[0].Signature, ActionFeedbackOutcome.Succeeded, w));
+            }
         }
 
         long beforeBytes = GC.GetAllocatedBytesForCurrentThread();
         const int MeasuredTicks = 5_000;
+        int failedConsumptions = 0;
 
         for (int t = 601; t <= 600 + MeasuredTicks; t++)
         {
@@ -259,8 +291,13 @@ public sealed class SchedulingDeterminismPersistenceAndAllocationTests
 
             TickStepSummary step = engine.StepTick(in snap, frameId: t / 6, observerAnalyticsRequested: (t % 15_000) == 0);
             ReadOnlySpan<ProposedCommand> proposals = engine.LastStepProposals;
-            if (!proposals.IsEmpty)
+            if (!proposals.IsEmpty && proposals[0].IsExecutableMutation)
             {
+                if (engine.TryConsumeProposalForExecution(in proposals[0], in snap) != PreconditionValidationStatus.ValidForExecution)
+                {
+                    failedConsumptions++;
+                }
+
                 engine.RecordCommandFeedback(new ActionExecutionFeedback(
                     proposals[0].Id, proposals[0].Signature, ActionFeedbackOutcome.Succeeded, t));
             }
@@ -271,7 +308,8 @@ public sealed class SchedulingDeterminismPersistenceAndAllocationTests
         long afterBytes = GC.GetAllocatedBytesForCurrentThread();
         long allocatedBytes = afterBytes - beforeBytes;
 
-        // Zero steady-state managed heap allocations across 5,000 ticks (including T0, T1, T2, and feedback)!
+        // Zero steady-state managed heap allocations across 5,000 ticks (including T0, T1, T2, consumption, and feedback)!
+        Assert.Equal(0, failedConsumptions);
         Assert.Equal(0L, allocatedBytes);
     }
 }

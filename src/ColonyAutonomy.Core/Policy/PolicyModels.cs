@@ -1,5 +1,6 @@
 using System;
 using ColonyAutonomy.Core.Primitives;
+using ColonyAutonomy.Core.Profiles;
 using ColonyAutonomy.Core.State;
 
 namespace ColonyAutonomy.Core.Policy;
@@ -34,6 +35,17 @@ public enum PermissionCategory : uint
 
     /// <summary>Conservative Observer defaults: high-impact and irreversible actions remain DENIED.</summary>
     ConservativeObserverDefaults = Recruitment | Trade | Diplomacy,
+
+    AllKnownPermissions =
+        Recruitment |
+        Trade |
+        Diplomacy |
+        Expeditions |
+        OffensiveOperations |
+        GeneticModification |
+        IdeologicalChanges |
+        Relocation |
+        IrreversibleEndgameEvents,
 }
 
 /// <summary>Bitmask of directive domains enabled for suggestions in <see cref="AutonomyOperatingMode.Assisted"/>.</summary>
@@ -68,9 +80,11 @@ public enum PolicyConstraintFlags : uint
     MissingRuntimeCapability = 1U << 7,
     PopulationCeilingReached = 1U << 8,
     RiskToleranceExceeded = 1U << 9,
+    InvalidPolicyConfiguration = 1U << 10,
+    UnimplementedProfileUnavailable = 1U << 11,
 }
 
-/// <summary>Observer policy and permission configuration evaluated prior to emitting any proposal.</summary>
+/// <summary>Observer policy and permission configuration evaluated prior to emitting or executing any proposal.</summary>
 public readonly record struct ColonyPolicyConfig(
     AutonomyOperatingMode Mode,
     ProfileId PrimaryProfile,
@@ -114,14 +128,49 @@ public readonly record struct ColonyPolicyConfig(
 
     public ColonyPolicyConfig ValidateAndClamp()
     {
-        if (!float.IsFinite(RiskTolerance))
+        if (!PolicyEvaluator.IsDefinedOperatingMode(Mode))
         {
-            throw new ArgumentOutOfRangeException(nameof(RiskTolerance), "RiskTolerance must be finite.");
+            throw new ArgumentOutOfRangeException(nameof(Mode), $"Undefined AutonomyOperatingMode '{Mode}'.");
         }
 
-        if (!float.IsFinite(SecondaryProfileBlendWeight))
+        if (!PrimaryProfile.IsWellFormed)
         {
-            throw new ArgumentOutOfRangeException(nameof(SecondaryProfileBlendWeight), "SecondaryProfileBlendWeight must be finite.");
+            throw new ArgumentException("PrimaryProfile must be an explicitly constructed ProfileId.", nameof(PrimaryProfile));
+        }
+
+        if (!SecondaryProfile.IsWellFormed)
+        {
+            throw new ArgumentException("SecondaryProfile must be an explicitly constructed ProfileId.", nameof(SecondaryProfile));
+        }
+
+        if (!TerminalObjective.IsWellFormed)
+        {
+            throw new ArgumentException("TerminalObjective must be an explicitly constructed ObjectiveId.", nameof(TerminalObjective));
+        }
+
+        if (Mode != AutonomyOperatingMode.Classic && PrimaryProfile.IsNone)
+        {
+            throw new InvalidOperationException("Active autonomy modes (Assisted, Observer, Experimenter) require an explicit PrimaryProfile.");
+        }
+
+        if (!PolicyEvaluator.IsValidPermissionMask(GrantedPermissions))
+        {
+            throw new ArgumentOutOfRangeException(nameof(GrantedPermissions), "GrantedPermissions contains undefined flag bits.");
+        }
+
+        if (!PolicyEvaluator.IsValidDomainMask(AssistedEnabledDomains))
+        {
+            throw new ArgumentOutOfRangeException(nameof(AssistedEnabledDomains), "AssistedEnabledDomains contains undefined flag bits.");
+        }
+
+        if (!float.IsFinite(RiskTolerance) || RiskTolerance < 0.0f || RiskTolerance > 1.0f)
+        {
+            throw new ArgumentOutOfRangeException(nameof(RiskTolerance), "RiskTolerance must be finite and within [0.0, 1.0].");
+        }
+
+        if (!float.IsFinite(SecondaryProfileBlendWeight) || SecondaryProfileBlendWeight < 0.0f || SecondaryProfileBlendWeight > 0.5f)
+        {
+            throw new ArgumentOutOfRangeException(nameof(SecondaryProfileBlendWeight), "SecondaryProfileBlendWeight must be finite and within [0.0, 0.5].");
         }
 
         if (TargetPopulation < 1 || DeviceSafePopulationCap < 1)
@@ -136,12 +185,13 @@ public readonly record struct ColonyPolicyConfig(
 
         return this with
         {
-            RiskTolerance = Math.Clamp(RiskTolerance, 0.0f, 1.0f),
-            SecondaryProfileBlendWeight = SecondaryProfile.IsNone ? 0.0f : Math.Clamp(SecondaryProfileBlendWeight, 0.0f, 0.5f),
+            SecondaryProfileBlendWeight = SecondaryProfile.IsNone ? 0.0f : SecondaryProfileBlendWeight,
         };
     }
 
     public bool HasPermission(PermissionCategory required) =>
+        PolicyEvaluator.IsValidPermissionMask(GrantedPermissions) &&
+        PolicyEvaluator.IsValidPermissionMask(required) &&
         (GrantedPermissions & required) == required;
 }
 
@@ -154,11 +204,31 @@ public readonly record struct ManualOverrideState(
 {
     public static ManualOverrideState None => new(false, false, DirectiveDomainMask.None, -1L);
 
+    public ManualOverrideState Validate()
+    {
+        if (!PolicyEvaluator.IsValidDomainMask(OverriddenDomains))
+        {
+            throw new ArgumentOutOfRangeException(nameof(OverriddenDomains), "OverriddenDomains contains undefined flag bits.");
+        }
+
+        if (OverrideExpiresAtTick < -1L)
+        {
+            throw new ArgumentOutOfRangeException(nameof(OverrideExpiresAtTick), "OverrideExpiresAtTick must be >= -1.");
+        }
+
+        return this;
+    }
+
     public bool IsDomainOverridden(DirectiveDomain domain, long currentTick)
     {
-        if (domain == DirectiveDomain.None)
+        if (!EnumValidation.IsActiveDirectiveDomain(domain))
         {
-            return false;
+            return true;
+        }
+
+        if (!PolicyEvaluator.IsValidDomainMask(OverriddenDomains) || OverrideExpiresAtTick < -1L)
+        {
+            return true;
         }
 
         if (OverrideExpiresAtTick >= 0 && currentTick >= OverrideExpiresAtTick)
@@ -177,11 +247,61 @@ public readonly record struct PolicyGateVerdict(
     PolicyConstraintFlags Constraints);
 
 /// <summary>
-/// Pure policy &amp; permission gate evaluator.
-/// Enforces conservative defaults and guarantees that emergencies NEVER bypass explicit user permission denials.
+/// Pure fail-closed policy &amp; permission gate evaluator.
+/// Rejects malformed enums/masks/risk values directly and guarantees that emergencies NEVER bypass explicit user permission denials.
 /// </summary>
 public static class PolicyEvaluator
 {
+    public static bool IsDefinedOperatingMode(AutonomyOperatingMode mode) =>
+        (byte)mode <= (byte)AutonomyOperatingMode.Experimenter;
+
+    public static bool IsValidPermissionMask(PermissionCategory mask) =>
+        (mask & ~PermissionCategory.AllKnownPermissions) == 0U;
+
+    public static bool IsValidDomainMask(DirectiveDomainMask mask) =>
+        (mask & ~DirectiveDomainMask.All) == 0U;
+
+    public static bool IsValidCapabilityMask(ColonyCapabilityFlags mask) =>
+        (mask & ~ColonyCapabilityFlags.AllKnownCapabilities) == 0UL;
+
+    public static bool IsStructurallyValidOverride(in ManualOverrideState manualOverride) =>
+        IsValidDomainMask(manualOverride.OverriddenDomains) &&
+        manualOverride.OverrideExpiresAtTick >= -1L;
+
+    public static bool IsStructurallyValidPolicy(in ColonyPolicyConfig policy, out PolicyConstraintFlags errorFlags)
+    {
+        errorFlags = PolicyConstraintFlags.None;
+
+        if (!IsDefinedOperatingMode(policy.Mode) ||
+            !policy.PrimaryProfile.IsWellFormed ||
+            !policy.SecondaryProfile.IsWellFormed ||
+            !policy.TerminalObjective.IsWellFormed ||
+            !IsValidPermissionMask(policy.GrantedPermissions) ||
+            !IsValidDomainMask(policy.AssistedEnabledDomains) ||
+            !float.IsFinite(policy.RiskTolerance) || policy.RiskTolerance < 0.0f || policy.RiskTolerance > 1.0f ||
+            !float.IsFinite(policy.SecondaryProfileBlendWeight) || policy.SecondaryProfileBlendWeight < 0.0f || policy.SecondaryProfileBlendWeight > 0.5f ||
+            policy.TargetPopulation < 1 ||
+            policy.DeviceSafePopulationCap < 1)
+        {
+            errorFlags = PolicyConstraintFlags.InvalidPolicyConfiguration;
+            return false;
+        }
+
+        if (policy.Mode != AutonomyOperatingMode.Classic && policy.PrimaryProfile.IsNone)
+        {
+            errorFlags = PolicyConstraintFlags.InvalidPolicyConfiguration;
+            return false;
+        }
+
+        if (policy.Mode == AutonomyOperatingMode.Experimenter && !policy.ExplicitExperimenterOptIn)
+        {
+            errorFlags = PolicyConstraintFlags.InvalidPolicyConfiguration | PolicyConstraintFlags.PermissionDenied;
+            return false;
+        }
+
+        return true;
+    }
+
     public static PolicyGateVerdict EvaluateActionGate(
         in ColonyPolicyConfig policy,
         in ManualOverrideState manualOverride,
@@ -192,6 +312,29 @@ public static class PolicyEvaluator
         bool isIrreversibleEndgameAction,
         float actionRiskLevel = 0.0f)
     {
+        // 1. Fail-closed structural validation of all caller-supplied enum, bitmask, and risk parameters
+        if (!IsStructurallyValidPolicy(in policy, out PolicyConstraintFlags policyErr))
+        {
+            return new PolicyGateVerdict(false, false, policyErr);
+        }
+
+        if (!IsStructurallyValidOverride(in manualOverride) ||
+            !EnumValidation.IsActiveDirectiveDomain(domain) ||
+            !IsValidPermissionMask(requiredPermissions) ||
+            !IsValidCapabilityMask(requiredCapabilities) ||
+            !snapshot.HasValidCapabilityMask)
+        {
+            return new PolicyGateVerdict(false, false, PolicyConstraintFlags.InvalidPolicyConfiguration);
+        }
+
+        if (!float.IsFinite(actionRiskLevel) || actionRiskLevel < 0.0f || actionRiskLevel > 1.0f)
+        {
+            return new PolicyGateVerdict(
+                false,
+                false,
+                PolicyConstraintFlags.InvalidPolicyConfiguration | PolicyConstraintFlags.RiskToleranceExceeded);
+        }
+
         PolicyConstraintFlags flags = PolicyConstraintFlags.None;
 
         if (policy.Mode == AutonomyOperatingMode.Experimenter)
@@ -204,6 +347,12 @@ public static class PolicyEvaluator
             return new PolicyGateVerdict(false, false, flags | PolicyConstraintFlags.ClassicModeInactive);
         }
 
+        bool advisoryOnly = policy.Mode == AutonomyOperatingMode.Assisted;
+        if (advisoryOnly)
+        {
+            flags |= PolicyConstraintFlags.AssistedModeAdvisoryOnly;
+        }
+
         if (manualOverride.IsPausedByPlayer || manualOverride.IsEmergencyStopped)
         {
             return new PolicyGateVerdict(false, false, flags | PolicyConstraintFlags.PausedOrEmergencyStopped);
@@ -214,9 +363,8 @@ public static class PolicyEvaluator
             return new PolicyGateVerdict(false, false, flags | PolicyConstraintFlags.ManualDomainOverrideActive);
         }
 
-        if (policy.Mode == AutonomyOperatingMode.Assisted)
+        if (advisoryOnly)
         {
-            flags |= PolicyConstraintFlags.AssistedModeAdvisoryOnly;
             DirectiveDomainMask bit = (DirectiveDomainMask)(1U << (int)domain);
             if ((policy.AssistedEnabledDomains & bit) == 0)
             {
@@ -224,38 +372,64 @@ public static class PolicyEvaluator
             }
         }
 
+        // 2. Accumulate all capability, profile-availability, permission, endgame, and risk violations fail-closed
+        PolicyConstraintFlags violations = PolicyConstraintFlags.None;
+
+        if (domain != DirectiveDomain.IdleAndRecovery)
+        {
+            ProfileAvailabilityStatus primaryStatus = StrategicProfileCatalog.EvaluateAvailability(policy.PrimaryProfile, snapshot.Capabilities);
+            if (primaryStatus == ProfileAvailabilityStatus.MissingRequiredDlc)
+            {
+                violations |= PolicyConstraintFlags.MissingRuntimeCapability;
+            }
+
+            if (!StrategicProfileCatalog.IsOperationalInCore(policy.PrimaryProfile))
+            {
+                violations |= PolicyConstraintFlags.UnimplementedProfileUnavailable;
+            }
+
+            if (!policy.SecondaryProfile.IsNone && policy.SecondaryProfileBlendWeight > 0.0f)
+            {
+                ProfileAvailabilityStatus secondaryStatus = StrategicProfileCatalog.EvaluateAvailability(policy.SecondaryProfile, snapshot.Capabilities);
+                if (secondaryStatus == ProfileAvailabilityStatus.MissingRequiredDlc)
+                {
+                    violations |= PolicyConstraintFlags.MissingRuntimeCapability;
+                }
+
+                if (!StrategicProfileCatalog.IsOperationalInCore(policy.SecondaryProfile))
+                {
+                    violations |= PolicyConstraintFlags.UnimplementedProfileUnavailable;
+                }
+            }
+        }
+
         if (!snapshot.HasCapabilities(requiredCapabilities))
         {
-            return new PolicyGateVerdict(false, policy.Mode == AutonomyOperatingMode.Assisted, flags | PolicyConstraintFlags.MissingRuntimeCapability);
+            violations |= PolicyConstraintFlags.MissingRuntimeCapability;
         }
 
         // Hard invariant: neither routine directives NOR emergency T0 interrupts may override denied permissions
         // or the irreversible endgame authorization gate.
         if (isIrreversibleEndgameAction && !policy.HasPermission(PermissionCategory.IrreversibleEndgameEvents))
         {
-            return new PolicyGateVerdict(
-                false,
-                policy.Mode == AutonomyOperatingMode.Assisted,
-                flags | PolicyConstraintFlags.PermissionDenied | PolicyConstraintFlags.IrreversibleEndgameHardGate);
+            violations |= PolicyConstraintFlags.PermissionDenied | PolicyConstraintFlags.IrreversibleEndgameHardGate;
         }
 
         if (requiredPermissions != PermissionCategory.None && !policy.HasPermission(requiredPermissions))
         {
-            return new PolicyGateVerdict(
-                false,
-                policy.Mode == AutonomyOperatingMode.Assisted,
-                flags | PolicyConstraintFlags.PermissionDenied);
+            violations |= PolicyConstraintFlags.PermissionDenied;
         }
 
-        if (float.IsFinite(actionRiskLevel) && actionRiskLevel > policy.RiskTolerance + 1e-6f)
+        if (actionRiskLevel > policy.RiskTolerance + 1e-6f)
         {
-            return new PolicyGateVerdict(
-                false,
-                policy.Mode == AutonomyOperatingMode.Assisted,
-                flags | PolicyConstraintFlags.RiskToleranceExceeded);
+            violations |= PolicyConstraintFlags.RiskToleranceExceeded;
         }
 
-        bool advisoryOnly = policy.Mode == AutonomyOperatingMode.Assisted;
+        if (violations != PolicyConstraintFlags.None)
+        {
+            return new PolicyGateVerdict(false, advisoryOnly, flags | violations);
+        }
+
         return new PolicyGateVerdict(true, advisoryOnly, flags);
     }
 }

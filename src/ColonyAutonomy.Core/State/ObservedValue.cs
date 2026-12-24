@@ -56,6 +56,13 @@ public readonly record struct ObservedValue<T>(
             return false;
         }
 
+        if (State != MetricState.Valid)
+        {
+            value = default;
+            issue = ObservationIssue.Unknown;
+            return false;
+        }
+
         if (ObservedAtTick < 0 || ObservedAtTick > currentTick)
         {
             value = default;

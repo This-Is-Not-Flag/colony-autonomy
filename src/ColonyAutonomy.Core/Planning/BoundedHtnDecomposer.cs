@@ -67,10 +67,25 @@ public enum HtnPlanOutcome : byte
 public readonly record struct HtnResumeCursor(
     DirectiveDomain Domain,
     int NextRootMethodIndex,
+    WorldId WorldId,
+    MapId MapId,
     SnapshotGeneration SourceGeneration,
-    long CreatedAtTick)
+    AuthorityEpoch AuthorityEpoch,
+    long CreatedAtTick,
+    float SourcePrimaryMetric = 0.0f,
+    bool AllowSpatialMutations = true)
 {
-    public static HtnResumeCursor None => new(DirectiveDomain.None, 0, SnapshotGeneration.Zero, -1L);
+    public static HtnResumeCursor None => new(
+        DirectiveDomain.None,
+        0,
+        WorldId.Invalid,
+        MapId.Invalid,
+        SnapshotGeneration.Zero,
+        AuthorityEpoch.Invalid,
+        -1L,
+        0.0f,
+        false);
+
     public bool IsActive => Domain != DirectiveDomain.None;
 }
 
@@ -88,7 +103,8 @@ public sealed record HtnPrimitiveSpec(
     bool IsIrreversibleEndgameAction,
     ExpectedStateGuard ExecutionGuard,
     string LocalizationKey,
-    HtnPreconditionPredicate? Precondition = null);
+    HtnPreconditionPredicate? Precondition = null,
+    float? ExplicitRiskLevel = null);
 
 /// <summary>Ordered decomposition branch of a compound HTN task.</summary>
 public sealed record HtnMethodSpec(
@@ -97,7 +113,8 @@ public sealed record HtnMethodSpec(
     ColonyCapabilityFlags RequiredCapabilities,
     bool IsIrreversibleEndgameAction,
     HtnPreconditionPredicate? Precondition,
-    int[] SubtaskIds);
+    int[] SubtaskIds,
+    float ExplicitRiskLevel = 0.0f);
 
 /// <summary>Compound or primitive node in a declarative HTN task network.</summary>
 public sealed class HtnTaskNode
@@ -116,11 +133,47 @@ public sealed class HtnTaskNode
         Methods = methods;
     }
 
-    public static HtnTaskNode CreatePrimitive(HtnPrimitiveSpec spec) =>
-        new(spec.TaskId, spec.LocalizationKey, spec, []);
+    public static HtnTaskNode CreatePrimitive(HtnPrimitiveSpec spec)
+    {
+        ArgumentNullException.ThrowIfNull(spec);
+        if (!CommandPolicyRegistry.TryGetCanonicalSpec(spec.CommandKind, spec.WorkFocus, out _) ||
+            !CommandPolicyRegistry.IsDefinedCostClass(spec.CostClass) ||
+            !PolicyEvaluator.IsValidPermissionMask(spec.RequiredPermissions) ||
+            !PolicyEvaluator.IsValidCapabilityMask(spec.RequiredCapabilities) ||
+            !spec.ExecutionGuard.IsWellFormed ||
+            spec.DefaultQuantity < 0 ||
+            string.IsNullOrWhiteSpace(spec.LocalizationKey))
+        {
+            throw new ArgumentException($"Invalid HtnPrimitiveSpec for TaskId {spec.TaskId} ({spec.CommandKind}/{spec.WorkFocus}).", nameof(spec));
+        }
 
-    public static HtnTaskNode CreateCompound(int taskId, string name, params HtnMethodSpec[] methods) =>
-        new(taskId, name, null, methods);
+        if (spec.ExplicitRiskLevel.HasValue &&
+            (!float.IsFinite(spec.ExplicitRiskLevel.Value) || spec.ExplicitRiskLevel.Value < 0.0f || spec.ExplicitRiskLevel.Value > 1.0f))
+        {
+            throw new ArgumentOutOfRangeException(nameof(spec), "ExplicitRiskLevel must be finite and within [0.0, 1.0].");
+        }
+
+        return new HtnTaskNode(spec.TaskId, spec.LocalizationKey, spec, []);
+    }
+
+    public static HtnTaskNode CreateCompound(int taskId, string name, params HtnMethodSpec[] methods)
+    {
+        ArgumentNullException.ThrowIfNull(methods);
+        for (int i = 0; i < methods.Length; i++)
+        {
+            HtnMethodSpec m = methods[i];
+            if (m is null ||
+                m.SubtaskIds is null ||
+                !PolicyEvaluator.IsValidPermissionMask(m.RequiredPermissions) ||
+                !PolicyEvaluator.IsValidCapabilityMask(m.RequiredCapabilities) ||
+                !float.IsFinite(m.ExplicitRiskLevel) || m.ExplicitRiskLevel < 0.0f || m.ExplicitRiskLevel > 1.0f)
+            {
+                throw new ArgumentException($"Invalid HtnMethodSpec at index {i} on compound TaskId {taskId}.", nameof(methods));
+            }
+        }
+
+        return new HtnTaskNode(taskId, name, null, methods);
+    }
 }
 
 /// <summary>Immutable declarative HTN task graph indexed by dense integer TaskId for O(1) lookup.</summary>
@@ -633,7 +686,10 @@ public sealed class BoundedHtnDecomposer
         Span<ProposedCommand> outputBuffer,
         out int emittedCount,
         out int expandedNodes,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        AuthorityEpoch authorityEpoch = default,
+        float primaryMetricValue = 0.0f,
+        bool allowSpatialMutations = true)
     {
         emittedCount = 0;
         expandedNodes = 0;
@@ -643,17 +699,34 @@ public sealed class BoundedHtnDecomposer
             return HtnPlanOutcome.Cancelled;
         }
 
+        if (!EnumValidation.IsActiveDirectiveDomain(directive) || !float.IsFinite(utilityScore))
+        {
+            resumeCursor = HtnResumeCursor.None;
+            return HtnPlanOutcome.NoApplicableMethod;
+        }
+
+        AuthorityEpoch effectiveEpoch = authorityEpoch.IsValid ? authorityEpoch : AuthorityEpoch.Initial;
+
         int rootId = _network.GetRootTaskId(directive);
         if (rootId < 0 || !_network.TryGetNode(rootId, out HtnTaskNode rootNode))
         {
+            resumeCursor = HtnResumeCursor.None;
             return HtnPlanOutcome.NoApplicableMethod;
         }
 
         int startMethodIdx = 0;
         if (resumeCursor.IsActive &&
             resumeCursor.Domain == directive &&
+            (!resumeCursor.WorldId.IsValid || resumeCursor.WorldId == snapshot.Header.WorldId) &&
+            (!resumeCursor.MapId.IsValid || resumeCursor.MapId == snapshot.Header.MapId) &&
+            (!resumeCursor.AuthorityEpoch.IsValid || resumeCursor.AuthorityEpoch == effectiveEpoch) &&
             snapshot.Header.Generation.Value >= resumeCursor.SourceGeneration.Value &&
-            (snapshot.Header.GameTick - resumeCursor.CreatedAtTick) <= snapshot.Header.MaxMetricStalenessTicks)
+            snapshot.Header.Generation.Value <= resumeCursor.SourceGeneration.Value + 1UL &&
+            snapshot.Header.GameTick >= resumeCursor.CreatedAtTick &&
+            (snapshot.Header.GameTick - resumeCursor.CreatedAtTick) <= snapshot.Header.MaxMetricStalenessTicks &&
+            (!float.IsFinite(resumeCursor.SourcePrimaryMetric) || !float.IsFinite(primaryMetricValue)
+                ? false
+                : MathF.Abs(primaryMetricValue - resumeCursor.SourcePrimaryMetric) <= 1e-4f))
         {
             startMethodIdx = Math.Clamp(resumeCursor.NextRootMethodIndex, 0, rootNode.Methods.Length);
         }
@@ -678,12 +751,23 @@ public sealed class BoundedHtnDecomposer
 
             if (expandedNodes >= limits.MaxExpandedNodesPerSlice)
             {
-                resumeCursor = new HtnResumeCursor(directive, mIdx, snapshot.Header.Generation, snapshot.Header.GameTick);
+                resumeCursor = new HtnResumeCursor(
+                    directive,
+                    mIdx,
+                    snapshot.Header.WorldId,
+                    snapshot.Header.MapId,
+                    snapshot.Header.Generation,
+                    effectiveEpoch,
+                    snapshot.Header.GameTick,
+                    primaryMetricValue,
+                    allowSpatialMutations);
                 return HtnPlanOutcome.DeferredNodeLimitReached;
             }
 
+            int nodesBeforeMethod = expandedNodes;
             HtnMethodSpec method = rootNode.Methods[mIdx];
             int stagedCount = 0;
+            int skippedCoolingDownCount = 0;
             MethodEvalStatus status = TryExpandMethod(
                 method,
                 depth: 1,
@@ -695,50 +779,76 @@ public sealed class BoundedHtnDecomposer
                 backoffTable,
                 ref expandedNodes,
                 ref stagedCount,
+                ref skippedCoolingDownCount,
                 cancellationToken);
 
-            if (status == MethodEvalStatus.Success && stagedCount > 0)
+            if (status == MethodEvalStatus.Success)
             {
-                int toEmit = Math.Min(stagedCount, Math.Min(limits.MaxProposalsPerPlan, outputBuffer.Length));
-                CommandDeliverySemantics delivery = policy.Mode == AutonomyOperatingMode.Assisted
-                    ? CommandDeliverySemantics.AdvisorySuggestionOnly
-                    : CommandDeliverySemantics.ExecutableInObserverMode;
-                bool isExperimental = policy.Mode == AutonomyOperatingMode.Experimenter;
-
-                for (int i = 0; i < toEmit; i++)
+                if (stagedCount == 0 && skippedCoolingDownCount > 0)
                 {
-                    HtnPrimitiveSpec prim = _stagedPrimitives[i];
-                    nextCommandSequence = checked(nextCommandSequence + 1UL);
-                    var sig = new ActionSignatureKey(prim.CommandKind, (int)directive, (int)prim.WorkFocus);
-                    var precond = new CommandPrecondition(
-                        ExpectedWorldId: snapshot.Header.WorldId,
-                        ExpectedMapId: snapshot.Header.MapId,
-                        MinimumGeneration: snapshot.Header.Generation,
-                        MaximumGeneration: new SnapshotGeneration(snapshot.Header.Generation.Value + 4UL),
-                        IssuedAtTick: snapshot.Header.GameTick,
-                        ExpiresAtTick: snapshot.Header.GameTick + limits.ProposalValidityHorizonTicks,
-                        Guard: prim.ExecutionGuard);
-
-                    outputBuffer[i] = new ProposedCommand(
-                        Id: new CommandId(nextCommandSequence),
-                        Signature: sig,
-                        SourceDirective: directive,
-                        Kind: prim.CommandKind,
-                        WorkFocus: prim.WorkFocus,
-                        TargetQuantity: prim.DefaultQuantity,
-                        CostClass: prim.CostClass,
-                        DeliveryMode: delivery,
-                        RequiredPermissions: prim.RequiredPermissions,
-                        RequiredCapabilities: prim.RequiredCapabilities,
-                        IsIrreversibleEndgameAction: prim.IsIrreversibleEndgameAction,
-                        IsExperimentalSessionTagged: isExperimental,
-                        UtilityScore: utilityScore,
-                        LocalizationKey: prim.LocalizationKey,
-                        Precondition: precond);
+                    // Every primitive of the matching method was already proposed recently and is in deduplication cooldown
+                    return HtnPlanOutcome.BlockedByBackoff;
                 }
 
-                emittedCount = toEmit;
-                return HtnPlanOutcome.PlanFound;
+                if (stagedCount > 0)
+                {
+                    int toEmit = Math.Min(stagedCount, Math.Min(limits.MaxProposalsPerPlan, outputBuffer.Length));
+                    CommandDeliverySemantics delivery = policy.Mode == AutonomyOperatingMode.Assisted
+                        ? CommandDeliverySemantics.AdvisorySuggestionOnly
+                        : CommandDeliverySemantics.ExecutableInObserverMode;
+                    bool isExperimental = policy.Mode == AutonomyOperatingMode.Experimenter;
+                    float clampedUtility = Math.Clamp(utilityScore, 0.0f, 1.0f);
+
+                    for (int i = 0; i < toEmit; i++)
+                    {
+                        HtnPrimitiveSpec prim = _stagedPrimitives[i];
+                        if (!CommandPolicyRegistry.TryGetCanonicalSpec(prim.CommandKind, prim.WorkFocus, out CanonicalCommandSpec canonical))
+                        {
+                            return HtnPlanOutcome.BlockedByPermission;
+                        }
+
+                        PermissionCategory effectivePerms = prim.RequiredPermissions | canonical.RequiredPermissions;
+                        ColonyCapabilityFlags effectiveCaps = prim.RequiredCapabilities | canonical.RequiredCapabilities;
+                        bool effectiveEndgame = prim.IsIrreversibleEndgameAction || canonical.IsIrreversibleEndgameAction;
+                        MutationCostClass effectiveCost = (MutationCostClass)Math.Max((byte)prim.CostClass, (byte)canonical.MinimumCostClass);
+                        float effectiveRisk = Math.Max(prim.ExplicitRiskLevel ?? 0.0f, canonical.MinimumRiskLevel);
+
+                        nextCommandSequence = checked(nextCommandSequence + 1UL);
+                        var sig = new ActionSignatureKey(prim.CommandKind, (int)directive, (int)prim.WorkFocus);
+                        var precond = new CommandPrecondition(
+                            ExpectedWorldId: snapshot.Header.WorldId,
+                            ExpectedMapId: snapshot.Header.MapId,
+                            MinimumGeneration: snapshot.Header.Generation,
+                            MaximumGeneration: new SnapshotGeneration(snapshot.Header.Generation.Value + 4UL),
+                            ExpectedAuthorityEpoch: effectiveEpoch,
+                            ExpectedOperatingMode: policy.Mode,
+                            ExpectedPrimaryProfile: policy.PrimaryProfile,
+                            IssuedAtTick: snapshot.Header.GameTick,
+                            ExpiresAtTick: snapshot.Header.GameTick + limits.ProposalValidityHorizonTicks,
+                            Guard: prim.ExecutionGuard);
+
+                        outputBuffer[i] = new ProposedCommand(
+                            Id: new CommandId(nextCommandSequence),
+                            Signature: sig,
+                            SourceDirective: directive,
+                            Kind: prim.CommandKind,
+                            WorkFocus: prim.WorkFocus,
+                            TargetQuantity: prim.DefaultQuantity,
+                            CostClass: effectiveCost,
+                            DeliveryMode: delivery,
+                            RequiredPermissions: effectivePerms,
+                            RequiredCapabilities: effectiveCaps,
+                            IsIrreversibleEndgameAction: effectiveEndgame,
+                            ActionRiskLevel: effectiveRisk,
+                            IsExperimentalSessionTagged: isExperimental,
+                            UtilityScore: clampedUtility,
+                            LocalizationKey: prim.LocalizationKey,
+                            Precondition: precond);
+                    }
+
+                    emittedCount = toEmit;
+                    return HtnPlanOutcome.PlanFound;
+                }
             }
 
             switch (status)
@@ -746,8 +856,26 @@ public sealed class BoundedHtnDecomposer
                 case MethodEvalStatus.Cancelled:
                     return HtnPlanOutcome.Cancelled;
                 case MethodEvalStatus.NodeLimitReached:
-                    int resumeAt = (mIdx + 1 < rootNode.Methods.Length) ? (mIdx + 1) : mIdx;
-                    resumeCursor = new HtnResumeCursor(directive, resumeAt, snapshot.Header.Generation, snapshot.Header.GameTick);
+                    // If earlier methods consumed part of the slice budget (nodesBeforeMethod > 1), retry mIdx
+                    // with a full slice budget next time; if mIdx alone exhausted a fresh slice (nodesBeforeMethod == 1),
+                    // advance to mIdx + 1 (or stop if no further methods exist to prevent infinite livelock).
+                    int resumeAt = nodesBeforeMethod > 1
+                        ? mIdx
+                        : ((mIdx + 1 < rootNode.Methods.Length) ? (mIdx + 1) : -1);
+                    if (resumeAt >= 0)
+                    {
+                        resumeCursor = new HtnResumeCursor(
+                            directive,
+                            resumeAt,
+                            snapshot.Header.WorldId,
+                            snapshot.Header.MapId,
+                            snapshot.Header.Generation,
+                            effectiveEpoch,
+                            snapshot.Header.GameTick,
+                            primaryMetricValue,
+                            allowSpatialMutations);
+                    }
+
                     return HtnPlanOutcome.DeferredNodeLimitReached;
                 case MethodEvalStatus.BlockedPermission:
                     sawPermBlock = true;
@@ -819,6 +947,7 @@ public sealed class BoundedHtnDecomposer
         FailureBackoffTable backoffTable,
         ref int expandedNodes,
         ref int stagedCount,
+        ref int skippedCoolingDownCount,
         CancellationToken cancellationToken)
     {
         if (depth > limits.MaxDepth)
@@ -833,7 +962,8 @@ public sealed class BoundedHtnDecomposer
             directive,
             method.RequiredPermissions,
             method.RequiredCapabilities,
-            method.IsIrreversibleEndgameAction);
+            method.IsIrreversibleEndgameAction,
+            method.ExplicitRiskLevel);
 
         if (!methodGate.Allowed)
         {
@@ -851,17 +981,20 @@ public sealed class BoundedHtnDecomposer
         }
 
         int savedStaged = stagedCount;
+        int savedCoolingSkipped = skippedCoolingDownCount;
         for (int i = 0; i < method.SubtaskIds.Length; i++)
         {
             if (cancellationToken.IsCancellationRequested)
             {
                 stagedCount = savedStaged;
+                skippedCoolingDownCount = savedCoolingSkipped;
                 return MethodEvalStatus.Cancelled;
             }
 
             if (expandedNodes >= limits.MaxExpandedNodesPerSlice)
             {
                 stagedCount = savedStaged;
+                skippedCoolingDownCount = savedCoolingSkipped;
                 return MethodEvalStatus.NodeLimitReached;
             }
 
@@ -871,6 +1004,7 @@ public sealed class BoundedHtnDecomposer
             if (!_network.TryGetNode(subId, out HtnTaskNode child))
             {
                 stagedCount = savedStaged;
+                skippedCoolingDownCount = savedCoolingSkipped;
                 return MethodEvalStatus.FailedPrecondition;
             }
 
@@ -885,11 +1019,13 @@ public sealed class BoundedHtnDecomposer
                     directive,
                     in limits,
                     backoffTable,
-                    ref stagedCount);
+                    ref stagedCount,
+                    ref skippedCoolingDownCount);
 
                 if (primStatus != MethodEvalStatus.Success)
                 {
                     stagedCount = savedStaged;
+                    skippedCoolingDownCount = savedCoolingSkipped;
                     return primStatus;
                 }
             }
@@ -901,6 +1037,7 @@ public sealed class BoundedHtnDecomposer
                     if (_ancestryStack[a] == subId)
                     {
                         stagedCount = savedStaged;
+                        skippedCoolingDownCount = savedCoolingSkipped;
                         return MethodEvalStatus.CycleDetected;
                     }
                 }
@@ -908,6 +1045,7 @@ public sealed class BoundedHtnDecomposer
                 if (depth + 1 > limits.MaxDepth)
                 {
                     stagedCount = savedStaged;
+                    skippedCoolingDownCount = savedCoolingSkipped;
                     return MethodEvalStatus.DepthLimitExceeded;
                 }
 
@@ -926,6 +1064,7 @@ public sealed class BoundedHtnDecomposer
                         backoffTable,
                         ref expandedNodes,
                         ref stagedCount,
+                        ref skippedCoolingDownCount,
                         cancellationToken);
 
                     if (subResult is MethodEvalStatus.Success or MethodEvalStatus.Cancelled or MethodEvalStatus.NodeLimitReached)
@@ -937,6 +1076,7 @@ public sealed class BoundedHtnDecomposer
                 if (subResult != MethodEvalStatus.Success)
                 {
                     stagedCount = savedStaged;
+                    skippedCoolingDownCount = savedCoolingSkipped;
                     return subResult;
                 }
             }
@@ -954,21 +1094,34 @@ public sealed class BoundedHtnDecomposer
         DirectiveDomain directive,
         in HtnPlannerLimits limits,
         FailureBackoffTable backoffTable,
-        ref int stagedCount)
+        ref int stagedCount,
+        ref int skippedCoolingDownCount)
     {
         if (depth > limits.MaxDepth)
         {
             return MethodEvalStatus.DepthLimitExceeded;
         }
 
+        if (!CommandPolicyRegistry.TryGetCanonicalSpec(prim.CommandKind, prim.WorkFocus, out CanonicalCommandSpec canonical))
+        {
+            return MethodEvalStatus.BlockedPermission;
+        }
+
+        PermissionCategory effectivePerms = prim.RequiredPermissions | canonical.RequiredPermissions;
+        ColonyCapabilityFlags effectiveCaps = prim.RequiredCapabilities | canonical.RequiredCapabilities;
+        bool effectiveEndgame = prim.IsIrreversibleEndgameAction || canonical.IsIrreversibleEndgameAction;
+        MutationCostClass effectiveCost = (MutationCostClass)Math.Max((byte)prim.CostClass, (byte)canonical.MinimumCostClass);
+        float effectiveRisk = Math.Max(prim.ExplicitRiskLevel ?? 0.0f, canonical.MinimumRiskLevel);
+
         PolicyGateVerdict gate = PolicyEvaluator.EvaluateActionGate(
             in policy,
             in manualOverride,
             in snapshot,
             directive,
-            prim.RequiredPermissions,
-            prim.RequiredCapabilities,
-            prim.IsIrreversibleEndgameAction);
+            effectivePerms,
+            effectiveCaps,
+            effectiveEndgame,
+            effectiveRisk);
 
         if (!gate.Allowed)
         {
@@ -980,16 +1133,27 @@ public sealed class BoundedHtnDecomposer
             return MethodEvalStatus.BlockedPermission;
         }
 
-        var sig = new ActionSignatureKey(prim.CommandKind, (int)directive, (int)prim.WorkFocus);
-        if (prim.CostClass != MutationCostClass.ZeroMutationNoOp &&
-            backoffTable.IsBackedOffOrCoolingDown(sig, snapshot.Header.GameTick, out _))
-        {
-            return MethodEvalStatus.BlockedBackoff;
-        }
-
         if (prim.Precondition is not null && !prim.Precondition(in snapshot, in policy))
         {
             return MethodEvalStatus.FailedPrecondition;
+        }
+
+        var sig = new ActionSignatureKey(prim.CommandKind, (int)directive, (int)prim.WorkFocus);
+        if (effectiveCost != MutationCostClass.ZeroMutationNoOp)
+        {
+            // Genuine failure backoff aborts the method so fallback methods (e.g., MaterialGathering) can run
+            if (backoffTable.IsInFailureBackoff(sig, snapshot.Header.GameTick, out _))
+            {
+                return MethodEvalStatus.BlockedBackoff;
+            }
+
+            // Recent proposal deduplication cooldown skips re-emitting this subtask while still allowing
+            // previously deferred sibling subtasks in the same method to complete!
+            if (backoffTable.IsInProposalCooldown(sig, snapshot.Header.GameTick, out _))
+            {
+                skippedCoolingDownCount++;
+                return MethodEvalStatus.Success;
+            }
         }
 
         if (stagedCount < _stagedPrimitives.Length)

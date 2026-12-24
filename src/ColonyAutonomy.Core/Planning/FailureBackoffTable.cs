@@ -49,6 +49,32 @@ public sealed class FailureBackoffTable
         return currentTick < entry.NextRetryTick;
     }
 
+    public bool IsInFailureBackoff(ActionSignatureKey signature, long currentTick, out FailureBackoffEntry entry)
+    {
+        int idx = FindIndex(signature);
+        if (idx < 0)
+        {
+            entry = default;
+            return false;
+        }
+
+        entry = _entries[idx];
+        return entry.ConsecutiveFailures > 0 && currentTick < entry.NextRetryTick;
+    }
+
+    public bool IsInProposalCooldown(ActionSignatureKey signature, long currentTick, out FailureBackoffEntry entry)
+    {
+        int idx = FindIndex(signature);
+        if (idx < 0)
+        {
+            entry = default;
+            return false;
+        }
+
+        entry = _entries[idx];
+        return entry.ConsecutiveFailures == 0 && currentTick < entry.NextRetryTick;
+    }
+
     public void RecordProposalCooldown(ActionSignatureKey signature, long currentTick, int cooldownTicks)
     {
         if (cooldownTicks <= 0)
@@ -88,6 +114,26 @@ public sealed class FailureBackoffTable
 
     public FailureBackoffEntry RecordFeedback(in ActionExecutionFeedback feedback, int successCooldownTicks = 250)
     {
+        if (!feedback.CommandId.IsValid)
+        {
+            throw new ArgumentOutOfRangeException(nameof(feedback), "Feedback CommandId must be non-zero.");
+        }
+
+        if (!EnumValidation.IsActionCommandKind(feedback.Signature.Kind))
+        {
+            throw new ArgumentOutOfRangeException(nameof(feedback), "Feedback Signature.Kind must be a defined action CommandKind.");
+        }
+
+        if (!CommandPolicyRegistry.IsDefinedFeedbackOutcome(feedback.Outcome))
+        {
+            throw new ArgumentOutOfRangeException(nameof(feedback), "Feedback Outcome is not a defined ActionFeedbackOutcome.");
+        }
+
+        if (feedback.ReportedAtTick < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(feedback), "Feedback ReportedAtTick must be >= 0.");
+        }
+
         int idx = FindIndex(feedback.Signature);
 
         if (feedback.Outcome == ActionFeedbackOutcome.Succeeded)

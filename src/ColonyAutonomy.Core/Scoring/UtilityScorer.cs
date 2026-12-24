@@ -29,7 +29,8 @@ public readonly record struct ResponseCurve(
 {
     public bool TryEvaluate(float rawInput, out float normalizedScore)
     {
-        if (!float.IsFinite(rawInput) || !float.IsFinite(MinInput) || !float.IsFinite(MaxInput) ||
+        if ((byte)Kind > (byte)ResponseCurveKind.PiecewiseThreshold ||
+            !float.IsFinite(rawInput) || !float.IsFinite(MinInput) || !float.IsFinite(MaxInput) ||
             !float.IsFinite(Parameter) || MaxInput <= MinInput)
         {
             normalizedScore = 0.0f;
@@ -64,7 +65,7 @@ public readonly record struct ResponseCurve(
     }
 }
 
-/// <summary>Declarative metadata, hysteresis deadband, commitment window, and tie-break rank for a directive.</summary>
+/// <summary>Declarative metadata, hysteresis deadband, commitment window, canonical risk floor, and tie-break rank for a directive.</summary>
 public readonly record struct DirectiveSpecification(
     DirectiveDomain Domain,
     int TieBreakPriorityRank,
@@ -75,6 +76,7 @@ public readonly record struct DirectiveSpecification(
     PermissionCategory RequiredPermissions,
     ColonyCapabilityFlags RequiredCapabilities,
     bool IsIrreversibleEndgame,
+    float MinimumRiskLevel,
     string DirectiveLocalizationKey,
     string DefaultReasonKey);
 
@@ -122,6 +124,7 @@ public sealed class UtilityScorer
             RequiredPermissions: PermissionCategory.None,
             RequiredCapabilities: ColonyCapabilityFlags.MedicalTending,
             IsIrreversibleEndgame: false,
+            MinimumRiskLevel: 0.05f,
             DirectiveLocalizationKey: "CA.Directive.MedicalCare",
             DefaultReasonKey: "CA.Explain.Reason.MedicalNeed"),
         new(
@@ -134,6 +137,7 @@ public sealed class UtilityScorer
             RequiredPermissions: PermissionCategory.None,
             RequiredCapabilities: ColonyCapabilityFlags.BasicDefense,
             IsIrreversibleEndgame: false,
+            MinimumRiskLevel: 0.05f,
             DirectiveLocalizationKey: "CA.Directive.BasicSafetyAndDefense",
             DefaultReasonKey: "CA.Explain.Reason.SafetyOrThreat"),
         new(
@@ -146,6 +150,7 @@ public sealed class UtilityScorer
             RequiredPermissions: PermissionCategory.None,
             RequiredCapabilities: ColonyCapabilityFlags.WorkPriorities,
             IsIrreversibleEndgame: false,
+            MinimumRiskLevel: 0.05f,
             DirectiveLocalizationKey: "CA.Directive.FoodSecurity",
             DefaultReasonKey: "CA.Explain.Reason.LowNutritionReserve"),
         new(
@@ -158,6 +163,7 @@ public sealed class UtilityScorer
             RequiredPermissions: PermissionCategory.None,
             RequiredCapabilities: ColonyCapabilityFlags.WorkPriorities,
             IsIrreversibleEndgame: false,
+            MinimumRiskLevel: 0.05f,
             DirectiveLocalizationKey: "CA.Directive.ShelterAndBeds",
             DefaultReasonKey: "CA.Explain.Reason.BedOrShelterDeficit"),
         new(
@@ -170,6 +176,7 @@ public sealed class UtilityScorer
             RequiredPermissions: PermissionCategory.OffensiveOperations | PermissionCategory.Expeditions,
             RequiredCapabilities: ColonyCapabilityFlags.Expeditions,
             IsIrreversibleEndgame: false,
+            MinimumRiskLevel: 0.55f,
             DirectiveLocalizationKey: "CA.Directive.OffensiveOperations",
             DefaultReasonKey: "CA.Explain.Reason.OffensiveReadinessSurplus"),
         new(
@@ -182,6 +189,7 @@ public sealed class UtilityScorer
             RequiredPermissions: PermissionCategory.IrreversibleEndgameEvents,
             RequiredCapabilities: ColonyCapabilityFlags.EndgameTriggers,
             IsIrreversibleEndgame: true,
+            MinimumRiskLevel: 0.75f,
             DirectiveLocalizationKey: "CA.Directive.EndgameActivation",
             DefaultReasonKey: "CA.Explain.Reason.EndgameReady"),
         new(
@@ -194,6 +202,7 @@ public sealed class UtilityScorer
             RequiredPermissions: PermissionCategory.None,
             RequiredCapabilities: ColonyCapabilityFlags.None,
             IsIrreversibleEndgame: false,
+            MinimumRiskLevel: 0.00f,
             DirectiveLocalizationKey: "CA.Directive.IdleAndRecovery",
             DefaultReasonKey: "CA.Explain.Reason.ColonyStableHoldSteady"),
     ];
@@ -238,22 +247,34 @@ public sealed class UtilityScorer
         policyContradictionDetected = false;
         staleOrUnknownMetricEncountered = false;
 
-        // Verify primary profile DLC prerequisite up front
-        bool primaryMissingDlc = false;
-        if (StrategicProfileCatalog.TryGetMetadata(policy.PrimaryProfile, out StrategicProfileMetadata? meta) &&
-            meta.RequiredDlcFlag != ColonyCapabilityFlags.None &&
-            !snapshot.HasCapabilities(meta.RequiredDlcFlag))
+        ProfileAvailabilityStatus primaryAvailability = StrategicProfileCatalog.EvaluateAvailability(policy.PrimaryProfile, snapshot.Capabilities);
+        bool primaryMissingDlc = primaryAvailability == ProfileAvailabilityStatus.MissingRequiredDlc;
+        bool primaryUnimplemented = primaryAvailability == ProfileAvailabilityStatus.UnimplementedPlaceholder ||
+                                    (!StrategicProfileCatalog.IsOperationalInCore(policy.PrimaryProfile) && !policy.PrimaryProfile.IsNone);
+        if (primaryMissingDlc || primaryUnimplemented)
         {
-            primaryMissingDlc = true;
             policyContradictionDetected = true;
         }
 
         for (int i = 0; i < Specifications.Length; i++)
         {
             ref readonly DirectiveSpecification spec = ref Specifications[i];
+            bool unimplementedBlocked = false;
+            bool missingDlcBlocked = false;
+
             float weight = customWeightProvider is not null
                 ? customWeightProvider.GetDomainWeight(spec.Domain, in policy, in snapshot)
-                : StrategicProfileCatalog.EvaluateBlendedWeight(spec.Domain, in policy, out _, out _);
+                : StrategicProfileCatalog.EvaluateBlendedWeight(
+                    spec.Domain,
+                    in policy,
+                    snapshot.Capabilities,
+                    out unimplementedBlocked,
+                    out missingDlcBlocked);
+
+            if (unimplementedBlocked || missingDlcBlocked)
+            {
+                policyContradictionDetected = true;
+            }
 
             if (!float.IsFinite(weight) || weight < 0.0f)
             {
@@ -281,7 +302,8 @@ public sealed class UtilityScorer
                 spec.Domain,
                 spec.RequiredPermissions,
                 spec.RequiredCapabilities,
-                spec.IsIrreversibleEndgame);
+                spec.IsIrreversibleEndgame,
+                spec.MinimumRiskLevel);
 
             if (primaryMissingDlc && spec.Domain != DirectiveDomain.IdleAndRecovery)
             {
@@ -289,6 +311,15 @@ public sealed class UtilityScorer
                     false,
                     gate.AdvisoryOnly,
                     gate.Constraints | PolicyConstraintFlags.MissingRuntimeCapability);
+            }
+
+            if ((primaryUnimplemented || unimplementedBlocked) && spec.Domain != DirectiveDomain.IdleAndRecovery)
+            {
+                reasonKey = "CA.Explain.Reason.ProfileUnimplementedInCore";
+                gate = new PolicyGateVerdict(
+                    false,
+                    gate.AdvisoryOnly,
+                    gate.Constraints | PolicyConstraintFlags.UnimplementedProfileUnavailable);
             }
 
             bool blockedByPerm = (gate.Constraints & PermissionCategoryToConstraintFlag(gate.Constraints)) != 0;
@@ -367,6 +398,38 @@ public sealed class UtilityScorer
         else
         {
             winner = destination[winnerIdx];
+        }
+
+        if (winner.Domain == DirectiveDomain.IdleAndRecovery)
+        {
+            PolicyConstraintFlags profileConstraints = PolicyConstraintFlags.None;
+            if (primaryUnimplemented)
+            {
+                profileConstraints |= PolicyConstraintFlags.UnimplementedProfileUnavailable;
+            }
+
+            if (primaryMissingDlc)
+            {
+                profileConstraints |= PolicyConstraintFlags.MissingRuntimeCapability;
+            }
+
+            for (int i = 0; i < Specifications.Length - 1; i++)
+            {
+                profileConstraints |= destination[i].Constraints &
+                    (PolicyConstraintFlags.UnimplementedProfileUnavailable | PolicyConstraintFlags.MissingRuntimeCapability);
+            }
+
+            if (profileConstraints != PolicyConstraintFlags.None)
+            {
+                string fallbackReason = (profileConstraints & PolicyConstraintFlags.UnimplementedProfileUnavailable) != 0
+                    ? "CA.Explain.Reason.ProfileUnimplementedInCore"
+                    : winner.ReasonLocalizationKey;
+                winner = winner with
+                {
+                    Constraints = winner.Constraints | profileConstraints,
+                    ReasonLocalizationKey = fallbackReason,
+                };
+            }
         }
 
         // Identify highest-scoring non-winning candidate (including blocked high-desire directives for explainability!)

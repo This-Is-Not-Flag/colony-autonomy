@@ -88,7 +88,8 @@ public interface IGameWorldReader
 
 /// <summary>
 /// Abstract execution boundary contract to be implemented by <c>ColonyAutonomy.Game</c> in CA-005
-/// strictly on the main RimWorld simulation thread after re-verifying <see cref="CommandPrecondition"/>.
+/// strictly on the main RimWorld simulation thread after re-verifying <see cref="CommandPrecondition"/>
+/// and single-consumption authority via <see cref="Engine.ColonyPlannerEngine.TryConsumeProposalForExecution"/>.
 /// </summary>
 public interface IGameCommandExecutor
 {
@@ -96,7 +97,8 @@ public interface IGameCommandExecutor
         in ProposedCommand proposal,
         in ColonyStateSnapshot liveSnapshot,
         in ColonyPolicyConfig livePolicy,
-        in ManualOverrideState liveOverride);
+        in ManualOverrideState liveOverride,
+        AuthorityEpoch liveAuthorityEpoch = default);
 }
 
 /// <summary>

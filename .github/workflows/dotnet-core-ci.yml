@@ -53,6 +53,12 @@ jobs:
       - name: Restore ColonyAutonomy.Core solution in locked mode
         run: dotnet restore src/ColonyAutonomy.Core/ColonyAutonomy.Core.sln --locked-mode
 
+      - name: Build ColonyAutonomy.Core solution (Debug, warnings as errors)
+        run: dotnet build src/ColonyAutonomy.Core/ColonyAutonomy.Core.sln -c Debug --no-restore
+
+      - name: Execute ColonyAutonomy.Core xUnit regression suite (Debug)
+        run: dotnet test src/ColonyAutonomy.Core/ColonyAutonomy.Core.sln -c Debug --no-build --verbosity normal
+
       - name: Build ColonyAutonomy.Core solution (Release, warnings as errors)
         run: dotnet build src/ColonyAutonomy.Core/ColonyAutonomy.Core.sln -c Release --no-restore
 

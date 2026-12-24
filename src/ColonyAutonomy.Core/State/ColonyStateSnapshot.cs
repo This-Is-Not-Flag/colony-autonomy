@@ -42,6 +42,22 @@ public enum ColonyCapabilityFlags : ulong
         MedicalTending |
         BasicDefense |
         MaterialGathering,
+
+    AllKnownCapabilities =
+        BaseSurvivalDefault |
+        ResearchSelection |
+        Trading |
+        Diplomacy |
+        Expeditions |
+        Relocation |
+        GeneticModification |
+        IdeologyActions |
+        EndgameTriggers |
+        DlcRoyalty |
+        DlcIdeology |
+        DlcBiotech |
+        DlcAnomaly |
+        DlcOdyssey,
 }
 
 public readonly record struct SnapshotHeader(
@@ -95,14 +111,20 @@ public readonly record struct ColonyStateSnapshot(
     MedicalAndSafetyMetrics Safety,
     int LastCursorEntitiesScanned)
 {
+    public bool HasValidCapabilityMask =>
+        (Capabilities & ~ColonyCapabilityFlags.AllKnownCapabilities) == 0UL;
+
     public bool HasValidIdentity =>
         Header.WorldId.IsValid &&
         Header.MapId.IsValid &&
         Header.Generation.IsValid &&
         Header.GameTick >= 0 &&
-        Header.MaxMetricStalenessTicks >= 0;
+        Header.MaxMetricStalenessTicks >= 0 &&
+        HasValidCapabilityMask;
 
     public bool HasCapabilities(ColonyCapabilityFlags required) =>
+        HasValidCapabilityMask &&
+        (required & ~ColonyCapabilityFlags.AllKnownCapabilities) == 0UL &&
         (Capabilities & required) == required;
 }
 
@@ -122,6 +144,8 @@ public readonly record struct PawnObservationSample(
 /// <summary>
 /// Bounded cursor-based incremental snapshot builder verifying that large populations (50..200 pawns)
 /// can be observed in fixed-size slices (<c>MaxEntitiesScannedPerSlice</c>) without full-colony per-tick scans.
+/// Full-roster cycle refresh work scales linearly with population (<c>ceil(N / maxEntitiesPerSlice)</c> slices),
+/// while individual slice work is strictly bounded by <c>maxEntitiesPerSlice</c>.
 /// </summary>
 public sealed class IncrementalColonistObserver
 {
@@ -136,6 +160,7 @@ public sealed class IncrementalColonistObserver
     private int _accFighters;
     private float _accMoodSum;
     private int _cycleTotalScanned;
+    private long _totalEntitiesScanned;
 
     private bool _hasCompletedCycle;
     private PopulationMetrics _latestPopulation;
@@ -144,6 +169,22 @@ public sealed class IncrementalColonistObserver
 
     public int CurrentCursorIndex => _cursorIndex;
     public bool HasCompletedAtLeastOneCycle => _hasCompletedCycle;
+    public long TotalEntitiesScanned => _totalEntitiesScanned;
+
+    public static int ComputeSlicesForFullCycle(int populationCount, int maxEntitiesPerSlice)
+    {
+        if (populationCount < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(populationCount));
+        }
+
+        if (maxEntitiesPerSlice <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxEntitiesPerSlice));
+        }
+
+        return populationCount == 0 ? 1 : ((populationCount + maxEntitiesPerSlice - 1) / maxEntitiesPerSlice);
+    }
 
     public int ScanSlice(
         ReadOnlySpan<PawnObservationSample> roster,
@@ -233,6 +274,7 @@ public sealed class IncrementalColonistObserver
 
         _cursorIndex = end;
         _cycleTotalScanned += toScan;
+        _totalEntitiesScanned += toScan;
 
         if (_cursorIndex >= roster.Length)
         {
@@ -280,6 +322,7 @@ public sealed class IncrementalColonistObserver
     public void Reset()
     {
         ResetAccumulators();
+        _totalEntitiesScanned = 0;
         _hasCompletedCycle = false;
         _latestPopulation = default;
         _latestBleeding = 0;

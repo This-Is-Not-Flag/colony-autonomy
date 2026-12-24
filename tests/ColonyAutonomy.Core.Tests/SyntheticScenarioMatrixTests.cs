@@ -19,6 +19,7 @@ public sealed class SyntheticScenarioMatrixTests
     private sealed class FakeCleanRoomAdapter : IGameWorldReader, IGameCommandExecutor
     {
         private ColonyStateSnapshot _liveSnapshot;
+        private readonly HashSet<ulong> _consumedSequences = [];
         public List<ProposedCommand> ExecutedCommands { get; } = [];
         public List<ProposedCommand> AdvisoryCommands { get; } = [];
 
@@ -39,7 +40,8 @@ public sealed class SyntheticScenarioMatrixTests
             in ProposedCommand proposal,
             in ColonyStateSnapshot liveSnapshot,
             in ColonyPolicyConfig livePolicy,
-            in ManualOverrideState liveOverride)
+            in ManualOverrideState liveOverride,
+            AuthorityEpoch liveAuthorityEpoch = default)
         {
             if (proposal.DeliveryMode == CommandDeliverySemantics.AdvisorySuggestionOnly)
             {
@@ -51,11 +53,21 @@ public sealed class SyntheticScenarioMatrixTests
                     liveSnapshot.Header.GameTick);
             }
 
+            if (_consumedSequences.Contains(proposal.Id.Sequence))
+            {
+                return new ActionExecutionFeedback(
+                    proposal.Id,
+                    proposal.Signature,
+                    ActionFeedbackOutcome.FailedStalePrecondition,
+                    liveSnapshot.Header.GameTick);
+            }
+
             PreconditionValidationStatus check = proposal.Precondition.ValidateAtExecutionBoundary(
                 in proposal,
                 in liveSnapshot,
                 in livePolicy,
-                in liveOverride);
+                in liveOverride,
+                liveAuthorityEpoch);
 
             if (check != PreconditionValidationStatus.ValidForExecution)
             {
@@ -66,6 +78,7 @@ public sealed class SyntheticScenarioMatrixTests
                     liveSnapshot.Header.GameTick);
             }
 
+            _consumedSequences.Add(proposal.Id.Sequence);
             ExecutedCommands.Add(proposal);
             return new ActionExecutionFeedback(
                 proposal.Id,
@@ -95,6 +108,7 @@ public sealed class SyntheticScenarioMatrixTests
         var engine = new ColonyPlannerEngine(
             initialPolicy: ColonyPolicyConfig.CreateConservativeObserverDefaults(),
             schedule: schedule,
+            budget: PlannerBudgetConfig.CreateDeterministicDefault(),
             customWeightProvider: new CustomShelterBoostWeightProvider());
 
         ColonyStateSnapshot captured = adapter.CaptureSnapshotSlice(maxEntitiesToScan: 16);
@@ -105,7 +119,12 @@ public sealed class SyntheticScenarioMatrixTests
 
         foreach (ProposedCommand cmd in engine.LastStepProposals)
         {
-            ActionExecutionFeedback fb = adapter.ValidateAndExecuteOnMainThread(in cmd, in captured, engine.Policy, engine.ManualOverride);
+            ActionExecutionFeedback fb = adapter.ValidateAndExecuteOnMainThread(
+                in cmd,
+                in captured,
+                engine.Policy,
+                engine.ManualOverride,
+                engine.CurrentAuthorityEpoch);
             Assert.Equal(ActionFeedbackOutcome.Succeeded, fb.Outcome);
             engine.RecordCommandFeedback(in fb);
         }
@@ -115,7 +134,12 @@ public sealed class SyntheticScenarioMatrixTests
         // If the live world moved to another map before execution, ValidateAndExecuteOnMainThread rejects stale proposal fail-closed
         ProposedCommand staleProposal = adapter.ExecutedCommands[0];
         ColonyStateSnapshot movedMap = captured with { Header = captured.Header with { MapId = new MapId(2) } };
-        ActionExecutionFeedback rejected = adapter.ValidateAndExecuteOnMainThread(in staleProposal, in movedMap, engine.Policy, engine.ManualOverride);
+        ActionExecutionFeedback rejected = adapter.ValidateAndExecuteOnMainThread(
+            in staleProposal,
+            in movedMap,
+            engine.Policy,
+            engine.ManualOverride,
+            engine.CurrentAuthorityEpoch);
         Assert.Equal(ActionFeedbackOutcome.FailedStalePrecondition, rejected.Outcome);
     }
 
@@ -123,7 +147,10 @@ public sealed class SyntheticScenarioMatrixTests
     public void ConflictingPriorities_BleedingInjuryPreemptsFoodShortageAndShelterDeficit()
     {
         var schedule = new PlannerScheduleConfig(60, 1, 0, 1, 0, 15_000, 0);
-        var engine = new ColonyPlannerEngine(schedule: schedule);
+        var engine = new ColonyPlannerEngine(
+            initialPolicy: ColonyPolicyConfig.CreateConservativeObserverDefaults(),
+            schedule: schedule,
+            budget: PlannerBudgetConfig.CreateDeterministicDefault());
 
         // Simultaneous crisis: food low (3.5 days), bed deficit (4/10 beds), AND 2 bleeding colonists!
         ColonyStateSnapshot snap = SyntheticScenarioHarness.CreateSnapshot(
@@ -142,7 +169,10 @@ public sealed class SyntheticScenarioMatrixTests
     public void DisabledRuntimeCapabilities_BlockUnsupportedDirectivesAndEventsCleanly()
     {
         var schedule = new PlannerScheduleConfig(60, 1, 0, 1, 0, 15_000, 0);
-        var engine = new ColonyPlannerEngine(schedule: schedule);
+        var engine = new ColonyPlannerEngine(
+            initialPolicy: ColonyPolicyConfig.CreateConservativeObserverDefaults(),
+            schedule: schedule,
+            budget: PlannerBudgetConfig.CreateDeterministicDefault());
 
         // MedicalTending and WorkPriorities are BOTH disabled on this runtime adapter
         ColonyStateSnapshot noMedicalCap = SyntheticScenarioHarness.CreateSnapshot(
@@ -209,7 +239,10 @@ public sealed class SyntheticScenarioMatrixTests
             T2StaggerOffsetTicks: 0,
             T3AnalyticsIntervalTicks: 15_000,
             T3StaggerOffsetTicks: 0);
-        var engine = new ColonyPlannerEngine(schedule: schedule);
+        var engine = new ColonyPlannerEngine(
+            initialPolicy: ColonyPolicyConfig.CreateConservativeObserverDefaults(),
+            schedule: schedule,
+            budget: PlannerBudgetConfig.CreateDeterministicDefault());
         var world = new WorldId(1);
         var map = new MapId(1);
 
@@ -235,7 +268,10 @@ public sealed class SyntheticScenarioMatrixTests
     public void DecisionAndMilestoneRingBuffers_StayStrictlyBoundedUnderHeavyChurn()
     {
         var schedule = new PlannerScheduleConfig(60, 1, 0, 1, 0, 15_000, 0);
-        var engine = new ColonyPlannerEngine(schedule: schedule);
+        var engine = new ColonyPlannerEngine(
+            initialPolicy: ColonyPolicyConfig.CreateConservativeObserverDefaults(),
+            schedule: schedule,
+            budget: PlannerBudgetConfig.CreateDeterministicDefault());
         Assert.Equal(256, engine.DecisionLedger.Capacity);
         Assert.Equal(128, engine.MilestoneLedger.Capacity);
         var world = new WorldId(1);
@@ -272,7 +308,10 @@ public sealed class SyntheticScenarioMatrixTests
     public void BindNewWorldOrMap_ClearsStaleCommitmentsQueuesAndBackoffsForCleanMapTransition()
     {
         var schedule = new PlannerScheduleConfig(60, 1, 0, 1, 0, 15_000, 0);
-        var engine = new ColonyPlannerEngine(schedule: schedule);
+        var engine = new ColonyPlannerEngine(
+            initialPolicy: ColonyPolicyConfig.CreateConservativeObserverDefaults(),
+            schedule: schedule,
+            budget: PlannerBudgetConfig.CreateDeterministicDefault());
 
         ColonyStateSnapshot map1Snap = SyntheticScenarioHarness.CreateSnapshot(
             new WorldId(1), new MapId(1), new SnapshotGeneration(5), gameTick: 100,

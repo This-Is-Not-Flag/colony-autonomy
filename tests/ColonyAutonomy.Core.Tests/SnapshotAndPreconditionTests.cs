@@ -50,7 +50,10 @@ public sealed class SnapshotAndPreconditionTests
     public void Planner_UnknownOrStaleCriticalMetrics_FailsClosedWithoutFalseStarvationPanic()
     {
         var schedule = new PlannerScheduleConfig(60, T1OperationalIntervalTicks: 1, 0, T2StrategicIntervalTicks: 1, 0, 15_000, 0);
-        var engine = new ColonyPlannerEngine(schedule: schedule);
+        var engine = new ColonyPlannerEngine(
+            initialPolicy: ColonyPolicyConfig.CreateConservativeObserverDefaults(),
+            schedule: schedule,
+            budget: PlannerBudgetConfig.CreateDeterministicDefault());
 
         // Default uninitialized ResourceMetrics / SafetyMetrics have MetricState.Unknown (NOT zero food!)
         var unknownSnap = new ColonyStateSnapshot(
@@ -72,7 +75,10 @@ public sealed class SnapshotAndPreconditionTests
     public void Planner_RejectsInvalidWorldMapMismatchAndRegressedSnapshotGenerations()
     {
         var schedule = new PlannerScheduleConfig(60, 1, 0, 10, 0, 1000, 0);
-        var engine = new ColonyPlannerEngine(schedule: schedule);
+        var engine = new ColonyPlannerEngine(
+            initialPolicy: ColonyPolicyConfig.CreateConservativeObserverDefaults(),
+            schedule: schedule,
+            budget: PlannerBudgetConfig.CreateDeterministicDefault());
 
         // 1. Invalid WorldId (0)
         ColonyStateSnapshot invalidWorld = SyntheticScenarioHarness.CreateSnapshot(
@@ -135,7 +141,10 @@ public sealed class SnapshotAndPreconditionTests
     {
         var schedule = new PlannerScheduleConfig(60, 1, 0, 1, 0, 1000, 0);
         var policy = ColonyPolicyConfig.CreateConservativeObserverDefaults();
-        var engine = new ColonyPlannerEngine(initialPolicy: policy, schedule: schedule);
+        var engine = new ColonyPlannerEngine(
+            initialPolicy: policy,
+            schedule: schedule,
+            budget: PlannerBudgetConfig.CreateDeterministicDefault());
 
         var world = new WorldId(7);
         var map = new MapId(3);

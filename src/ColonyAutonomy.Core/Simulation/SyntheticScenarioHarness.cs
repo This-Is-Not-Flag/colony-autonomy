@@ -285,10 +285,11 @@ public static class SyntheticScenarioHarness
                 digest = MixFnv1a(digest, (ulong)cmd.SourceDirective);
                 digest = MixFnv1a(digest, (ulong)cmd.WorkFocus);
 
-                // Apply bounded synthetic world feedback to close the loop deterministically
+                // Apply bounded synthetic world feedback after mandatory execution-boundary consumption check
                 ApplySyntheticWorldEffect(
                     engine,
                     in cmd,
+                    in snapshot,
                     tick,
                     roster,
                     ref nutritionDays,
@@ -336,6 +337,7 @@ public static class SyntheticScenarioHarness
     private static void ApplySyntheticWorldEffect(
         ColonyPlannerEngine engine,
         in ProposedCommand cmd,
+        in ColonyStateSnapshot snapshot,
         long tick,
         PawnObservationSample[] roster,
         ref float nutritionDays,
@@ -349,6 +351,17 @@ public static class SyntheticScenarioHarness
     {
         if (!cmd.IsExecutableMutation)
         {
+            return;
+        }
+
+        PreconditionValidationStatus validation = engine.TryConsumeProposalForExecution(in cmd, in snapshot);
+        if (validation != PreconditionValidationStatus.ValidForExecution)
+        {
+            engine.RecordCommandFeedback(new ActionExecutionFeedback(
+                cmd.Id,
+                cmd.Signature,
+                ActionFeedbackOutcome.FailedStalePrecondition,
+                tick));
             return;
         }
 

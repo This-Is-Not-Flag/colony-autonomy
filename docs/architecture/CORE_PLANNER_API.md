@@ -1,4 +1,4 @@
-# ColonyAutonomy.Core — Public Planner API & CA-005 Adapter Integration Contract (`CA-004`)
+# ColonyAutonomy.Core — Public Planner API & CA-005 Adapter Integration Contract (`CA-004` / `CA-004-R1`)
 
 - **Document Status**: Implemented & Verified on Remote Clean-Room `.NET 10` Host (`REMOTE_VERIFIED`; RimWorld 1.7 / Android Runtime Execution Remains `LOCAL_REQUIRED` for `CA-005`)
 - **Related Documents**: [`SYSTEM_ARCHITECTURE.md`](SYSTEM_ARCHITECTURE.md), [`ADR-0003`](../decisions/ADR-0003-runtime-and-mod-integration-boundary.md), [`ADR-0004`](../decisions/ADR-0004-lightweight-hybrid-ai-architecture.md), [`STRATEGIC_PROFILE_CATALOG.md`](../objectives/STRATEGIC_PROFILE_CATALOG.md), [`TERMINAL_OBJECTIVES.md`](../objectives/TERMINAL_OBJECTIVES.md), [`CA-004.md`](../reports/CA-004.md)
@@ -22,40 +22,42 @@
 
 | Namespace | Key Public Types | Responsibility |
 | :--- | :--- | :--- |
-| `ColonyAutonomy.Core.Primitives` | `WorldId`, `MapId`, `SnapshotGeneration`, `CommandId`, `ActionSignatureKey`, `ProfileId`, `ObjectiveId`, `DirectiveDomain`, `DirectiveDomainMask`, `ColonyCapabilityFlags` | Strongly typed stable identifiers, capability/DLC bitmasks, and canonical `CA-G01`..`CA-G26` / `CA-OBJ-*` identifiers. |
-| `ColonyAutonomy.Core.State` | `ObservedValue<T>`, `MetricState`, `ObservationIssue`, `SnapshotHeader`, `ColonyStateSnapshot`, `PopulationMetrics`, `ResourceMetrics`, `InfrastructureMetrics`, `SafetyMetrics`, `PawnObservationSample`, `IncrementalColonistObserver` | Immutable value-type colony snapshot with explicit `Unknown`/`Unavailable`/staleness semantics and `O(k)` cursor-bounded colonist scanning. |
-| `ColonyAutonomy.Core.Policy` | `AutonomyOperatingMode`, `PermissionCategory`, `RiskToleranceLevel`, `ColonyPolicyConfig`, `ManualOverrideState`, `PolicyConstraintFlags`, `PolicyGateVerdict`, `PolicyEvaluator` | Operating modes (`Classic`, `Assisted`, `Observer`, `Experimenter`), 9-category conservative permission gates, manual domain lockouts, and emergency stop controls. |
-| `ColonyAutonomy.Core.Profiles` | `StrategicProfileMetadata`, `StrategicProfileCatalog` | Preserves all 26 canonical `CA-G01`..`CA-G26` profile entries and metadata; provides concrete `CA-004` directive weight vectors for `CA-G01` (`Survival`) and illustrative `CA-G06` (`Military Power`), plus bounded secondary-profile blending (`0.0..0.45`). |
-| `ColonyAutonomy.Core.Scoring` | `CurveShape`, `ResponseCurve`, `DirectiveSpecification`, `ActiveDirectiveCommitment`, `ScoredDirectiveCandidate`, `UtilityScorer` | Finite normalized `[0.0, 1.0]` response curves, hysteresis enter/exit deadbands, minimum commitment windows, contradiction detection, and deterministic safety-rank tie-breaking. |
-| `ColonyAutonomy.Core.Planning` | `HtnPlannerLimits`, `HtnPrimitiveSpec`, `HtnMethodSpec`, `HtnTaskNode`, `HtnTaskNetwork`, `HtnResumeCursor`, `HtnPlanOutcome`, `BoundedHtnDecomposer`, `FailureBackoffEntry`, `FailureBackoffTable` | Bounded shallow HTN task decomposition (`MaxDepth <= 3`, `MaxExpandedNodesPerSlice <= 32` safe defaults), stack-ancestry cycle pruning, material-shortage fallbacks, cooperative cancellation, resumable root-method cursor, and `250 -> 1,000 -> 5,000 -> 30,000` tick exponential failure backoff. |
-| `ColonyAutonomy.Core.Commands` | `CommandKind`, `WorkFocusTarget`, `MutationCostClass`, `CommandDeliverySemantics`, `StateGuardKind`, `ExpectedStateGuard`, `PreconditionValidationStatus`, `CommandPrecondition`, `ProposedCommand`, `ActionFeedbackOutcome`, `ActionExecutionFeedback` | Typed, side-effect-free high-level command proposals and fail-closed execution-boundary preconditions (`ValidateAtExecutionBoundary`). |
-| `ColonyAutonomy.Core.Scheduling` | `CriticalEventKind`, `ColonyCrisisFlags`, `CriticalEvent`, `CriticalEventQueue`, `ScheduleTier`, `PlannerScheduleConfig`, `PlannerBudgetConfig` | Staggered `T0`–`T5` multi-frequency scheduling, bounded deduplicating `CriticalEventQueue` (`Capacity = 32` with sticky crisis overflow flags), and structural/monotonic-clock slice budgets. |
-| `ColonyAutonomy.Core.Diagnostics` | `BoundedRingBuffer<T>`, `DecisionOutcome`, `DecisionRecord`, `HistoricalMilestoneKind`, `HistoricalMilestoneRecord`, `DecisionExplanationFormatter` | Zero-allocation hot-path structured decision (`256`) and milestone (`128`) ring buffers with lazy human-readable formatting (`DecisionExplanationFormatter`). |
-| `ColonyAutonomy.Core.Persistence` | `PlannerPersistentStateDto` | Versioned (`SchemaVersion = 1`), game-save-independent JSON/DTO persistence contract for bounded planner state. |
+| `ColonyAutonomy.Core.Primitives` | `WorldId`, `MapId`, `SnapshotGeneration`, `CommandId`, `AuthorityEpoch`, `ActionSignatureKey`, `ProfileId`, `ObjectiveId`, `DirectiveDomain`, `WorkFocusTarget`, `CommandKind`, `EnumValidation` | Strongly typed stable identifiers, authority epochs, canonical `CA-G01`..`CA-G26` / `CA-OBJ-*` codes, and zero-allocation enum range checks. |
+| `ColonyAutonomy.Core.State` | `ObservedValue<T>`, `MetricState`, `ObservationIssue`, `ColonyCapabilityFlags`, `SnapshotHeader`, `ColonyStateSnapshot`, `PopulationMetrics`, `ResourceMetrics`, `InfrastructureMetrics`, `MedicalAndSafetyMetrics`, `PawnObservationSample`, `IncrementalColonistObserver` | Immutable value-type colony snapshot with explicit `Unknown`/`Unavailable`/staleness semantics, validated capability masks, and cursor-chunked colonist scanning (`MaxEntitiesScannedPerSlice`). |
+| `ColonyAutonomy.Core.Policy` | `AutonomyOperatingMode`, `PermissionCategory`, `DirectiveDomainMask`, `ColonyPolicyConfig`, `ManualOverrideState`, `PolicyConstraintFlags`, `PolicyGateVerdict`, `PolicyEvaluator` | Operating modes (`Classic` inactive default, `Assisted`, `Observer`, `Experimenter`), 9-category conservative permission gates, fail-closed enum/mask/risk/opt-in validation, manual domain lockouts, and emergency stop controls. |
+| `ColonyAutonomy.Core.Profiles` | `ProfileImplementationStatus`, `ProfileAvailabilityStatus`, `StrategicProfileMetadata`, `StrategicProfileWeights`, `StrategicProfileCatalog` | Preserves all 26 canonical `CA-G01`..`CA-G26` profile entries; provides operational weights ONLY for `CA-G01` (`Survival`) and illustrative `CA-G06` (`Military Power`), while explicitly marking and blocking the remaining 24 entries as `PlaceholderUnavailable` (`CA-006`/`CA-010`). |
+| `ColonyAutonomy.Core.Scoring` | `ResponseCurveKind`, `ResponseCurve`, `DirectiveSpecification`, `ActiveDirectiveCommitment`, `ScoredDirectiveCandidate`, `UtilityScorer` | Finite normalized `[0.0, 1.0]` response curves, hysteresis enter/exit deadbands, minimum commitment windows, canonical directive risk floors, contradiction detection, and deterministic safety-rank tie-breaking. |
+| `ColonyAutonomy.Core.Planning` | `HtnPlannerLimits`, `HtnPrimitiveSpec`, `HtnMethodSpec`, `HtnTaskNode`, `HtnTaskNetwork`, `HtnResumeCursor`, `HtnPlanOutcome`, `BoundedHtnDecomposer`, `FailureBackoffEntry`, `FailureBackoffTable` | Bounded shallow HTN task decomposition (`MaxDepth <= 3`, `MaxExpandedNodesPerSlice <= 32` safe defaults), stack-ancestry cycle pruning, canonical action floor enforcement, state-reconciled resumption cursor, cooldown-vs-failure sibling handling, and `250 -> 1,000 -> 5,000 -> 30,000` tick exponential failure backoff. |
+| `ColonyAutonomy.Core.Commands` | `MutationCostClass`, `CommandDeliverySemantics`, `StateGuardKind`, `ExpectedStateGuard`, `CanonicalCommandSpec`, `CommandPolicyRegistry`, `PreconditionValidationStatus`, `CommandPrecondition`, `ProposedCommand`, `ActionFeedbackOutcome`, `ActionExecutionFeedback` | Typed, side-effect-free high-level command proposals, canonical command-kind risk/permission floors (`CommandPolicyRegistry`), and fail-closed execution-boundary revalidation (`ValidateAtExecutionBoundary`). |
+| `ColonyAutonomy.Core.Scheduling` | `CriticalEventKind`, `ColonyCrisisFlags`, `CriticalEvent`, `CriticalEventQueue`, `ScheduleTier`, `PlannerScheduleConfig`, `PlannerBudgetConfig` | Staggered `T0`–`T5` multi-frequency scheduling, non-dropping `TryPeek` deduplicating `CriticalEventQueue` (`Capacity = 32` with sticky crisis overflow flags and T0 heartbeat rediscovery), and structural/monotonic-clock slice budgets. |
+| `ColonyAutonomy.Core.Diagnostics` | `BoundedRingBuffer<T>`, `DecisionOutcome`, `DecisionRecord`, `HistoricalMilestoneKind`, `HistoricalMilestoneRecord`, `DecisionExplanationFormatter` | Zero-allocation steady-state structured decision (`256`) and milestone (`128`) ring buffers with lazy human-readable formatting (`DecisionExplanationFormatter`). |
+| `ColonyAutonomy.Core.Persistence` | `PlannerPersistentStateDto` | Versioned (`SchemaVersion = 1`), game-save-independent DTO persistence contract preserving authority epoch, backoff entries, milestones, and pending `T0` critical events with fail-closed restore validation. |
 | `ColonyAutonomy.Core.Abstractions` | `IMonotonicClock`, `SystemStopwatchClock`, `DeterministicFakeClock`, `IGameWorldReader`, `IGameCommandExecutor`, `IStrategicDirectiveWeightProvider` | Injectable clock and clean-room ports separating `ColonyAutonomy.Core` from `ColonyAutonomy.Game` (`CA-005`) and future `CA-014` research directive sources. |
-| `ColonyAutonomy.Core.Engine` | `ColonyPlannerEngine`, `TickStepSummary`, `SocialAnalyticsSummary` | Top-level deterministic single-tick coordinator (`StepTick`) with preallocated scratch buffers (`0 B/tick` steady-state managed heap allocation). |
-| `ColonyAutonomy.Core.Simulation` | `SyntheticWorkloadDescriptor`, `ScenarioRunMetrics`, `SyntheticScenarioHarness` | Deterministic synthetic scenario generator and replay verifier across `3 / 10 / 30 / 50 / 100 / 200`-pawn descriptors. |
+| `ColonyAutonomy.Core.Engine` | `ColonyPlannerEngine`, `TickStepSummary`, `SocialAnalyticsSummary` | Top-level single-tick coordinator (`StepTick`), authority-epoch lifecycle manager, and single-use execution consumption gate (`TryConsumeProposalForExecution`). |
+| `ColonyAutonomy.Core.Simulation` | `SyntheticWorkloadDescriptor`, `SyntheticRunOutcome`, `SyntheticScenarioHarness` | Deterministic synthetic scenario generator and replay verifier across `3 / 10 / 30 / 50 / 100 / 200`-pawn descriptors. |
 
 ---
 
 ## 3. Core Architectural Invariants
 
-### 3.1 Unknown vs. Zero Metric Semantics & Bounded Observation
-- Default `default(ObservedValue<T>)` has `State == MetricState.Unknown` (`IsKnown == false`). `ObservedValue.Known(float, long)` rejects `NaN` and `±Infinity` at construction, and `TryGetFresh(currentTick, maxStalenessTicks, out value, out issue)` rejects `Unknown`, `Unavailable`, `Stale`, `FutureTimestamp`, and `NonFinite` samples fail-closed.
-- If critical survival metrics (`NutritionDaysRemaining`, `LivingColonists`, safety counts) are `Unknown` or `Stale`, `ColonyPlannerEngine` emits **zero** executable mutations and records `DecisionOutcome.BlockedByStaleOrUnknownState` instead of treating missing data as `0.0` food and triggering false starvation actions.
-- `IncrementalColonistObserver` scans at most `maxEntitiesPerSlice` pawns per slice (default `16`) using a persistent cursor and withholds partial aggregates (`MetricState.Unknown`) until at least one complete roster pass finishes, keeping per-slice work `O(1)` with respect to total colony population (`3` to `200+` pawns).
+### 3.1 Inactive Default, Unknown-vs-Zero Semantics & Bounded Incremental Observation
+- **Safe Inactive Default**: Constructing `new ColonyPlannerEngine()` with no `initialPolicy` defaults to `AutonomyOperatingMode.Classic` (`ColonyPolicyConfig.CreateClassicDefaults()`). The planner emits zero proposals, rejects `EnqueueCriticalEvent`, and performs zero autonomous scoring until explicitly opted in by the observer (`Assisted`, `Observer`, or `Experimenter` with `ExplicitExperimenterOptIn = true`).
+- **Unknown vs. Zero**: `default(ObservedValue<T>)` has `State == MetricState.Unknown` (`IsKnown == false`). `ObservedValue.Known` and `TryGetFresh` reject `Unknown`, `Unavailable`, undefined `MetricState` casts, `Stale`, `FutureTimestamp`, and `NaN`/`±Infinity` fail-closed. Missing survival metrics emit zero executable mutations (`DecisionOutcome.BlockedByStaleOrUnknownState`) rather than simulating `0.0` food.
+- **Per-Slice Cap vs. Full-Cycle `O(N)` Observation Cost**: `IncrementalColonistObserver` scans at most `maxEntitiesPerSlice` pawns per slice (default `16`) and withholds partial aggregates until one full roster pass finishes. Per-slice observation work is bounded by `maxEntitiesPerSlice`, whereas **total observation work and refresh latency across a full population cycle scale linearly (`O(N)`, `ceil(N / 16)` slices)** up to `MaxMetricStalenessTicks`.
 
-### 3.2 Operating Modes, Conservative Permissions & Non-Bypassable Emergency Gates
-- **`Classic`**: Fast-exits immediately in `StepTick` with zero scoring, zero queued events, and zero proposals.
-- **`Assisted`**: Runs scoring and HTN decomposition but marks every emitted proposal `CommandDeliverySemantics.AdvisorySuggestionOnly` (`IsExecutableMutation == false`).
-- **`Observer`**: Emits `ExecutableInObserverMode` proposals strictly within active `PermissionCategory` grants and runtime `ColonyCapabilityFlags`. Conservative defaults (`ColonyPolicyConfig.CreateConservativeObserverDefaults()`) deny `Recruitment`, `Trade`, `Diplomacy`, `Expeditions`, `OffensiveOperations`, `GeneticModification`, `IdeologicalChanges`, `Relocation`, and `IrreversibleEndgameEvents`.
-- **`Experimenter`**: Identical legitimate-mechanics validation as `Observer` (zero resource spawning or instant-completion cheats) while tagging proposals and `DecisionRecord` entries with `IsExperimentalSessionTagged = true`.
-- **Hard Safety Invariant**: `T0` critical events (`EvacuationRequested`, `EndgameActivationRequested`, `HostileThreatDetected`, `LifeThreateningInjury`, `IndoorFireDetected`) pass through `PolicyEvaluator.EvaluateActionGate`. An emergency **never** overrides an explicit user permission denial, manual domain override, emergency stop, missing runtime capability, or the `IrreversibleEndgameHardGate`.
+### 3.2 Fail-Closed Policy Validation, Canonical Command Floors & Non-Bypassable Emergency Gates
+- **Fail-Closed Validation**: Both `ColonyPolicyConfig.ValidateAndClamp()` and direct `PolicyEvaluator.EvaluateActionGate(...)` calls reject undefined `AutonomyOperatingMode`, `DirectiveDomain`, `PermissionCategory`, `DirectiveDomainMask`, or `ColonyCapabilityFlags` values, uninitialized `ProfileId`/`ObjectiveId` structs, non-finite or out-of-range `RiskTolerance` (`[0.0, 1.0]`), non-finite or out-of-range `SecondaryProfileBlendWeight` (`[0.0, 0.5]`), non-finite or out-of-range `actionRiskLevel` (`[0.0, 1.0]`), and `Experimenter` mode without `ExplicitExperimenterOptIn = true`.
+- **Canonical Action Registry (`CommandPolicyRegistry`)**: Every `CommandKind` (+ `WorkFocusTarget`) has a non-downgradable `CanonicalCommandSpec` defining minimum required permissions, capabilities, cost class, irreversible-endgame status, and `MinimumRiskLevel` (e.g., `0.05..0.15` for baseline survival/defense commands, `0.55` for `LaunchOffensiveExpedition`, `0.65` for `RelocateColonyEvacuation`, `0.75` for `TriggerIrreversibleEndgame`). Both proposal generation and execution-boundary validation enforce canonical floors and reject tampered proposals with downgraded permissions or risk (`MalformedProposalOrPolicy`).
+- **Placeholder Strategic Profile Gating**: All 26 `CA-G01`..`CA-G26` identifiers are preserved, but only `CA-G01` (`Survival`, `OperationalCoreMvp`) and `CA-G06` (`Military Power`, `IllustrativeCoreMvp`) are operational in `CA-004`. Selecting any of the remaining 24 `PlaceholderUnavailable` profiles fails closed with `PolicyConstraintFlags.UnimplementedProfileUnavailable` and `DecisionOutcome.ContradictionFallback` (zero executable mutations, never silently impersonating `Survival`).
+- **Non-Bypassable Emergency Gates**: `T0` critical events always pass through `PolicyEvaluator.EvaluateActionGate` with their canonical permissions and risk levels; emergencies **never** override observer permission denials, manual domain overrides, emergency stop, missing capabilities, or `IrreversibleEndgameHardGate`.
 
-### 3.3 Deterministic Operation Budgets vs. Cooperative Wall-Clock Budgets
-- **Deterministic Operation Mode (`EnableWallClockDeferral = false`, default for replay and tests)**: Every slice is bounded exclusively by deterministic structural counters (`MaxEventsProcessedPerTick = 4`, `MaxEntitiesScannedPerSlice = 16`, `MaxHtnNodesPerSlice = 32`, `MaxLightweightMutationsPerTick = 2`, `MaxSpatialMutationsPerTick = 1`). Identical snapshot/event streams produce bit-identical `ProposedCommand` and `DecisionRecord` sequences regardless of host CPU speed.
-- **Cooperative Runtime Mode (`EnableWallClockDeferral = true`)**: Before executing non-critical `T1`..`T3` slices, `ColonyPlannerEngine` checks `IMonotonicClock` against `MaxTickSliceMicroseconds` (default `250 us`) and `MaxCumulativeFrameMicroseconds` across multiple ticks sharing the same `frameId` (default `750 us` at 3x simulation speed).
-- **Explicit Wall-Clock Limitation**: Because wall-clock readings depend on hardware speed and OS scheduling jitter, enabling `EnableWallClockDeferral = true` can shift *which tick* executes a deferred `T1`..`T3` slice (`DeferredByWallClock = true`), altering tick-exact replay alignment while preserving all safety preconditions. Furthermore, cooperative slicing **cannot** hard-preempt a synchronous RimWorld engine method once invoked on the main thread; spatial/reachability work is bounded structurally by capping `SpatialOrReachabilityQuery` proposals to `<= 1` on `T2` strategic ticks only (`0` on `T1` operational ticks).
+### 3.3 Authority Epochs, Immediate Invalidation, Non-Dropping Queues & Cooperative Budgets
+- **Immediate Invalidation & Authority Epochs**: `UpdatePolicy`, `SetManualOverride`, `EngageEmergencyStop`, `ClearEmergencyStopAndResume`, `BindNewWorldOrMap`, and `RestorePersistentState` immediately clear `LastStepProposals` and advance `CurrentAuthorityEpoch` (`AuthorityEpoch`). Any proposal captured before a stop, mode/profile change, override, rebind, or restore is permanently rejected (`StaleAuthorityEpoch`), even if the engine later resumes or reverts to the earlier policy.
+- **Manual Override Preservation Across Emergency Stop**: `EngageEmergencyStop` sets `IsEmergencyStopped = true` without overwriting `IsPausedByPlayer`, `OverriddenDomains`, or `OverrideExpiresAtTick`; `ClearEmergencyStopAndResume()` clears only `IsEmergencyStopped`, keeping active player pauses and per-domain lockouts intact.
+- **Lossless Bounded `T0` Queue & Sticky-Crisis Heartbeat Recovery**: `StepTick` inspects queued `T0` events via `CriticalEventQueue.TryPeek` and checks `CancellationToken`, cooperative wall-clock budgets, `MaxEventsProcessedPerTick`, and `MaxLightweightMutationsPerTick` *before* dequeuing so deferred urgent events remain queued for deterministic retry. If a burst exceeds the 32-slot queue, sticky `ColonyCrisisFlags` remain raised and the `T0` safety heartbeat (`60` ticks) actively rediscovers and re-queues still-active crises until fresh snapshot metrics confirm resolution.
+- **Cooperative Runtime Default vs. Deterministic Replay Mode**:
+  - `ColonyPlannerEngine` defaults `budget` to `PlannerBudgetConfig.CreateCooperativeRuntimeDefault()` (`EnableWallClockDeferral = true`, `250 us` tick slice / `750 us` cumulative `frameId` ceiling), checking `IMonotonicClock` between `T0` heartbeat, individual `T0` events, Utility scoring, HTN decomposition, and `T3` analytics.
+  - Deterministic replay harnesses and unit tests pass `PlannerBudgetConfig.CreateDeterministicDefault()` (`EnableWallClockDeferral = false`) so slice execution depends solely on structural operation counts. Cooperative clock checks cannot preempt a synchronous RimWorld API mid-call; spatial work is bounded structurally (`MaxSpatialMutationsPerTick = 1` on `T2` only).
 
 ---
 
@@ -70,12 +72,12 @@ using ColonyAutonomy.Core.Primitives;
 using ColonyAutonomy.Core.Simulation;
 using ColonyAutonomy.Core.State;
 
-// 1. Configure conservative Observer policy under CA-G01 (Survival)
+// 1. Engine starts inactive (Classic) until observer explicitly opts into Observer policy
+var planner = new ColonyPlannerEngine();
 ColonyPolicyConfig policy = ColonyPolicyConfig.CreateConservativeObserverDefaults(
     primaryProfile: ProfileId.Survival,
     terminalObjective: ObjectiveId.IndefiniteDevelopment);
-
-var planner = new ColonyPlannerEngine(initialPolicy: policy);
+planner.UpdatePolicy(in policy, currentTick: 0);
 
 // 2. Capture immutable main-thread snapshot (or synthetic snapshot in tests)
 ColonyStateSnapshot snapshot = SyntheticScenarioHarness.CreateSnapshot(
@@ -87,24 +89,23 @@ ColonyStateSnapshot snapshot = SyntheticScenarioHarness.CreateSnapshot(
     nutritionDays: 2.5f,
     enclosedBeds: 8);
 
-// 3. Step one simulation tick (zero steady-state heap allocations)
+// 3. Step one simulation tick (0 B/tick steady-state managed heap allocation)
 TickStepSummary summary = planner.StepTick(in snapshot, frameId: 100);
 
-// 4. Revalidate and dispatch proposals on the main game thread
-foreach (ref readonly ProposedCommand proposal in planner.LastStepProposals)
+// 4. Consume, revalidate, and dispatch proposals once on the main game thread
+ReadOnlySpan<ProposedCommand> proposals = planner.LastStepProposals;
+for (int i = 0; i < proposals.Length; i++)
 {
+    ProposedCommand proposal = proposals[i];
     if (!proposal.IsExecutableMutation)
     {
-        // Assisted mode advisory suggestion only — render in UI, do not mutate game state
+        // Assisted mode advisory suggestion only — render in UI, never mutate game state
         continue;
     }
 
-    PreconditionValidationStatus check = proposal.Precondition.ValidateAtExecutionBoundary(
-        in proposal,
-        in snapshot,
-        planner.Policy,
-        planner.ManualOverride);
-
+    // Atomically checks AuthorityEpoch, WorldId/MapId/Generation, canonical risk/permissions,
+    // state guard, AND marks proposal.Id consumed so duplicate/stale replay is impossible.
+    PreconditionValidationStatus check = planner.TryConsumeProposalForExecution(in proposal, in snapshot);
     if (check == PreconditionValidationStatus.ValidForExecution)
     {
         // Execute legitimate RimWorld action (godMode == false) in ColonyAutonomy.Game (CA-005)
@@ -125,23 +126,24 @@ if (planner.DecisionLedger.Count > 0)
 
 ---
 
-## 5. Mandatory `CA-005` Game Adapter Execution-Boundary Contract (`ColonyAutonomy.Game`)
+## 5. Mandatory `CA-005` Game Adapter Execution-Boundary & Idempotency Contract (`ColonyAutonomy.Game`)
 
-When implementing `IGameWorldReader` and `IGameCommandExecutor` in `ColonyAutonomy.Game` (`CA-005`), the game integration adapter **must** enforce all six rules below:
+When implementing `IGameWorldReader` and `IGameCommandExecutor` in `ColonyAutonomy.Game` (`CA-005`), the game integration adapter **must** enforce all seven rules below:
 
-1. **Single-Threaded Main-Thread Affinity**: Both `IGameWorldReader.CaptureSnapshotSlice` and `IGameCommandExecutor.ValidateAndExecuteOnMainThread` must execute exclusively on RimWorld's main simulation thread (`MapComponent.MapComponentTick` / `GameComponent.GameComponentTick`). Never read or mutate `Map`, `Pawn`, `Thing`, `ListerThings`, `Designator`, `ReservationManager`, or `ResearchManager` from background threads.
-2. **Mandatory Execution-Boundary Revalidation**: Before invoking any RimWorld API for a `ProposedCommand`, the adapter **must** call `proposal.Precondition.ValidateAtExecutionBoundary(in proposal, in liveSnapshot, in livePolicy, in liveOverride)` against the *current* tick's `WorldId`, `MapId`, `SnapshotGeneration`, `ColonyCapabilityFlags`, `ColonyPolicyConfig`, and `ManualOverrideState`. If it returns anything other than `PreconditionValidationStatus.ValidForExecution`, drop the proposal without mutating game state and report `ActionFeedbackOutcome.FailedStalePrecondition` (or `FailedPermissionDenied` / `FailedCapabilityUnavailable`).
-3. **Advisory Isolation (`Assisted` Mode)**: Proposals with `DeliveryMode == CommandDeliverySemantics.AdvisorySuggestionOnly` (`proposal.IsExecutableMutation == false`) must **never** be dispatched to mutating RimWorld APIs.
-4. **Legitimate Gameplay Mechanics Only (`DebugSettings.godMode == false`)**: Map `CommandKind` proposals exclusively onto legitimate player-equivalent designations, work priorities (`Pawn_WorkSettings.SetPriority`), bills (`BillStack`), zones (`Zone_Growing`), blueprints (`GenConstruct.PlaceBlueprintForBuild`), and drafting/area assignments. Never spawn items, complete construction/research instantaneously, or bypass prerequisites.
-5. **Failure Feedback Loop**: Report every rejected placement, missing material/skill prerequisite, or engine rejection back via `ColonyPlannerEngine.RecordCommandFeedback(...)` so `FailureBackoffTable` escalates `250 -> 1,000 -> 5,000 -> 30,000` tick backoff instead of retrying impossible actions.
-6. **World / Map Transition & Scribe Persistence**:
-   - Call `planner.BindNewWorldOrMap(worldId, mapId)` whenever the active colony map or loaded save changes so stale commitments, resume cursors, queued events, and cooldowns cannot leak across maps or saves.
-   - Persist `planner.ExportPersistentState()` (`PlannerPersistentStateDto`, `SchemaVersion = 1`) inside a `GameComponent.ExposeData()` block (or clean sidecar fields) so disabling/removing the mod leaves vanilla RimWorld saves intact.
+1. **Single-Threaded Main-Thread Affinity**: Both `IGameWorldReader.CaptureSnapshotSlice` and `IGameCommandExecutor.ValidateAndExecuteOnMainThread` must execute exclusively on RimWorld's main simulation thread (`MapComponent.MapComponentTick` / `GameComponent.GameComponentTick`).
+2. **Atomic Single-Consumption & Authority-Epoch Revalidation**: Before invoking any mutating RimWorld API for a `ProposedCommand`, the adapter **must** call `planner.TryConsumeProposalForExecution(in proposal, in liveSnapshot)` (which verifies `CommandPolicyRegistry` canonical floors, `CurrentAuthorityEpoch`, bound `WorldId`/`MapId`/`LastAcceptedGeneration`, `Policy`, `ManualOverride`, and `ExpectedStateGuard`, and atomically marks `proposal.Id` consumed). If the status is anything other than `PreconditionValidationStatus.ValidForExecution` (including `AlreadyConsumedOrSuperseded`, `StaleAuthorityEpoch`, `PolicyOrPermissionRevoked`, or `MalformedProposalOrPolicy`), drop the proposal without mutating game state.
+3. **Trusted Proposal Origin & No Field Downgrading**: Adapters must only consume `ProposedCommand` values emitted by the bound `ColonyPlannerEngine` instance in the current authority epoch and must never synthesize or downgrade `RequiredPermissions`, `RequiredCapabilities`, `IsIrreversibleEndgameAction`, or `ActionRiskLevel`.
+4. **Advisory Isolation (`Assisted` Mode)**: Proposals with `DeliveryMode == CommandDeliverySemantics.AdvisorySuggestionOnly` (`proposal.IsExecutableMutation == false`) must **never** be dispatched to mutating RimWorld APIs.
+5. **Legitimate Gameplay Mechanics Only (`DebugSettings.godMode == false`)**: Map `CommandKind` proposals exclusively onto legitimate player-equivalent designations, work priorities (`Pawn_WorkSettings.SetPriority`), bills (`BillStack`), zones (`Zone_Growing`), blueprints (`GenConstruct.PlaceBlueprintForBuild`), and drafting/area assignments.
+6. **Bound Feedback Identity Loop**: Report every execution outcome back via `planner.RecordCommandFeedback(new ActionExecutionFeedback(proposal.Id, proposal.Signature, outcome, currentTick))` using the exact `proposal.Id` and `proposal.Signature` emitted by the planner. `RecordCommandFeedback` rejects unknown future `CommandId`s and signature mismatches, marks the command consumed, and suppresses accidental same-tick duplicate feedback reports idempotently.
+7. **World / Map Transition & Scribe Persistence**:
+   - Call `planner.BindNewWorldOrMap(worldId, mapId)` whenever the active colony map or loaded save changes so prior epochs, commitments, resume cursors, queued events, and cooldowns are invalidated immediately.
+   - Persist `planner.ExportPersistentState()` (`PlannerPersistentStateDto`, `SchemaVersion = 1`) inside a `GameComponent.ExposeData()` block; calling `planner.RestorePersistentState(dto)` advances `CurrentAuthorityEpoch` so pre-load in-memory proposals cannot replay after load.
 
 ---
 
 ## 6. Extension Path for `CA-006`..`CA-014`
 
-- **`CA-006` (Goal Registry & Full Strategic Catalog)**: Populate data-driven directive weight vectors, terminal objective progress evaluators, and conflict-resolution rules for the remaining catalog entries (`CA-G02`..`CA-G05`, `CA-G07`..`CA-G26`) in `StrategicProfileCatalog` without duplicating `UtilityScorer` or `BoundedHtnDecomposer`.
-- **`CA-007`..`CA-010` (Expanded Colony Domains & DLC Strategies)**: Register additional `DirectiveDomain`, `CommandKind`, and declarative `HtnTaskNode` subtrees gated by `ColonyCapabilityFlags` (`DlcRoyalty`, `DlcIdeology`, `DlcBiotech`, `DlcAnomaly`, `DlcOdyssey`) while preserving `MaxDepth <= 3` and `MaxExpandedNodesPerSlice <= 32`.
-- **`CA-014` (Artificial Society Research)**: Inject experimental decentralized/emergent utility weights through `IStrategicDirectiveWeightProvider` without altering `PolicyEvaluator`, `CommandPrecondition`, or main-thread execution safety.
+- **`CA-006` (Goal Registry & Full Strategic Catalog)**: Implement declarative weight vectors, terminal objective progress evaluators, and conflict-resolution rules for the remaining base-game catalog entries (`CA-G02`..`CA-G05`, `CA-G07`..`CA-G10`) in `StrategicProfileCatalog`, transitioning them from `ProfileImplementationStatus.PlaceholderUnavailable` to operational status without duplicating `UtilityScorer` or `BoundedHtnDecomposer`.
+- **`CA-007`..`CA-010` (Expanded Colony Domains & DLC Strategies)**: Register additional `DirectiveDomain`, `CommandKind` (`CommandPolicyRegistry`), and declarative `HtnTaskNode` subtrees gated by `ColonyCapabilityFlags` (`DlcRoyalty`, `DlcIdeology`, `DlcBiotech`, `DlcAnomaly`, `DlcOdyssey`) while preserving `MaxDepth <= 3` and `MaxExpandedNodesPerSlice <= 32`.
+- **`CA-014` (Artificial Society Research)**: Inject experimental decentralized/emergent utility weights through `IStrategicDirectiveWeightProvider` without altering `PolicyEvaluator`, `CommandPolicyRegistry`, `CommandPrecondition`, or main-thread execution safety.

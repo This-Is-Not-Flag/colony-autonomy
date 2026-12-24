@@ -12,6 +12,13 @@ public enum ColonyCrisisFlags : uint
     MassCasualtyCrisis = 1U << 2,
     CriticalStarvationCrisis = 1U << 3,
     ExtremeTemperatureCrisis = 1U << 4,
+
+    AllKnownCrises =
+        ActiveRaidCrisis |
+        MassFireCrisis |
+        MassCasualtyCrisis |
+        CriticalStarvationCrisis |
+        ExtremeTemperatureCrisis,
 }
 
 public enum CriticalEventKind : byte
@@ -62,9 +69,13 @@ public sealed class CriticalEventQueue
         _buffer = new CriticalEvent[capacity];
     }
 
+    public static bool IsValidActiveEventKind(CriticalEventKind kind) =>
+        kind >= CriticalEventKind.HostileThreatDetected &&
+        kind <= CriticalEventKind.EndgameActivationRequested;
+
     public bool Enqueue(CriticalEventKind kind, int targetKey, float severityNormalized, long currentTick)
     {
-        if (kind == CriticalEventKind.None)
+        if (!IsValidActiveEventKind(kind) || currentTick < 0)
         {
             return false;
         }
@@ -107,6 +118,18 @@ public sealed class CriticalEventQueue
         return true;
     }
 
+    public bool TryPeek(out CriticalEvent item)
+    {
+        if (_count == 0)
+        {
+            item = default;
+            return false;
+        }
+
+        item = _buffer[_head];
+        return true;
+    }
+
     public bool TryDequeue(out CriticalEvent item)
     {
         if (_count == 0)
@@ -122,11 +145,55 @@ public sealed class CriticalEventQueue
         return true;
     }
 
-    public void ClearResolvedCrises(ColonyCrisisFlags maskToClear) =>
-        ActiveCrisisFlags &= ~maskToClear;
+    public int CopyPendingTo(Span<CriticalEvent> destination)
+    {
+        int toCopy = Math.Min(_count, destination.Length);
+        for (int i = 0; i < toCopy; i++)
+        {
+            destination[i] = _buffer[(_head + i) % _buffer.Length];
+        }
 
-    public void RestoreCrisisFlags(ColonyCrisisFlags flags) =>
+        return toCopy;
+    }
+
+    public void RestorePendingEvents(ReadOnlySpan<CriticalEvent> events)
+    {
+        Array.Clear(_buffer, 0, _buffer.Length);
+        _head = 0;
+        _count = 0;
+        for (int i = 0; i < events.Length; i++)
+        {
+            ref readonly CriticalEvent ev = ref events[i];
+            if (!IsValidActiveEventKind(ev.Kind) || ev.EnqueuedAtTick < 0)
+            {
+                throw new ArgumentException($"Invalid CriticalEvent during restore at index {i}.", nameof(events));
+            }
+
+            if (_count < _buffer.Length)
+            {
+                _buffer[_count++] = ev;
+            }
+            else
+            {
+                TotalOverflowCount++;
+            }
+
+            ActiveCrisisFlags |= MapKindToCrisisFlag(ev.Kind);
+        }
+    }
+
+    public void ClearResolvedCrises(ColonyCrisisFlags maskToClear) =>
+        ActiveCrisisFlags &= ~(maskToClear & ColonyCrisisFlags.AllKnownCrises);
+
+    public void RestoreCrisisFlags(ColonyCrisisFlags flags)
+    {
+        if ((flags & ~ColonyCrisisFlags.AllKnownCrises) != 0U)
+        {
+            throw new ArgumentOutOfRangeException(nameof(flags), "ActiveCrisisFlags contains undefined crisis flag bits.");
+        }
+
         ActiveCrisisFlags = flags;
+    }
 
     public void ClearAll()
     {
