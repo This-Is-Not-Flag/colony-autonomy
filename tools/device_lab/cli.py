@@ -5,15 +5,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 from pathlib import Path
-import sys
 from typing import Any
 
 from . import DEVICE_LAB_VERSION
 from .adb import SafeAdbClient
+from .apk_verify import resolve_pinned_sdk_tools
 from .builder import build_port17_test_apk, stage_smoke_test_mod
-from .integrity import verify_port17_checkout
+from .integrity import load_port17_lock, verify_port17_checkout
 from .models import (
     DEFAULT_MAX_RUN_TEMP_C,
     DEFAULT_MAX_START_TEMP_C,
@@ -31,6 +32,17 @@ from .runner import (
     run_benchmark_workflow,
     run_smoke_workflow,
 )
+
+
+def _finite_float_arg(raw: str) -> float:
+    """Parse a finite float CLI argument, rejecting NaN, Infinity, and -Infinity."""
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid numeric value {raw!r}") from exc
+    if not math.isfinite(val):
+        raise argparse.ArgumentTypeError(f"non-finite numeric value {raw!r} is prohibited")
+    return val
 
 
 def _emit(payload: dict[str, Any], as_json: bool) -> None:
@@ -91,8 +103,13 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_pre = sub.add_parser("preflight", parents=[common], help="Audit local workstation toolchains and RimWorld 1.7 prerequisites.")
-    p_pre.add_argument("--rimworld-dir", default=None, help="Path to legally owned RimWorld 1.7 directory.")
+    p_pre.add_argument("--rimworld-dir", default=None, help="Path to verified, legally acquired local RimWorld 1.7 directory.")
     p_pre.add_argument("--harmony-dll", default=None, help="Path to Workshop 1.7 0Harmony.dll.")
+    p_pre.add_argument(
+        "--attest-lawful-local-install",
+        action="store_true",
+        help="Explicit project-owner attestation that RIMWORLD_DIR is a verified, legally acquired local installation.",
+    )
     p_pre.add_argument("--public-safe", action="store_true", default=True, help="Omit local filesystem paths.")
 
     p_up = sub.add_parser("verify-upstream", parents=[common], help="Verify local Port17 checkout against upstream/port17.lock.json.")
@@ -102,11 +119,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_dev = sub.add_parser("discover-devices", parents=[common], help="Inspect authorized physical Android devices via read-only ADB.")
     p_dev.add_argument("--serial", default=None, help="Explicit ADB device serial.")
 
+    p_vds = sub.add_parser(
+        "verify-device-setup",
+        parents=[common],
+        help="Read-only verify installed isolated lab APK signature/hash and on-device PortSetup game import gate.",
+    )
+    p_vds.add_argument("--serial", required=True, help="Explicit ADB device serial.")
+    p_vds.add_argument("--test-package", default=DEFAULT_TEST_PACKAGE)
+    p_vds.add_argument("--expected-apk-sha256", default=None)
+    p_vds.add_argument("--trusted-signing-cert-sha256", default=None)
+
     p_bld = sub.add_parser("build", parents=[common], help="Build (or dry-run) isolated side-by-side Port17 TEST_PACKAGE APK.")
     p_bld.add_argument("--test-package", default=DEFAULT_TEST_PACKAGE)
     p_bld.add_argument("--test-label", default=DEFAULT_TEST_LABEL)
     p_bld.add_argument("--rimworld-dir", default=None)
     p_bld.add_argument("--harmony-dll", default=None)
+    p_bld.add_argument("--attest-lawful-local-install", action="store_true")
     p_bld.add_argument("--authorize-key-creation", action="store_true")
     p_bld.add_argument("--allow-local-dirty", action="store_true")
     p_bld.add_argument("--dry-run", action="store_true")
@@ -123,7 +151,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_smk.add_argument("--trusted-signing-cert-sha256", default=None)
     p_smk.add_argument("--seed-save-file", type=Path, default=None)
     p_smk.add_argument("--seed-save-name", default=None)
-    p_smk.add_argument("--roundtrip-save-name", default="ca_lab_smoke_roundtrip")
+    p_smk.add_argument("--roundtrip-save-name", default=None)
     p_smk.add_argument("--with-smoke-mod", action="store_true")
     p_smk.add_argument("--authorize-device-writes", action="store_true")
     p_smk.add_argument("--dry-run", action="store_true")
@@ -137,13 +165,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_bmk.add_argument("--save-name", default="ca_lab_baseline_10p")
     p_bmk.add_argument("--save-file", type=Path, default=None)
     p_bmk.add_argument("--repeats", type=int, default=3)
-    p_bmk.add_argument("--warmup", type=float, default=30.0)
-    p_bmk.add_argument("--duration", type=float, default=120.0)
+    p_bmk.add_argument("--warmup", type=_finite_float_arg, default=30.0)
+    p_bmk.add_argument("--duration", type=_finite_float_arg, default=120.0)
     p_bmk.add_argument("--speed", default="3x", choices=("paused", "1x", "2x", "3x", "4x"))
     p_bmk.add_argument("--fps-cap", type=int, default=60, choices=(30, 60, 90, 120))
     p_bmk.add_argument("--schedule-mode", default="default", choices=("default", "frames", "ticks"))
-    p_bmk.add_argument("--max-start-temp", type=float, default=DEFAULT_MAX_START_TEMP_C)
-    p_bmk.add_argument("--max-run-temp", type=float, default=DEFAULT_MAX_RUN_TEMP_C)
+    p_bmk.add_argument("--max-start-temp", type=_finite_float_arg, default=DEFAULT_MAX_START_TEMP_C)
+    p_bmk.add_argument("--max-run-temp", type=_finite_float_arg, default=DEFAULT_MAX_RUN_TEMP_C)
     p_bmk.add_argument("--authorize-device-writes", action="store_true")
     p_bmk.add_argument("--dry-run", action="store_true")
 
@@ -163,7 +191,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
-    args = parser.parse_args(argv)
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        return int(exc.code) if isinstance(exc.code, int) else 2
 
     try:
         lab_home = resolve_lab_home(args.lab_home, repo_root=REPO_ROOT)
@@ -178,6 +209,7 @@ def main(argv: list[str] | None = None) -> int:
             repo_root=REPO_ROOT,
             rimworld_dir=_resolve_opt_path(args.rimworld_dir, "RIMWORLD_DIR"),
             harmony_dll=_resolve_opt_path(args.harmony_dll, "HARMONY_DLL"),
+            provenance_attested=bool(args.attest_lawful_local_install),
             public_safe=args.public_safe,
         )
         _emit(res, args.json)
@@ -221,12 +253,58 @@ def main(argv: list[str] | None = None) -> int:
         _emit({"ok": False, "status": "BLOCKED", "errors": [str(exc)]}, args.json)
         return 2
 
+    if args.command == "verify-device-setup":
+        adb_bin = _detect_adb_binary(lab_paths.deps_dir)
+        if adb_bin is None:
+            _emit({"ok": False, "status": "LOCAL_REQUIRED", "errors": ["ADB binary not found on workstation."]}, args.json)
+            return 1
+        adb = SafeAdbClient(str(adb_bin), policy=policy, owned_forwards_file=lab_paths.owned_forwards_file)
+        sel = adb.select_device(args.serial, require_explicit_serial=True)
+        if not sel["ok"]:
+            _emit({"ok": False, "status": sel["status"], "errors": [sel["reason"]]}, args.json)
+            return 1
+        sdk_tools = resolve_pinned_sdk_tools(lab_paths.deps_dir)
+        manifest_path = lab_paths.build_manifest_path(policy.test_package)
+        lock = load_port17_lock(REPO_ROOT)
+        expected_rw_full = str(lock.get("supported_rimworld_versions", {}).get("official_release_revision", "1.7.5028 rev893"))
+        try:
+            apk_ver = adb.verify_installed_lab_apk(
+                sel["serial"],
+                policy.test_package,
+                build_manifest_path=manifest_path if manifest_path.is_file() else None,
+                expected_apk_sha256=args.expected_apk_sha256,
+                trusted_signing_cert_sha256=args.trusted_signing_cert_sha256,
+                apksigner_binary=sdk_tools["apksigner"],
+                aapt2_binary=sdk_tools["aapt2"],
+                require_apksigner=True,
+                require_aapt2=True,
+            )
+            setup_ver = adb.verify_imported_game_setup(
+                sel["serial"],
+                policy.test_package,
+                expected_rimworld_version_full=expected_rw_full,
+            )
+        except (FileNotFoundError, PermissionError, RuntimeError, ValueError) as exc:
+            _emit({"ok": False, "status": "BLOCKED", "errors": [str(exc)]}, args.json)
+            return 1
+        overall_ok = bool(apk_ver["verified"] and setup_ver["ok"])
+        out = {
+            "ok": overall_ok,
+            "status": "LOCAL_VERIFIED" if overall_ok else setup_ver["status"],
+            "installed_apk": apk_ver,
+            "imported_game_setup": setup_ver,
+            "blockers": setup_ver["blockers"],
+        }
+        _emit(out, args.json)
+        return 0 if overall_ok else 1
+
     if args.command == "build":
         res = build_port17_test_apk(
             lab_paths=lab_paths,
             policy=policy,
             rimworld_dir=_resolve_opt_path(args.rimworld_dir, "RIMWORLD_DIR"),
             harmony_dll=_resolve_opt_path(args.harmony_dll, "HARMONY_DLL"),
+            provenance_attested=bool(args.attest_lawful_local_install),
             repo_root=REPO_ROOT,
             dry_run=args.dry_run,
         )

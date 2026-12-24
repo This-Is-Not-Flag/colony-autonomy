@@ -8,7 +8,11 @@ from pathlib import Path
 import shutil
 from typing import Any
 
-from .apk_verify import extract_apk_manifest_package, extract_apk_signing_cert_sha256s
+from .apk_verify import (
+    extract_keystore_cert_sha256,
+    resolve_pinned_sdk_tools,
+    verify_apk_before_install,
+)
 from .command_runner import CommandRunner, SubprocessRunner
 from .integrity import load_port17_lock, sha256_file, verify_port17_checkout, verify_rimworld_installation
 from .models import (
@@ -46,17 +50,39 @@ def _find_git_bash() -> str | None:
     return None
 
 
+def _cleanup_build_outputs(*paths: Path) -> None:
+    for p in paths:
+        try:
+            p.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def build_port17_test_apk(
     *,
     lab_paths: LabPaths,
     policy: SafetyPolicy,
     rimworld_dir: Path | None,
     harmony_dll: Path | None,
+    provenance_attested: bool = False,
+    apksigner_binary: Path | None = None,
+    aapt2_binary: Path | None = None,
+    keytool_binary: Path | None = None,
+    bash_binary: str | None = None,
     repo_root: Path = REPO_ROOT,
     dry_run: bool = False,
     runner: CommandRunner | None = None,
 ) -> dict[str, Any]:
-    """Build or dry-run a reproducible side-by-side Port17 tester APK strictly outside tracked repo."""
+    """Build or dry-run a reproducible side-by-side Port17 tester APK strictly outside tracked repo.
+
+    Signing & provenance contract (`CA-002-R2` Findings #1 & #5):
+    - Refuses any pre-existing `port17.keystore` inside `<LAB_HOME>/upstream/port17`.
+    - Removes stale `<pkg>-port17-tester.apk` and `<pkg>-build-manifest.json` before starting so a
+      failed build can NEVER leave a stale approved manifest behind.
+    - Extracts the expected signer certificate SHA-256 directly from `<LAB_HOME>/keys/calab.keystore`
+      via `keytool` (never self-attesting from the built APK) and verifies the output APK
+      cryptographically with `apksigner verify --print-certs` and `aapt2 dump badging`.
+    """
     safe_pkg = validate_test_package(policy.test_package)
     assert_outside_repo(lab_paths.lab_home, repo_root)
     cmd_runner = runner or SubprocessRunner()
@@ -67,6 +93,7 @@ def build_port17_test_apk(
     expected_apk_path = lab_paths.upstream_port17 / expected_apk_rel
     staged_apk_path = lab_paths.staged_apk_path(safe_pkg)
     manifest_path = lab_paths.build_manifest_path(safe_pkg)
+    upstream_ks = lab_paths.upstream_port17 / "port17.keystore"
 
     port17_check = verify_port17_checkout(
         lab_paths.upstream_port17,
@@ -74,7 +101,12 @@ def build_port17_test_apk(
         allow_local_dirty=policy.allow_local_dirty,
         runner=cmd_runner,
     )
-    game_check = verify_rimworld_installation(rimworld_dir, harmony_dll, repo_root=repo_root)
+    game_check = verify_rimworld_installation(
+        rimworld_dir,
+        harmony_dll,
+        repo_root=repo_root,
+        provenance_attested=provenance_attested,
+    )
 
     planned_steps = []
     for name, argv, extra_env in PORT17_BUILD_STEPS:
@@ -95,6 +127,7 @@ def build_port17_test_apk(
             "test_label": policy.test_label,
             "upstream_verified": port17_check["ok"],
             "game_inputs_verified": game_check["ok"],
+            "lawful_provenance_attested": game_check["lawful_provenance_attested"],
             "keystore_outside_repo": True,
             "keystore_present": lab_paths.keystore_path.is_file(),
             "planned_steps": planned_steps,
@@ -104,6 +137,33 @@ def build_port17_test_apk(
             "signing_cert_sha256": None,
             "blockers": port17_check["errors"] + game_check["errors"],
         }
+
+    # Remove stale staged APK / approved manifest BEFORE validation & build so failure never leaves stale trust
+    _cleanup_build_outputs(staged_apk_path, manifest_path, expected_apk_path)
+
+    if upstream_ks.exists() or upstream_ks.is_symlink():
+        return {
+            "ok": False,
+            "dry_run": False,
+            "status": "BLOCKED",
+            "upstream_commit": lock["pinned_commit_sha"],
+            "modprep_rules_version": modprep_rules_version,
+            "test_package": safe_pkg,
+            "test_label": policy.test_label,
+            "apk_built": False,
+            "apk_sha256": None,
+            "signing_cert_sha256": None,
+            "step_results": [],
+            "blockers": [
+                "Refused pre-existing port17.keystore inside upstream Port17 checkout; "
+                "dedicated <LAB_HOME>/keys/calab.keystore must be the sole signing authority."
+            ],
+        }
+
+    sdk_tools = resolve_pinned_sdk_tools(lab_paths.deps_dir)
+    eff_apksigner = apksigner_binary or sdk_tools["apksigner"]
+    eff_aapt2 = aapt2_binary or sdk_tools["aapt2"]
+    eff_keytool = keytool_binary or sdk_tools["keytool"]
 
     blockers: list[str] = []
     if not port17_check["ok"]:
@@ -119,13 +179,18 @@ def build_port17_test_apk(
             "Dedicated lab signing keystore (<LAB_HOME>/keys/calab.keystore) does not exist; "
             "automatic signing key creation is refused without explicit --authorize-key-creation."
         )
-    bash_exe = _find_git_bash()
+    bash_exe = bash_binary or _find_git_bash()
     if bash_exe is None:
         blockers.append("Git Bash (bash.exe) was not found; Port17 build scripts require Git Bash.")
     if not (lab_paths.deps_dir / ".fetched").is_dir():
         blockers.append(
             "Port17 pinned dependencies directory is not initialized (run host/fetch-deps.sh with owner authorization)."
         )
+    for tool_label, tool_bin in (("apksigner", eff_apksigner), ("aapt2", eff_aapt2), ("keytool", eff_keytool)):
+        if tool_bin is None or not tool_bin.is_file() or tool_bin.is_symlink():
+            blockers.append(
+                f"Pinned SDK/JDK verification binary '{tool_label}' is missing from DEPS_DIR."
+            )
 
     if blockers:
         return {
@@ -144,21 +209,88 @@ def build_port17_test_apk(
         }
 
     lab_paths.ensure_dirs()
-    assert rimworld_dir is not None and harmony_dll is not None and bash_exe is not None
+    assert (
+        rimworld_dir is not None
+        and harmony_dll is not None
+        and bash_exe is not None
+        and eff_apksigner is not None
+        and eff_aapt2 is not None
+        and eff_keytool is not None
+    )
+
+    # Create dedicated lab keystore outside upstream checkout ONLY when explicitly authorized
+    if not lab_paths.keystore_path.is_file():
+        gen_res = cmd_runner.run(
+            [
+                str(eff_keytool),
+                "-genkeypair",
+                "-keystore",
+                str(lab_paths.keystore_path),
+                "-alias",
+                "port",
+                "-keyalg",
+                "RSA",
+                "-keysize",
+                "2048",
+                "-validity",
+                "10000",
+                "-storepass:env",
+                "PORT17_KS_PASS",
+                "-keypass:env",
+                "PORT17_KS_PASS",
+                "-dname",
+                "CN=port17-calab",
+            ],
+            timeout=30.0,
+        )
+        if gen_res.returncode != 0 or not lab_paths.keystore_path.is_file():
+            _cleanup_build_outputs(lab_paths.keystore_path)
+            return {
+                "ok": False,
+                "dry_run": False,
+                "status": "BLOCKED",
+                "upstream_commit": lock["pinned_commit_sha"],
+                "modprep_rules_version": modprep_rules_version,
+                "test_package": safe_pkg,
+                "test_label": policy.test_label,
+                "apk_built": False,
+                "apk_sha256": None,
+                "signing_cert_sha256": None,
+                "step_results": [],
+                "blockers": [f"Dedicated lab keystore creation failed (exit {gen_res.returncode})."],
+            }
+
+    # Bind expected signing certificate SHA-256 directly from the dedicated lab keystore (no self-attestation)
+    try:
+        expected_keystore_cert_sha256 = extract_keystore_cert_sha256(
+            lab_paths.keystore_path,
+            keytool_binary=eff_keytool,
+            runner=cmd_runner,
+        )
+    except (FileNotFoundError, PermissionError, ValueError) as exc:
+        return {
+            "ok": False,
+            "dry_run": False,
+            "status": "BLOCKED",
+            "upstream_commit": lock["pinned_commit_sha"],
+            "modprep_rules_version": modprep_rules_version,
+            "test_package": safe_pkg,
+            "test_label": policy.test_label,
+            "apk_built": False,
+            "apk_sha256": None,
+            "signing_cert_sha256": None,
+            "step_results": [],
+            "blockers": [f"Failed inspecting dedicated lab keystore certificate: {exc}"],
+        }
 
     base_env = dict(os.environ)
     base_env["DEPS_DIR"] = lab_paths.deps_dir.as_posix()
     base_env["RIMWORLD_DIR"] = rimworld_dir.resolve().as_posix()
     base_env["HARMONY_DLL"] = harmony_dll.resolve().as_posix()
 
-    upstream_ks = lab_paths.upstream_port17 / "port17.keystore"
-    had_upstream_ks = upstream_ks.exists()
     step_results: list[dict[str, Any]] = []
-
     try:
-        if lab_paths.keystore_path.is_file() and not had_upstream_ks:
-            shutil.copy2(lab_paths.keystore_path, upstream_ks)
-
+        shutil.copy2(lab_paths.keystore_path, upstream_ks)
         for name, argv, extra_env in PORT17_BUILD_STEPS:
             step_env = dict(base_env)
             step_env.update(extra_env)
@@ -183,6 +315,7 @@ def build_port17_test_apk(
                 }
             )
             if res.returncode != 0:
+                _cleanup_build_outputs(staged_apk_path, manifest_path, expected_apk_path)
                 return {
                     "ok": False,
                     "dry_run": False,
@@ -198,19 +331,15 @@ def build_port17_test_apk(
                     "step_results": step_results,
                     "blockers": [f"Port17 build step '{name}' failed with exit code {res.returncode}."],
                 }
-
-        # Persist newly created lab keystore outside upstream checkout if authorized
-        if not lab_paths.keystore_path.is_file() and policy.authorize_key_creation and upstream_ks.is_file():
-            shutil.copy2(upstream_ks, lab_paths.keystore_path)
+    except BaseException:
+        _cleanup_build_outputs(staged_apk_path, manifest_path, expected_apk_path)
+        raise
     finally:
-        # Never leave a temporary keystore inside the pinned upstream checkout
-        if not had_upstream_ks and upstream_ks.exists():
-            try:
-                upstream_ks.unlink()
-            except OSError:
-                pass
+        # Never leave temporary keystore inside the pinned upstream checkout
+        _cleanup_build_outputs(upstream_ks)
 
-    if not expected_apk_path.is_file():
+    if not expected_apk_path.is_file() or expected_apk_path.is_symlink():
+        _cleanup_build_outputs(staged_apk_path, manifest_path)
         return {
             "ok": False,
             "dry_run": False,
@@ -227,55 +356,54 @@ def build_port17_test_apk(
         }
 
     shutil.copy2(expected_apk_path, staged_apk_path)
-    try:
-        actual_manifest_pkg = extract_apk_manifest_package(staged_apk_path)
-        sig_certs = extract_apk_signing_cert_sha256s(staged_apk_path)
-    except ValueError as exc:
-        return {
-            "ok": False,
-            "dry_run": False,
-            "status": "BLOCKED",
-            "upstream_commit": lock["pinned_commit_sha"],
-            "modprep_rules_version": modprep_rules_version,
-            "test_package": safe_pkg,
-            "test_label": policy.test_label,
-            "apk_built": False,
-            "apk_sha256": None,
-            "signing_cert_sha256": None,
-            "step_results": step_results,
-            "blockers": [f"Built APK failed post-build manifest/signature inspection: {exc}"],
-        }
-
-    if actual_manifest_pkg != safe_pkg or len(sig_certs) != 1:
-        return {
-            "ok": False,
-            "dry_run": False,
-            "status": "BLOCKED",
-            "upstream_commit": lock["pinned_commit_sha"],
-            "modprep_rules_version": modprep_rules_version,
-            "test_package": safe_pkg,
-            "test_label": policy.test_label,
-            "apk_built": False,
-            "apk_sha256": None,
-            "signing_cert_sha256": None,
-            "step_results": step_results,
-            "blockers": [
-                f"Built APK package/signature mismatch (manifest_pkg={actual_manifest_pkg!r}, signers={sig_certs})."
-            ],
-        }
-
+    _cleanup_build_outputs(expected_apk_path)
     apk_digest = f"sha256:{sha256_file(staged_apk_path)}"
-    signing_cert_sha256 = sig_certs[0]
+
+    try:
+        verified_apk = verify_apk_before_install(
+            staged_apk_path,
+            expected_package_id=safe_pkg,
+            expected_apk_sha256=apk_digest,
+            trusted_signing_cert_sha256=expected_keystore_cert_sha256,
+            apksigner_binary=eff_apksigner,
+            aapt2_binary=eff_aapt2,
+            require_apksigner=True,
+            require_aapt2=True,
+            runner=cmd_runner,
+        )
+    except (FileNotFoundError, PermissionError, ValueError) as exc:
+        _cleanup_build_outputs(staged_apk_path, manifest_path)
+        return {
+            "ok": False,
+            "dry_run": False,
+            "status": "BLOCKED",
+            "upstream_commit": lock["pinned_commit_sha"],
+            "modprep_rules_version": modprep_rules_version,
+            "test_package": safe_pkg,
+            "test_label": policy.test_label,
+            "apk_built": False,
+            "apk_sha256": None,
+            "signing_cert_sha256": None,
+            "step_results": step_results,
+            "blockers": [f"Built APK failed cryptographic/manifest verification against lab keystore: {exc}"],
+        }
+
     manifest = {
         "upstream_commit": lock["pinned_commit_sha"],
         "modprep_rules_version": modprep_rules_version,
         "test_package": safe_pkg,
-        "manifest_package_verified": actual_manifest_pkg,
+        "manifest_package_verified": verified_apk["package_id"],
         "apk_name": staged_apk_path.name,
         "apk_sha256": apk_digest,
-        "signing_cert_sha256": signing_cert_sha256,
+        "signing_cert_sha256": expected_keystore_cert_sha256,
+        "keystore_fingerprint_bound": True,
+        "apksigner_verified": True,
+        "aapt2_verified": True,
         "apk_size_bytes": staged_apk_path.stat().st_size,
         "rimworld_version": game_check["detected_version"],
+        "rimworld_version_full": game_check["detected_version_full"],
+        "harmony_version": game_check["harmony_version"],
+        "lawful_provenance_attested": True,
         "input_digests": game_check["input_digests"],
         "step_results": step_results,
     }
@@ -290,7 +418,7 @@ def build_port17_test_apk(
         "test_label": policy.test_label,
         "apk_built": True,
         "apk_sha256": apk_digest,
-        "signing_cert_sha256": signing_cert_sha256,
+        "signing_cert_sha256": expected_keystore_cert_sha256,
         "apk_size_bytes": staged_apk_path.stat().st_size,
         "step_results": step_results,
         "blockers": [],
@@ -375,6 +503,7 @@ def stage_smoke_test_mod(
         }
 
     lab_paths.ensure_dirs()
+    _cleanup_build_outputs(out_dll)
     out_assemblies.mkdir(parents=True, exist_ok=True)
     (staged_mod_dir / "About").mkdir(parents=True, exist_ok=True)
     shutil.copy2(about_xml, staged_mod_dir / "About" / "About.xml")
@@ -382,6 +511,7 @@ def stage_smoke_test_mod(
     cmd_runner = runner or SubprocessRunner()
     res = cmd_runner.run(cmd, timeout=180.0)
     if res.returncode != 0 or not out_dll.is_file():
+        _cleanup_build_outputs(out_dll)
         return {
             "ok": False,
             "dry_run": False,

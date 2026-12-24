@@ -1,152 +1,118 @@
-# CA Device Lab — Reproducible Build, Smoke Test, and Android Baseline Runbook (`CA-002`)
+# CA Device Lab — Reproducible Build, On-Device Import Gate, Smoke Test, and Android Baseline Runbook (`CA-002`)
 
-This runbook documents the verified, clean-room, owner-controlled workflow for building **Port17** (`samilry/rimworld-android-port` candidate pin `31b10332317715a8a833607f5035fece81f84f32`, tree `33f01badee90c6177083968790c3478b609c7c70`, tag `v2026.12.05`, audited in [`docs/research/PORT17_5028_COMPATIBILITY_AUDIT.md`](../research/PORT17_5028_COMPATIBILITY_AUDIT.md)) as an isolated side-by-side test package (`TEST_PACKAGE`), verifying APK manifest and signing identity before installation, running stock and `ColonyAutonomy.SmokeTest` save/load round-trip smoke tests, executing physical ARM64 Android baseline scenarios, and exporting evidence-bound public-safe JSON reports validated against [`schemas/benchmark-report.schema.json`](../../schemas/benchmark-report.schema.json) (`v1.1.0`).
+This runbook documents the verified, clean-room, owner-controlled workflow for building **Port17** (`samilry/rimworld-android-port` candidate pin `31b10332317715a8a833607f5035fece81f84f32`, tree `33f01badee90c6177083968790c3478b609c7c70`, tag `v2026.12.05`, audited in [`docs/research/PORT17_5028_COMPATIBILITY_AUDIT.md`](../research/PORT17_5028_COMPATIBILITY_AUDIT.md)) as an isolated side-by-side test package (`TEST_PACKAGE`), binding cryptographic APK signatures directly to a dedicated local lab keystore, completing and verifying the **separate owner-controlled first-launch game import gate** (`PAYLOAD=port` `PortSetup`), running stock and `ColonyAutonomy.SmokeTest` save/load round-trip smoke tests, executing physical ARM64 Android baseline scenarios, and exporting evidence-bound public-safe JSON reports validated against [`schemas/benchmark-report.schema.json`](../../schemas/benchmark-report.schema.json) (`v1.1.0`).
 
 ---
 
-## 1. Storage Isolation and Safety Invariants
+## 1. Storage Isolation, Signing Authority, and Safety Invariants
 
 - **External Lab Root (`CA_DEVICE_LAB_HOME`)**: Defaults to `../.ca-device-lab` (strictly **outside** the tracked Git repository). `tools/device_lab/models.py` fails closed if a lab root resolves inside the repository working tree.
-  - `<LAB_HOME>/upstream/port17` — Pinned Port17 Git checkout (`31b10332317715a8a833607f5035fece81f84f32`, read-only upstream source; never dirtied even temporarily after build completion).
-  - `<LAB_HOME>/port17-deps` — Pinned official dependencies downloaded via Port17's `host/fetch-deps.sh` (`~2.5 GB` download, `~9 GB` unpacked).
-  - `<LAB_HOME>/keys/calab.keystore` — Dedicated local-only lab signing keystore (never auto-created unless `--authorize-key-creation` is explicitly passed; password provided via `PORT17_KS_PASS` env var only).
-  - `<LAB_HOME>/staging/` — Built side-by-side test APK, `<pkg>-build-manifest.json` (recording verified manifest package ID, `apk_sha256`, `signing_cert_sha256`, and `modprep_rules_version: 16`), and compiled smoke mod output.
+  - `<LAB_HOME>/upstream/port17` — Pinned Port17 Git checkout (`31b10332317715a8a833607f5035fece81f84f32`, read-only upstream source; any pre-existing `port17.keystore` inside this directory is **hard-refused** by `builder.py` so builds never sign with an untracked upstream key).
+  - `<LAB_HOME>/port17-deps` — Pinned official dependencies downloaded via Port17's `host/fetch-deps.sh` (`~2.5 GB` compressed download, `~9.0 GB` unpacked; provides `android-sdk/build-tools/34.0.0/{apksigner,aapt2}` and `jdk-11.0.14.1+1/bin/keytool`).
+  - `<LAB_HOME>/keys/calab.keystore` — Dedicated local-only RSA-2048 lab signing keystore (`alias=port`, never auto-created without `--authorize-key-creation`; password read strictly via `-storepass:env PORT17_KS_PASS`, never passed on CLI argv or written to disk). `builder.py` extracts the expected signer SHA-256 directly from `calab.keystore` via `keytool -list -v` (zero self-attestation from output APKs) and removes stale outputs before building so failed builds never leave a stale approved manifest.
+  - `<LAB_HOME>/staging/` — Built side-by-side test APK, `<pkg>-build-manifest.json` (recording `keystore_fingerprint_bound: true`, `apk_sha256`, `signing_cert_sha256`, `rimworld_version_full: "1.7.5028 rev893"`, `harmony_version: "3.0.4"`, and `modprep_rules_version: 16`), and compiled smoke mod output.
   - `<LAB_HOME>/state/owned_forwards.json` — Persisted ownership ledger for non-rebinding loopback `adb forward` mappings.
-  - `<LAB_HOME>/private/<run_id>/` — Private PID-scoped `logcat`, `captured_evidence.json`, `perftest.txt`, `mobile.txt`, and raw telemetry dumps (NEVER uploaded).
-  - `<LAB_HOME>/public/` — Redacted, evidence-bound, schema-validated, `scan_restricted.py`-verified public JSON summaries.
-- **Dedicated Lab Package & Pre-Install APK Verification**: All builds, installs, and device writes are restricted strictly to `com.local.waylith.port.calab` (or `com.local.waylith.port.calab.<suffix>`). Personal packages (`com.local.waylith.port`, `com.local.waylith.porttest`) and all third-party packages are hard-refused. Before `adb install`, `tools/device_lab/apk_verify.py` inspects the APK's compiled binary `AndroidManifest.xml`, verifies `apk_sha256`, and verifies the APK Signature Scheme v2/v3 X.509 certificate SHA-256 against the trusted lab build manifest.
-- **Typed Read-Only ADB & Symlink-Safe Path Confinement**: `SafeAdbClient` exposes no generic shell execution, rejects CLI option injection and Android emulators, normalizes all remote paths under `/sdcard/Android/data/com.local.waylith.port.calab/files/`, verifies `test -L` and `realpath -m` confinement on-device before any file operation, and restricts file removal strictly to owned temporary lab files and `ca_lab_<slug>.rws` lab saves.
-- **Fail-Closed Thermal Protection**: Missing, empty, or out-of-bounds `thermalservice` or battery sensor readings fail closed immediately. Non-relaxable safety ceilings (`max_start_temp_c <= 34.0 °C` with `thermal_status == 0`; active abort on `thermal_status >= 3` or `battery_temp_celsius > 43.0 °C`) stop the owned lab process and execute multi-resource cleanup across every owned file and forward.
+  - `<LAB_HOME>/private/<run_id>/` — Private fresh PID+timestamp-scoped `logcat`, `captured_evidence.json`, `backups/` (retained automatically if any restore fails), `perftest.txt`, `mobile.txt`, and redacted/raw `stderr` dumps (NEVER uploaded).
+  - `<LAB_HOME>/public/` — Redacted, evidence-derived, schema-validated, `scan_restricted.py`-verified public JSON summaries.
+- **Cryptographic Pre-Install & Installed-APK Verification**: All live device mutations require an explicit `--serial`, `--authorize-device-writes`, and pinned `apksigner` + `aapt2`. Before installing `--apk` **and** before launching an already-installed lab package (even when `--apk` is omitted), `CA Device Lab` pulls/verifies the actual on-device `base.apk` via `pm path`, binary `AndroidManifest.xml`, `aapt2 dump badging`, streaming `apk_sha256`, and `apksigner verify --print-certs` against `<LAB_HOME>/keys/calab.keystore`'s certificate fingerprint.
+- **Non-Colliding Run Ownership (`OwnedDeviceMutationScope`)**: Local save fixtures and round-trip saves use run-unique `ca_lab_<kind>_<nonce>_*.rws` names and refuse overwriting pre-existing saves. Pre-existing config/switch/mod files (`ModsConfig.xml`, `mobile.txt`, `perftest.txt`, `perfcmd.txt`, `agent.txt`, `ColonyAutonomy.SmokeTest`) are probed unambiguously (`CA_STATE:{FILE,DIR,ABSENT}`, failing closed on ADB I/O errors), backed up before modification, restored on exit (retaining backups on disk if restoration fails), and removed **only** when created by the active run.
+- **Finite Fail-Closed Thermal Policy**: `SafetyPolicy` and CLI boundaries reject `NaN`, `Infinity`, `bool`, and out-of-range values, enforcing non-relaxable ceilings (`max_start_temp_c <= 34.0 °C` with `thermal_status == 0`; active abort on `thermal_status >= 3`, `battery_temp_celsius > 43.0 °C`, or missing/invalid sensors).
 
 ---
 
 ## 2. Step-by-Step Reproducible Local Build Recipe (Windows 10/11 x64)
 
-### 2.1 Preflight and Upstream Pin Verification
+### 2.1 Required Local Build Inputs and Explicit Provenance Attestation
 
-```powershell
-python -m tools.device_lab preflight --public-safe --json
-python -m tools.device_lab verify-upstream --json
-```
-
-Verify that `actual_commit_sha == 31b10332317715a8a833607f5035fece81f84f32`, `actual_tree_sha == 33f01badee90c6177083968790c3478b609c7c70`, `dirty == false`, and `files_matched == 25/25`.
-
-### 2.2 Required Local Inputs (Owner-Supplied, Never Uploaded)
-
-1. Verified, legally acquired local **RimWorld 1.7.5028+** installation directory (e.g., official release `1.7.5028 rev893`, containing `Version.txt`, `Assembly-CSharp.dll`, `Waylith.dll`, `Waylith.Windowing.dll`, and `UnityStubs.dll` — **never** an unverified archive file):
-   ```powershell
-   $env:RIMWORLD_DIR = "<PATH_TO_VERIFIED_RIMWORLD_1_7_5028>"
-   ```
-2. Steam Workshop **Harmony 1.7** (`3.0.4`, `2009463077/1.7/Assemblies/0Harmony.dll`):
-   ```powershell
-   $env:HARMONY_DLL = "<PATH_TO_WORKSHOP_294100>\2009463077\1.7\Assemblies\0Harmony.dll"
-   ```
-3. Pinned Port17 external dependencies (`~2.5 GB` compressed SHA-256-verified official downloads, `~9 GB` unpacked in `DEPS_DIR`, `~13–14.5 GB` total build workspace):
-   - Android NDK `r23b` (`23.1.7779620`) & `r27c` (`27.2.12479018`)
-   - Android SDK `build-tools 34.0.0`, `platforms/android-34` (r2), `platform-tools 37.0.1`
-   - Eclipse Temurin JDK `11.0.14.1+1`
-   - `.NET 10.0.12` `Microsoft.NETCore.App.Runtime.android-arm64` + `Crossgen2.win-x64`
-   - Roslyn `4.11.0`, `Mono.Cecil 0.11.6`, `ilspycmd 9.1.0.7988`, NuGet libraries, KTX `4.4.0`, Slang `2026.19`, Noto Emoji `3.002`
-
-   Run once in Git Bash **only after explicit owner authorization**:
+1. **Verified, legally acquired local RimWorld `1.7.5028 rev893` directory** (`RIMWORLD_DIR`):
+   - `tools/device_lab/integrity.py` validates the complete upstream build input set (`Version.txt` exact `"1.7.5028 rev893"` non-empty check, valid JSON `RimWorld.runtimeconfig.json` & `RimWorld.deps.json`, ZIP-header-verified `Assets.zip`, `Data/Core/About/About.xml`, and PE-verified `Assembly-CSharp.dll`, `RimWorld.dll`, `UnityStubs.dll`, `Waylith.dll`, `Waylith.UnityCompat.dll`, `Waylith.Windowing.dll`, `Brutal.{Core.Common,Core.Numerics,ImGui,Vulkan,Vulkan.Abstractions,Vulkan.Vma}.dll`, `System.IO.Hashing.dll`, and `imgui.dll`).
+   - **Provenance boundary**: File hashes and directory shape verify technical build compatibility only and do **not** prove legal purchase. Unverified archives (`.zip`, `.7z`, `.rar`, etc.) are hard-refused and never extracted or imported. The project owner must pass `--attest-lawful-local-install` when supplying their verified lawful local installation.
+2. **Steam Workshop Harmony `3.0.4`** (`HARMONY_DLL`):
+   - `<WORKSHOP_294100>\2009463077\1.7\Assemblies\0Harmony.dll` (validated for PE signature, `0Harmony` / `HarmonyLib` metadata identity, and `3.0.4` version marker).
+3. **Pinned Port17 external dependencies** (`~2.5 GB` compressed SHA-256-verified official downloads, `~9.0 GB` unpacked in `DEPS_DIR`, `~13.0–14.5 GB` total build workspace):
    ```bash
+   # Execute once in Git Bash ONLY after explicit owner authorization:
    export DEPS_DIR="/c/workspace/.ca-device-lab/port17-deps"
    cd /c/workspace/.ca-device-lab/upstream/port17
    bash host/fetch-deps.sh
    ```
 
-### 2.3 Dry-Run and Actual Isolated Side-by-Side APK Build (10-Step Pipeline)
+### 2.2 Preflight, Upstream Pin Verification, and Isolated 10-Step APK Build
 
 ```powershell
-# 1. Inspect exact 10-step build graph without executing writes:
+$env:RIMWORLD_DIR = "<PATH_TO_VERIFIED_LOCAL_RIMWORLD_1_7_5028_REV893>"
+$env:HARMONY_DLL = "<PATH_TO_WORKSHOP_294100>\2009463077\1.7\Assemblies\0Harmony.dll"
+
+# 1. Non-destructive workstation, 25/25 upstream digest, and game input preflight:
+python -m tools.device_lab preflight --attest-lawful-local-install --public-safe --json
+python -m tools.device_lab verify-upstream --json
+
+# 2. Deterministic 10-step build dry-run:
 python -m tools.device_lab build --dry-run --json
 
-# 2. Set ephemeral signing password interactively in current shell only (never commit or log),
-#    passing --authorize-key-creation on initial lab keystore creation if authorized by owner:
-python -m tools.device_lab build --test-package com.local.waylith.port.calab --authorize-key-creation --json
+# 3. Live isolated TEST_PACKAGE APK build (set PORT17_KS_PASS interactively in shell only;
+#    pass --authorize-key-creation on initial dedicated <LAB_HOME>/keys/calab.keystore creation):
+python -m tools.device_lab build --test-package com.local.waylith.port.calab --attest-lawful-local-install --authorize-key-creation --json
 ```
 
-Exact Port17 10-step build graph executed against pinned `31b10332317715a8a833607f5035fece81f84f32` (`v2026.12.05`):
-1. `bash patch/build.sh` (`ModPrep` rules `v16`)
-2. `bash hooks/build.sh` (`PortHooks.dll` including `WaylithClr` & `FieldInjection`)
-3. `bash host/stage.sh build`
-4. `bash windowing/build.sh` (`PortWindowing.dll` `Waylith.Windowing` adapter over `libglfw.so`)
-5. `bash mobile/build.sh` (`PortMobile.dll` including `KeptSetUse`, `PortTools`, `Perf`, `Agent`)
-6. `bash workshop/build.sh`
-7. `bash setup/build.sh`
-8. `bash host/corelib.sh`
-9. `bash native/build.sh`
-10. `PAYLOAD=port TEST_PACKAGE=com.local.waylith.port.calab TEST_LABEL="Port17 CA Lab" bash host/build.sh`
-
-Outputs staged outside tracked repo:
-- `<LAB_HOME>/staging/com.local.waylith.port.calab-port17-tester.apk`
-- `<LAB_HOME>/staging/com.local.waylith.port.calab-build-manifest.json` (verified `manifest_package_verified`, `apk_sha256`, `signing_cert_sha256`, `modprep_rules_version: 16`, and input digests)
+*(Note: Step 3 of the 10-step build runs `bash host/stage.sh build` strictly on the PC workstation to populate `build/game` for `PortWindowing.dll` and `PortMobile.dll` compilation. `CA Device Lab` **never** invokes `host/stage.sh` device/root/`chown` modes (`runtime`, `game`, or `all`).)*
 
 ---
 
-## 3. Independent Smoke Test Mod Staging (`mods/ColonyAutonomy.SmokeTest/`)
+## 3. Separate Owner-Controlled On-Device Game Import Gate (`PAYLOAD=port`)
+
+By clean-room design (`host/build.sh:133–156`), `PAYLOAD=port` builds an engine-only APK (~56 MB) containing **zero** RimWorld assemblies or assets. Pre-launch config writes (`ModsConfig.xml`, `mobile.txt`, `perftest.txt`, `agent.txt`) **cannot** run until the isolated package has unpacked its runtime payload and imported the owner's game on the phone:
+
+1. **Install the verified isolated lab APK** (after external review and owner write authorization):
+   - Either install once via `adb -s <SERIAL> install -r <LAB_HOME>\staging\com.local.waylith.port.calab-port17-tester.apk` (after `verify_apk_before_install`) or allow the first `smoke` step to verify and install it.
+2. **Owner-controlled first-launch import on the physical Android device (`BUILDING.md` §5)**:
+   - Copy your verified, legally owned `RimWorld 1.7.5028 rev893` folder (never an unverified archive) to the phone and launch **`Port17 CA Lab`** (`com.local.waylith.port.calab`) once interactively.
+   - Select your game folder in Port17's import prompt so on-device `PortSetup` rewrites the assemblies for ARM64, reaches the RimWorld main menu once, and writes `setup/result.txt` (`ok`) and `game/port-setup.txt` (`1.7.5028 rev893`), then exit the app.
+3. **Verify the read-only on-device setup gate before running any automated tests**:
+   ```powershell
+   python -m tools.device_lab verify-device-setup --serial <SERIAL> --json
+   ```
+   Both `smoke` and `benchmark` automatically enforce this read-only gate (`verify_installed_lab_apk` + `verify_imported_game_setup`) **before** performing any pre-launch file staging.
+
+---
+
+## 4. Independent Smoke Mod Staging, Smoke Round-Trip, and Multi-Repeat Baselines
+
+### 4.1 Compile Clean-Room `ColonyAutonomy.SmokeTest` Outside Tracked Repo
 
 ```powershell
 python -m tools.device_lab stage-smoke-mod --dry-run --json
 python -m tools.device_lab stage-smoke-mod --rimworld-dir "$env:RIMWORLD_DIR" --json
 ```
 
-Staged output (`<LAB_HOME>/staging/mods/ColonyAutonomy.SmokeTest/`) contains only `About/About.xml` and the clean-room `1.7/Assemblies/ColonyAutonomy.SmokeTest.dll` (zero proprietary reference DLLs copied).
+### 4.2 Stock and `--with-smoke-mod` Save/Load Round-Trip Smoke Verification
 
----
-
-## 4. Physical Android Device Discovery, Smoke Test, and Controlled Baseline
-
-### 4.1 Read-Only Hardware, Emulator, Thermal & Driver Audit
+Requires explicit `--serial`, cryptographically verifies the installed on-device APK and `PortSetup` import (`1.7.5028 rev893`), backs up any pre-existing files, stages `ModsConfig.xml` using the verified imported `1.7.5028 rev893` version string, verifies live applied `<activeMods>`, obtains a fresh quoted `adb shell date` logcat anchor, runs `Entry` → unique seed save load → pause & map identity capture → unique round-trip save write (`<savegame>` XML check) → `menu=1` → reload round-trip (verifying exact `load → scene set → back to main menu → load → scene set` timeline AND matching `index`/`label`/`sizeX`/`sizeZ`/`date`/`ticks`), verifies positive `stderr.txt` + fresh PID-scoped markers + current-run `exit-info` (`USER_REQUESTED` / `USER_STOPPED`, rejecting stale same-PID records), and restores/cleans owned files:
 
 ```powershell
-python -m tools.device_lab discover-devices --json
-```
-
-Verifies physical (non-emulator) `arm64-v8a` hardware, Android API >= 26, measured RAM, free storage >= 3,072 MiB, Vulkan version, GPU/driver string, live `thermalservice` + battery temperature sensors, and flags `BLK-GPU-MALI-01` if a MediaTek Dimensity 9300+ / Mali-G720 device is attached.
-
-### 4.2 Stock Unmodified Smoke Test and Candidate Mod Smoke Test (Save/Load Round-Trip)
-
-Both workflows stage `agent.txt` and `perftest.txt` **before** launching `MainActivity`, verify `ProgramState.Entry`, load an isolated `ca_lab_*.rws` seed save into `Playing`, write a round-trip `ca_lab_smoke_roundtrip.rws` save, verify `<savegame>` XML integrity, return to the main menu (`menu=1`), reload the written save, verify PID-scoped markers (`0` smoke markers in stock mode; `loaded` + `>= 2` `game_finalize_init` markers in `--with-smoke-mod` mode), and verify PID-scoped `exit-info` (`0` crashes, `0` ANRs):
-
-```powershell
-# Dry-run first
 python -m tools.device_lab smoke --dry-run --json
-
-# Authorized isolated run (stock unmodified baseline)
-python -m tools.device_lab smoke --serial <SERIAL> --apk "<LAB_HOME>\staging\com.local.waylith.port.calab-port17-tester.apk" --seed-save-file "<LAB_HOME>\fixtures\ca_lab_smoke_seed.rws" --authorize-device-writes --json
-
-# Authorized isolated run with compiled ColonyAutonomy.SmokeTest staged & verified
+python -m tools.device_lab smoke --serial <SERIAL> --seed-save-file "<LAB_HOME>\fixtures\ca_lab_smoke_seed.rws" --authorize-device-writes --json
 python -m tools.device_lab smoke --serial <SERIAL> --with-smoke-mod --seed-save-file "<LAB_HOME>\fixtures\ca_lab_smoke_seed.rws" --authorize-device-writes --json
 ```
 
-### 4.3 Controlled Multi-Repeat Baseline Runs (`3, 10, 30, 50, 100` Colonists)
+### 4.3 Controlled Multi-Repeat Physical Baselines (`3, 10, 30, 50, 100` Colonists) and Evidence-Bound Redaction
 
 Per [`docs/performance/BENCHMARK_PROTOCOL.md`](../performance/BENCHMARK_PROTOCOL.md) and [`docs/performance/ANDROID_BASELINE_ENGINEERING_PLAN.md`](../performance/ANDROID_BASELINE_ENGINEERING_PLAN.md):
-- Target tiers: `3`, `10`, `30`, `50`, `100` colonists using isolated `ca_lab_baseline_<tier>p.rws` saves.
-- Multi-repeat protocol: `3` repeats per tier, polling inter-repeat cooldown until `battery_temp_celsius <= 34.0 °C` and `thermal_status == 0`; staging both `mobile.txt` (`frameRate=60`, `schedule=0`) and `perftest.txt` pre-launch; separating scene-readiness wait (`[mobile] perf: scene set`) from `30 s` warm-up + `120 s` steady-state window; capturing `dumpsys meminfo <pid>` and `gfxinfo` **while the game process is still alive before `force-stop`**; and writing `captured_evidence.json` per repeat.
-- Statistical honesty: across multiple 5-second `PortMobile.Perf` intervals, pooled per-frame `p50`/`p99` remain `null` (because medians of 5s interval percentiles are not pooled frame percentiles), `frame_time_ms.max` records the exact global maximum frame time, and the labeled 5-second interval summary is preserved in `notes`.
+- Enforces stock `ModsConfig.xml` (`0` non-core mods), verifies `scene set` `colonists_spawned == --tier`, captures all 5 applied `graphics_settings` (`render_resolution_px`, `ui_scale`, `plant_wind_sway`, `texture_compression_astc`, `camera_zoom_tier`) directly from Port17 logs and `Prefs.xml`, verifies gapless/duplicate-free 5s sample continuity, captures live `dumpsys meminfo <pid>` (`captured_pid == run_pid`) **before** `force-stop`, and requires a clean completed multi-repeat `run_summary.json` before `redact-report` can emit a `LOCAL_VERIFIED` schema-v1.1.0 report:
 
 ```powershell
 python -m tools.device_lab benchmark --dry-run --tier 10 --repeats 3 --json
 python -m tools.device_lab benchmark --serial <SERIAL> --tier 10 --save-name ca_lab_baseline_10p --save-file "<LAB_HOME>\fixtures\ca_lab_baseline_10p.rws" --repeats 3 --warmup 30 --duration 120 --fps-cap 60 --schedule-mode default --authorize-device-writes --json
-```
-
-### 4.4 Evidence-Bound Redaction and Public-Safe Export
-
-```powershell
 python -m tools.device_lab redact-report --bundle-dir "<LAB_HOME>\private\<run_id>\repeat_01" --metadata "<LAB_HOME>\private\<run_id>\repeat_01\meta.json" --output "<LAB_HOME>\public\<run_id>-r01.benchmark.json" --json
 ```
 
-`redact-report` requires `captured_evidence.json`, rejects failed/aborted/early-exit/unverified runs for `LOCAL_VERIFIED`, cross-checks caller metadata against captured hardware/scene/settings/memory/thermal/exit-info evidence, validates against `schemas/benchmark-report.schema.json` (`v1.1.0`), and scans with `tools/scan_restricted.py` before writing.
-
 ---
 
-## 5. Safe Recovery and Cleanup
+## 5. Safe Manual Recovery (`cleanup`)
 
 ```powershell
 python -m tools.device_lab cleanup --dry-run --json
 python -m tools.device_lab cleanup --serial <SERIAL> --test-package com.local.waylith.port.calab --authorize-device-writes --json
 ```
 
-Stops `com.local.waylith.port.calab`, attempts cleanup of every owned temporary file (`agent.txt`, `agentcmd.txt`, `perftest.txt`, `perfcmd.txt`, staged `ColonyAutonomy.SmokeTest` files/empty dirs) and owned `adb forward` independently, and surfaces any cleanup errors without touching personal packages or saves.
+Requires explicit `--serial` and `--authorize-device-writes`, stops `com.local.waylith.port.calab`, probes and removes only ephemeral IPC switch files (`agent.txt`, `agentcmd.txt`, `perftest.txt`, `perfcmd.txt`), and removes `adb forward` only if owned by `CA Device Lab`.

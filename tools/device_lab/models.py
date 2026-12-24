@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+import math
 import os
 from pathlib import Path
 import re
@@ -165,7 +166,29 @@ class SafetyPolicy:
     allow_local_dirty: bool = False
 
     def __post_init__(self) -> None:
+        if not isinstance(self.test_package, str):
+            raise ValueError("test_package must be a string.")
         validate_test_package(self.test_package)
+        if not isinstance(self.test_label, str) or not self.test_label.strip():
+            raise ValueError("test_label must be a non-empty string.")
+
+        for bool_field in (
+            "authorize_device_writes",
+            "authorize_downloads",
+            "authorize_key_creation",
+            "allow_local_dirty",
+        ):
+            if not isinstance(getattr(self, bool_field), bool):
+                raise ValueError(f"{bool_field} must be a boolean.")
+
+        for float_field in ("max_start_temp_c", "max_run_temp_c", "command_timeout_s"):
+            raw_val = getattr(self, float_field)
+            if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)) or not math.isfinite(float(raw_val)):
+                raise ValueError(f"{float_field} must be a finite number (got {raw_val!r}).")
+
+        if isinstance(self.severe_thermal_status, bool) or not isinstance(self.severe_thermal_status, int):
+            raise ValueError(f"severe_thermal_status must be an integer (got {self.severe_thermal_status!r}).")
+
         if self.max_start_temp_c <= HARD_MIN_PLAUSIBLE_BATTERY_TEMP_C or self.max_run_temp_c <= HARD_MIN_PLAUSIBLE_BATTERY_TEMP_C:
             raise ValueError(
                 f"Thermal thresholds must exceed {HARD_MIN_PLAUSIBLE_BATTERY_TEMP_C:.1f} C."
@@ -271,11 +294,16 @@ class ThermalSnapshot:
 
     def monitoring_valid(self) -> tuple[bool, str | None]:
         """Verify both Android thermalservice status and battery sensor temperature are live and plausible."""
-        if self.thermal_status is None or isinstance(self.thermal_status, bool):
+        if self.thermal_status is None or isinstance(self.thermal_status, bool) or not isinstance(self.thermal_status, int):
             return False, "Android thermal status unavailable (dumpsys thermalservice missing or failed); failing closed."
         if not (0 <= self.thermal_status <= 6):
             return False, f"Android thermal status {self.thermal_status} is outside valid 0..6 range; failing closed."
-        if self.battery_temp_celsius is None or isinstance(self.battery_temp_celsius, bool):
+        if (
+            self.battery_temp_celsius is None
+            or isinstance(self.battery_temp_celsius, bool)
+            or not isinstance(self.battery_temp_celsius, (int, float))
+            or not math.isfinite(float(self.battery_temp_celsius))
+        ):
             return False, "Battery temperature unavailable (dumpsys battery missing or failed); failing closed."
         if not (HARD_MIN_PLAUSIBLE_BATTERY_TEMP_C <= self.battery_temp_celsius <= HARD_MAX_PLAUSIBLE_BATTERY_TEMP_C):
             return (
@@ -341,9 +369,11 @@ class ThermalHistory:
     @property
     def peak_temp_celsius(self) -> float | None:
         temps = [
-            s.battery_temp_celsius
+            float(s.battery_temp_celsius)
             for s in self.samples
             if s.battery_temp_celsius is not None
+            and not isinstance(s.battery_temp_celsius, bool)
+            and math.isfinite(float(s.battery_temp_celsius))
             and HARD_MIN_PLAUSIBLE_BATTERY_TEMP_C <= s.battery_temp_celsius <= HARD_MAX_PLAUSIBLE_BATTERY_TEMP_C
         ]
         return max(temps) if temps else None
@@ -403,6 +433,7 @@ class ExitInfoResult:
     reason: str | None = None
     matched_pid: int | None = None
     matched_entries: int = 0
+    unexpected_reasons: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

@@ -187,6 +187,7 @@ def run_preflight(
     repo_root: Path = REPO_ROOT,
     rimworld_dir: Path | None = None,
     harmony_dll: Path | None = None,
+    provenance_attested: bool = False,
     public_safe: bool = True,
     runner: CommandRunner | None = None,
 ) -> dict[str, Any]:
@@ -214,7 +215,12 @@ def run_preflight(
         resolved_harmony = Path(os.environ["WORKSHOP_DIR"]) / "2009463077" / "1.7" / "Assemblies" / "0Harmony.dll"
 
     port17_check = verify_port17_checkout(lab_paths.upstream_port17, repo_root=repo_root, runner=cmd_runner)
-    game_check = verify_rimworld_installation(resolved_rw, resolved_harmony, repo_root=repo_root)
+    game_check = verify_rimworld_installation(
+        resolved_rw,
+        resolved_harmony,
+        repo_root=repo_root,
+        provenance_attested=provenance_attested,
+    )
 
     missing_prerequisites: list[dict[str, str]] = []
     if disk_free_gib < DEFAULT_MIN_DISK_FREE_GIB:
@@ -233,20 +239,31 @@ def run_preflight(
                 "detail": "; ".join(port17_check["errors"]),
             }
         )
-    if not game_check["rimworld_dir_present"] or not game_check["version_compatible"]:
+    if not game_check["rimworld_dir_present"] or not game_check["version_compatible"] or not game_check["technical_inputs_valid"]:
         missing_prerequisites.append(
             {
                 "id": "rimworld_17_installation",
                 "status": "LOCAL_REQUIRED",
-                "detail": "Legally owned Steam RimWorld 1.7 (Waylith) directory must be provided via RIMWORLD_DIR.",
+                "detail": (
+                    f"Verified, legally acquired local RimWorld '{game_check['expected_version_full']}' directory "
+                    "(including Waylith.Windowing.dll, Assets.zip, runtimeconfig/deps JSON, Data/Core) must be provided via RIMWORLD_DIR."
+                ),
             }
         )
-    if not game_check["harmony_dll_present"]:
+    elif not game_check["lawful_provenance_attested"]:
+        missing_prerequisites.append(
+            {
+                "id": "rimworld_lawful_provenance_attestation",
+                "status": "LOCAL_REQUIRED",
+                "detail": "Explicit project-owner provenance attestation (--attest-lawful-local-install) is required before building.",
+            }
+        )
+    if not game_check["harmony_verified"]:
         missing_prerequisites.append(
             {
                 "id": "workshop_harmony_dll",
                 "status": "LOCAL_REQUIRED",
-                "detail": "Steam Workshop Harmony 1.7 (2009463077/1.7/Assemblies/0Harmony.dll) must be provided via HARMONY_DLL or WORKSHOP_DIR.",
+                "detail": "Verified Steam Workshop Harmony 3.0.4 (2009463077/1.7/Assemblies/0Harmony.dll) must be provided via HARMONY_DLL or WORKSHOP_DIR.",
             }
         )
     if not (android["has_ndk_r23b"] and android["has_ndk_r27c"] and android["has_build_tools_34"] and jdk["has_pinned_temurin_11"]):
@@ -306,6 +323,16 @@ def run_preflight(
         },
         "upstream_port17": port17_check,
         "proprietary_game_inputs": game_check,
+        "on_device_import_gate": {
+            "payload_mode": "port",
+            "requires_owner_first_launch_import": True,
+            "verification_command": "python -m tools.device_lab verify-device-setup --serial <SERIAL> --json",
+            "note": (
+                "Port17 PAYLOAD=port APKs embed zero proprietary game files. After APK installation and BEFORE "
+                "any smoke/benchmark pre-launch config writes, the owner must launch 'Port17 CA Lab' once on the "
+                "device, complete on-device game import (PortSetup -> setup/result.txt == 'ok'), and verify setup."
+            ),
+        },
         "can_build_port17_apk": can_build_port17,
         "missing_prerequisites": missing_prerequisites,
     }

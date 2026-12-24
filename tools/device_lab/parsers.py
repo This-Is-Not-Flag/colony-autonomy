@@ -1,10 +1,11 @@
-"""Parsers for Port17 PortMobile.Perf, Entry startup logs, scene markers, and CA smoke mod markers."""
+"""Parsers for Port17 PortMobile.Perf, Entry startup logs, graphics/mod config, and CA smoke mod markers."""
 
 from __future__ import annotations
 
 import re
 import statistics
 from typing import Any
+import xml.etree.ElementTree as ET
 
 from .models import PerfSample, SceneSetEvent
 
@@ -35,6 +36,15 @@ PERF_LINE_RE = re.compile(
 # Matches `FrameRate.Describe()` inside `Perf.cs` tail (`frames=60 schedule=0`).
 PERF_FRAMERATE_TAIL_RE = re.compile(r"\bframes=(?P<frames>\d+)\s+schedule=(?P<schedule>\d+)\b")
 
+# Matches Port17 `mobile/Perf.cs` line 90:
+# `[mobile] perf: measuring every 5 s, loading 'ca_lab_...', speed 3, camera 24`
+PERF_MEASURING_BANNER_RE = re.compile(
+    r"\[mobile\]\s+perf:\s+measuring\s+every\s+(?P<interval>[0-9]+(?:\.[0-9]+)?)\s+s"
+    r"(?:,\s+loading\s+'(?P<load>[^']+)')?"
+    r"(?:,\s+speed\s+(?P<speed>[0-4]))?"
+    r"(?:,\s+camera\s+(?P<camera>[0-9]+(?:\.[0-9]+)?))?"
+)
+
 # Matches Port17 `mobile/Perf.cs` line 182:
 # `[mobile] perf: scene set (map 250x250, 12 pawns spawned, 10 colonists, speed Superfast)`
 SCENE_SET_RE = re.compile(
@@ -48,11 +58,24 @@ SCENE_SET_RE = re.compile(
 PERF_LOADING_SAVE_RE = re.compile(
     r"\[mobile\]\s+perf:\s+loading\s+the\s+saved\s+game\s+(?P<save>[^\s]+)"
 )
+PERF_BACK_TO_MENU_RE = re.compile(r"\[mobile\]\s+perf:\s+back\s+to\s+the\s+main\s+menu")
 
 # Matches Port17 `mobile/Entry.cs` line 416.
 MAIN_MENU_TIME_RE = re.compile(
     r"\[mobile\]\s+main\s+menu\s+([0-9]+(?:\.[0-9]+)?)\s+s\s+after\s+the\s+runtime\s+started"
 )
+
+# Matches Port17 `mobile/ResolutionChoice.cs` lines 80 & 107.
+RES_RENDERING_AT_RE = re.compile(
+    r"\[mobile\]\s+resolution:\s+rendering\s+at\s+(?P<w>\d+)x(?P<h>\d+)\s+as\s+the\s+prefs\s+say"
+)
+RES_NATIVE_OFFERED_RE = re.compile(
+    r"\[mobile\]\s+resolution:\s+(?:the\s+screen's\s+own,\s+1080p\s+and\s+720p\s+offered|the\s+game's\s+list\s+is\s+left)"
+)
+
+# Matches Port17 `hooks/Astc.cs` lines 100, 105, 124, 138.
+ASTC_ON_RE = re.compile(r"\[port17\]\s+astc:\s+on\s+\(")
+ASTC_OFF_RGBA_RE = re.compile(r"\[port17\]\s+astc:.*?textures\s+stay\s+RGBA")
 
 # Matches ColonyAutonomy.SmokeTest clean-room lifecycle markers.
 SMOKE_MOD_LOADED_RE = re.compile(
@@ -61,6 +84,20 @@ SMOKE_MOD_LOADED_RE = re.compile(
 SMOKE_MOD_INIT_RE = re.compile(
     r"\[CA-SmokeTest\]\s+game_finalize_init\s+program=(?P<program>[^\s]+)"
 )
+
+PREFS_UISCALE_RE = re.compile(r"<uiScale>\s*([0-9]+(?:\.[0-9]+)?)\s*</uiScale>", re.IGNORECASE)
+PREFS_WIND_SWAY_RE = re.compile(r"<plantWindSway>\s*(true|false)\s*</plantWindSway>", re.IGNORECASE)
+PREFS_SCREEN_W_RE = re.compile(r"<screenWidth>\s*(\d+)\s*</screenWidth>", re.IGNORECASE)
+PREFS_SCREEN_H_RE = re.compile(r"<screenHeight>\s*(\d+)\s*</screenHeight>", re.IGNORECASE)
+
+OFFICIAL_DLC_ID_TO_NAME: dict[str, str] = {
+    "ludeon.rimworld.royalty": "Royalty",
+    "ludeon.rimworld.ideology": "Ideology",
+    "ludeon.rimworld.biotech": "Biotech",
+    "ludeon.rimworld.anomaly": "Anomaly",
+    "ludeon.rimworld.odyssey": "Odyssey",
+}
+CORE_MOD_IDS: frozenset[str] = frozenset({"brrainz.harmony", "ludeon.rimworld"})
 
 SCHEDULE_MODE_TO_CODE: dict[str, int] = {
     "default": 0,
@@ -76,6 +113,19 @@ SPEED_SETTING_TO_RIMWORLD_NAME: dict[str, str] = {
     "3x": "Superfast",
     "4x": "Ultrafast",
 }
+
+
+def camera_size_to_zoom_tier(camera_size: float) -> str:
+    """Map RimWorld `CameraDriver.RootSize` to schema-v1.1.0 `camera_zoom_tier` enum."""
+    if camera_size <= 13.0:
+        return "closest"
+    if camera_size <= 18.0:
+        return "close"
+    if camera_size <= 28.0:
+        return "middle"
+    if camera_size <= 42.0:
+        return "far"
+    return "farthest"
 
 
 def _iter_pid_filtered_lines(log_text: str, expected_pid: int | None) -> list[tuple[int | None, str]]:
@@ -176,6 +226,171 @@ def parse_loaded_save_names(
     return saves
 
 
+def parse_perf_timeline_events(
+    log_text: str,
+    *,
+    expected_pid: int | None = None,
+) -> list[dict[str, Any]]:
+    """Extract ordered `load`, `scene_set`, and `menu` lifecycle events emitted by `PortMobile.Perf`."""
+    timeline: list[dict[str, Any]] = []
+    for line_pid, line in _iter_pid_filtered_lines(log_text, expected_pid):
+        m_load = PERF_LOADING_SAVE_RE.search(line)
+        if m_load:
+            timeline.append({"kind": "load", "save": m_load.group("save").strip(), "pid": line_pid})
+            continue
+        m_menu = PERF_BACK_TO_MENU_RE.search(line)
+        if m_menu:
+            timeline.append({"kind": "menu", "pid": line_pid})
+            continue
+        m_scene = SCENE_SET_RE.search(line)
+        if m_scene:
+            timeline.append(
+                {
+                    "kind": "scene_set",
+                    "scene": SceneSetEvent(
+                        map_size=m_scene.group("map"),
+                        all_pawns_spawned=int(m_scene.group("all_pawns")),
+                        colonists_spawned=int(m_scene.group("colonists")),
+                        speed_text=m_scene.group("speed").strip(),
+                        pid=line_pid,
+                    ).to_dict(),
+                    "pid": line_pid,
+                }
+            )
+    return timeline
+
+
+def parse_perf_measuring_banner(
+    log_text: str,
+    *,
+    expected_pid: int | None = None,
+) -> dict[str, Any] | None:
+    """Parse `[mobile] perf: measuring every <interval> s...` startup banner."""
+    for _pid, line in _iter_pid_filtered_lines(log_text, expected_pid):
+        m = PERF_MEASURING_BANNER_RE.search(line)
+        if m:
+            return {
+                "interval_seconds": float(m.group("interval")),
+                "initial_load": m.group("load"),
+                "speed_code": int(m.group("speed")) if m.group("speed") is not None else None,
+                "camera_size": float(m.group("camera")) if m.group("camera") is not None else None,
+            }
+    return None
+
+
+def parse_applied_graphics_evidence(
+    log_text: str,
+    *,
+    expected_pid: int | None,
+    prefs_xml_text: str | None,
+    wm_display_px: str | None,
+) -> dict[str, Any]:
+    """Derive applied graphics settings strictly from PID-scoped Port17 logs and on-device `Prefs.xml`.
+
+    Never fabricates defaults when runtime evidence is absent.
+    """
+    filtered_lines = [line for _pid, line in _iter_pid_filtered_lines(log_text, expected_pid)]
+    filtered_text = "\n".join(filtered_lines)
+
+    # 1. Render resolution: prefer explicit `ResolutionChoice` sub-native override log; else native view
+    #    resolution ONLY when `ResolutionChoice` confirmed native screen resolution OR `Prefs.xml` recorded dimensions.
+    render_px: str | None = None
+    res_override_matches = list(RES_RENDERING_AT_RE.finditer(filtered_text))
+    if res_override_matches:
+        last_m = res_override_matches[-1]
+        w, h = int(last_m.group("w")), int(last_m.group("h"))
+        if w > 0 and h > 0:
+            render_px = f"{max(w, h)}x{min(w, h)}"
+    elif RES_NATIVE_OFFERED_RE.search(filtered_text) and wm_display_px:
+        render_px = wm_display_px
+    elif prefs_xml_text:
+        mw = PREFS_SCREEN_W_RE.search(prefs_xml_text)
+        mh = PREFS_SCREEN_H_RE.search(prefs_xml_text)
+        if mw and mh and int(mw.group(1)) > 0 and int(mh.group(1)) > 0:
+            w, h = int(mw.group(1)), int(mh.group(1))
+            render_px = f"{max(w, h)}x{min(w, h)}"
+
+    # 2. UI scale & plant wind sway from live `Prefs.xml`
+    ui_scale: float | None = None
+    plant_wind_sway: bool | None = None
+    if prefs_xml_text:
+        um = PREFS_UISCALE_RE.search(prefs_xml_text)
+        if um:
+            val = round(float(um.group(1)), 2)
+            if 0.0 < val <= 4.0:
+                ui_scale = val
+        wm = PREFS_WIND_SWAY_RE.search(prefs_xml_text)
+        if wm:
+            plant_wind_sway = wm.group(1).lower() == "true"
+
+    # 3. ASTC texture compression from `PortHooks.Astc.Start` log
+    astc_active: bool | None = None
+    if ASTC_ON_RE.search(filtered_text):
+        astc_active = True
+    elif ASTC_OFF_RGBA_RE.search(filtered_text):
+        astc_active = False
+
+    # 4. Camera zoom tier from verified `PortMobile.Perf` banner + `scene set`
+    camera_zoom_tier: str | None = None
+    banner = parse_perf_measuring_banner(log_text, expected_pid=expected_pid)
+    has_scene = len(parse_scene_set_events(log_text, expected_pid=expected_pid)) > 0
+    if banner and banner["camera_size"] is not None and has_scene:
+        camera_zoom_tier = camera_size_to_zoom_tier(banner["camera_size"])
+
+    return {
+        "render_resolution_px": render_px,
+        "ui_scale": ui_scale,
+        "plant_wind_sway": plant_wind_sway,
+        "texture_compression_astc": astc_active,
+        "camera_zoom_tier": camera_zoom_tier,
+    }
+
+
+def parse_mods_config_xml(xml_text: str) -> dict[str, Any]:
+    """Parse RimWorld `ModsConfig.xml` into version, active DLC names, and non-core mod package IDs."""
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError as exc:
+        return {
+            "valid": False,
+            "error": f"Malformed ModsConfig.xml: {exc}",
+            "version": None,
+            "active_mods_raw": [],
+            "active_dlcs": [],
+            "non_core_mods": [],
+        }
+    ver_node = root.find("version")
+    version = ver_node.text.strip() if (ver_node is not None and ver_node.text) else None
+    active_raw: list[str] = []
+    active_node = root.find("activeMods")
+    if active_node is not None:
+        for li in active_node.findall("li"):
+            if li.text and li.text.strip():
+                active_raw.append(li.text.strip().lower())
+
+    active_dlcs: list[str] = []
+    non_core_mods: list[str] = []
+    for mod_id in active_raw:
+        if mod_id in CORE_MOD_IDS:
+            continue
+        if mod_id in OFFICIAL_DLC_ID_TO_NAME:
+            dlc_name = OFFICIAL_DLC_ID_TO_NAME[mod_id]
+            if dlc_name not in active_dlcs:
+                active_dlcs.append(dlc_name)
+        else:
+            non_core_mods.append(mod_id)
+
+    has_required_core = "ludeon.rimworld" in active_raw and "brrainz.harmony" in active_raw
+    return {
+        "valid": has_required_core,
+        "error": None if has_required_core else "ModsConfig.xml is missing required brrainz.harmony or ludeon.rimworld.",
+        "version": version,
+        "active_mods_raw": active_raw,
+        "active_dlcs": active_dlcs,
+        "non_core_mods": non_core_mods,
+    }
+
+
 def parse_startup_ms(
     log_text: str,
     *,
@@ -232,27 +447,24 @@ def aggregate_steady_state_samples(
 ) -> dict[str, Any]:
     """Aggregate steady-state Port17 Perf samples strictly inside `[warmup, warmup + measurement]`.
 
-    Statistical integrity contract (CA-002-R1 Finding #4):
+    Statistical & continuity contract (`CA-002-R1` & `CA-002-R2` Finding #4):
     - Filters BOTH lower (`>= warmup_seconds`) AND upper (`<= warmup_seconds + measurement_seconds +
-      interval_tolerance`) bounds for a single `target_scene_count`, preventing post-window drift or
-      multi-scene contamination.
-    - Never fabricates pooled per-frame percentiles (`p50`, `p99`) from medians of 5-second interval
-      percentiles:
-      - `frame_time_ms.max` IS the exact global maximum across all intervals (`max` of interval maxima).
-      - When `len(steady) == 1`, `frame_p50_ms` and `frame_p99_ms` come from a single window and are
-        exact for that window.
-      - When `len(steady) > 1`, unmodified stock `PortMobile.Perf` emits 5s interval summaries rather
-        than raw per-frame timestamps, so pooled `frame_time_ms.{p50,p95,p99}` remain `None`, while
-        the measured 5s-interval summary (`interval_frame_time_summary_ms`) is labeled explicitly.
+      interval_tolerance`) bounds for a single `target_scene_count`.
+    - Detects duplicate/out-of-order `scene_elapsed_s` entries and missing/gapped intervals
+      (`gap > interval_seconds * 1.6` or late window start after warmup). Missing, duplicate, or
+      gapped intervals set `continuity_valid = False` and NEVER inflate `observed_duration_s`.
+    - Never fabricates pooled per-frame percentiles (`p50`, `p99`) across multi-interval 5s summaries.
     """
+    if interval_seconds <= 0:
+        raise ValueError("interval_seconds must be positive.")
+
     upper_bound: float | None = None
     if measurement_seconds is not None:
         if measurement_seconds <= 0:
             raise ValueError("measurement_seconds must be positive when provided.")
-        # Allow half an interval of reporting jitter on the final 5s boundary
         upper_bound = warmup_seconds + measurement_seconds + max(2.5, interval_seconds * 0.6)
 
-    steady = [
+    in_window = [
         s
         for s in samples
         if s.scene_count == target_scene_count
@@ -260,10 +472,15 @@ def aggregate_steady_state_samples(
         and (upper_bound is None or s.scene_elapsed_s <= upper_bound)
     ]
 
-    if not steady:
+    if not in_window:
         return {
             "samples_total": len(samples),
             "samples_steady_state": 0,
+            "duplicate_sample_count": 0,
+            "gap_count": 0,
+            "max_interval_gap_s": 0.0,
+            "late_window_start": False,
+            "continuity_valid": False,
             "window_start_elapsed_s": None,
             "window_end_elapsed_s": None,
             "observed_duration_s": 0.0,
@@ -296,6 +513,38 @@ def aggregate_steady_state_samples(
             ],
         }
 
+    # Continuity, deduplication, and gap check
+    max_step_s = interval_seconds * 1.6
+    min_step_s = max(0.5, interval_seconds * 0.4)
+    steady: list[PerfSample] = [in_window[0]]
+    duplicate_count = 0
+    gap_count = 0
+    max_gap_s = 0.0
+    covered_duration_s = interval_seconds
+
+    late_window_start = (in_window[0].scene_elapsed_s - warmup_seconds) > max_step_s
+    if late_window_start:
+        gap_count += 1
+        max_gap_s = round(in_window[0].scene_elapsed_s - warmup_seconds, 2)
+
+    for cand in in_window[1:]:
+        delta = cand.scene_elapsed_s - steady[-1].scene_elapsed_s
+        if delta < min_step_s:
+            duplicate_count += 1
+            continue
+        if delta > max_step_s:
+            gap_count += 1
+            if delta > max_gap_s:
+                max_gap_s = round(delta, 2)
+            # Only credit single interval for `cand`, never the missing gap!
+            covered_duration_s += interval_seconds
+        else:
+            covered_duration_s += delta
+        steady.append(cand)
+
+    observed_duration_s = round(covered_duration_s, 2)
+    continuity_valid = (duplicate_count == 0 and gap_count == 0 and not late_window_start)
+
     tps_values = [s.tps for s in steady if s.tps is not None]
     interval_p50_median = round(statistics.median(s.frame_p50_ms for s in steady), 2)
     interval_p99_median = round(statistics.median(s.frame_p99_ms for s in steady), 2)
@@ -318,6 +567,10 @@ def aggregate_steady_state_samples(
             f"median_of_interval_p99={interval_p99_median} ms, max_of_interval_p99={interval_p99_max} ms; "
             f"global frame_time_ms.max={global_max_ms} ms is exact)."
         )
+    if not continuity_valid:
+        unmeasured_reasons.append(
+            f"Sample continuity check failed (duplicates={duplicate_count}, gaps={gap_count}, max_gap_s={max_gap_s})."
+        )
     unmeasured_reasons.extend(
         [
             "frame_time_ms.p95 and spike_count_over_33ms/50ms are not emitted by unmodified stock Port17 mobile/Perf.cs.",
@@ -328,10 +581,6 @@ def aggregate_steady_state_samples(
     if not tps_values:
         unmeasured_reasons.append("actual_tps was '-' in all steady-state intervals (game may have been in menu or paused).")
 
-    first_elapsed = steady[0].scene_elapsed_s
-    last_elapsed = steady[-1].scene_elapsed_s
-    # Each Perf line covers `interval_seconds` ending at `scene_elapsed_s`
-    observed_duration_s = round(max(interval_seconds, (last_elapsed - first_elapsed) + interval_seconds), 2)
     fps_caps = sorted({s.applied_fps_cap for s in steady if s.applied_fps_cap is not None})
     sched_codes = sorted({s.applied_schedule_code for s in steady if s.applied_schedule_code is not None})
     speeds = sorted({s.speed_text for s in steady if s.speed_text})
@@ -339,8 +588,13 @@ def aggregate_steady_state_samples(
     return {
         "samples_total": len(samples),
         "samples_steady_state": len(steady),
-        "window_start_elapsed_s": first_elapsed,
-        "window_end_elapsed_s": last_elapsed,
+        "duplicate_sample_count": duplicate_count,
+        "gap_count": gap_count,
+        "max_interval_gap_s": max_gap_s,
+        "late_window_start": late_window_start,
+        "continuity_valid": continuity_valid,
+        "window_start_elapsed_s": steady[0].scene_elapsed_s,
+        "window_end_elapsed_s": steady[-1].scene_elapsed_s,
         "observed_duration_s": observed_duration_s,
         "observed_fps_caps": fps_caps,
         "observed_schedule_codes": sched_codes,

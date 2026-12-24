@@ -8,6 +8,7 @@ from pathlib import Path
 import posixpath
 import re
 import shlex
+import tempfile
 from typing import Any, Literal
 
 from .apk_verify import verify_apk_before_install
@@ -76,12 +77,25 @@ READABLE_LOG_FILES: frozenset[str] = frozenset(
     {
         "logs/stderr.txt",
         "logs/stderr-1.txt",
+        "setup/result.txt",
+        "setup/version.txt",
+        "game/port-setup.txt",
+        "game/Version.txt",
         f"{RIMWORLD_DATA_REL}/Logs/Player.log",
         f"{RIMWORLD_DATA_REL}/Logs/Port17.log",
         f"{RIMWORLD_DATA_REL}/Config/Prefs.xml",
     }
 )
 
+READABLE_SETUP_PROBE_FILES: frozenset[str] = frozenset(
+    {
+        "game/Assembly-CSharp.dll",
+        "game/Assets.zip",
+        "game/Data/Core/About/About.xml",
+    }
+)
+
+PM_PATH_APK_RE = re.compile(r"^package:(/data/app/[^\r\n;'\"`$\\]+\.apk)$", re.MULTILINE)
 WM_SIZE_RE = re.compile(r"(?:Override|Physical)\s+size:\s*(\d+)x(\d+)", re.IGNORECASE)
 
 MALI_G720_RISK_RE = re.compile(r"(mali[\s\-_]*g720|mt6989|dimensity\s*9300)", re.IGNORECASE)
@@ -133,6 +147,33 @@ KNOWN_EXIT_REASONS: frozenset[str] = frozenset(
     }
 )
 
+CLEAN_INTENTIONAL_EXIT_REASONS: frozenset[str] = frozenset(
+    {
+        "USER_REQUESTED",
+        "USER_STOPPED",
+        "EXIT_SELF",
+    }
+)
+CRASH_EXIT_REASONS: frozenset[str] = frozenset(
+    {
+        "CRASH",
+        "REASON_CRASH",
+        "CRASH_NATIVE",
+        "REASON_CRASH_NATIVE",
+        "INITIALIZATION_FAILURE",
+        "REASON_INITIALIZATION_FAILURE",
+        "LOW_MEMORY",
+        "SIGNALED",
+    }
+)
+ANR_EXIT_REASONS: frozenset[str] = frozenset(
+    {
+        "ANR",
+        "REASON_ANR",
+        "EXCESSIVE_RESOURCE_USAGE",
+    }
+)
+
 
 def redact_serial(serial: str, salt: str = "colony-autonomy-device-lab-v1") -> str:
     """Produce a deterministic schema-valid redacted device alias (`device-<12-hex>`)."""
@@ -162,7 +203,7 @@ def normalize_and_validate_remote_path(
     remote_path: str,
     package_id: str,
     *,
-    purpose: Literal["push", "remove", "pull", "rmdir"],
+    purpose: Literal["push", "remove", "pull", "rmdir", "stat"],
 ) -> tuple[str, str]:
     """Normalize and allowlist an isolated remote path under `/sdcard/Android/data/<lab_pkg>/files/`.
 
@@ -229,10 +270,23 @@ def normalize_and_validate_remote_path(
             rel_part in READABLE_LOG_FILES
             or rel_part in OWNED_CONFIG_FILES
             or rel_part in OWNED_TEMP_GAME_FILES
+            or rel_part in OWNED_SMOKE_MOD_FILES
             or bool(OWNED_LAB_SAVE_REL_RE.fullmatch(rel_part))
         )
         if not allowed:
             raise PermissionError(f"Refused pull of non-allowlisted device path '{rel_part}'.")
+    elif purpose == "stat":
+        allowed = (
+            rel_part in READABLE_LOG_FILES
+            or rel_part in READABLE_SETUP_PROBE_FILES
+            or rel_part in OWNED_CONFIG_FILES
+            or rel_part in OWNED_TEMP_GAME_FILES
+            or rel_part in OWNED_SMOKE_MOD_FILES
+            or rel_part in OWNED_SMOKE_MOD_DIRS_ORDERED
+            or bool(OWNED_LAB_SAVE_REL_RE.fullmatch(rel_part))
+        )
+        if not allowed:
+            raise PermissionError(f"Refused stat probe of non-allowlisted device path '{rel_part}'.")
     else:
         raise ValueError(f"Unknown remote path purpose: {purpose!r}")
 
@@ -487,33 +541,40 @@ def parse_exit_info(
             }
         )
 
-    # Filter to current run window and/or exact PID
+    # Filter strictly to BOTH exact PID (when provided) AND current run timestamp window (when provided).
+    # Never accept a stale same-PID record from an earlier run/day!
     scoped: list[dict[str, Any]] = []
-    target_pid_seen = False
+    target_pid_seen_in_window = False
+    stale_same_pid_rejected = False
     since_prefix = since_timestamp[:19] if since_timestamp and len(since_timestamp) >= 19 else None
 
     for rec in parsed_records:
-        if target_pid is not None and rec["pid"] == target_pid:
-            target_pid_seen = True
-            scoped.append(rec)
-            continue
         if since_prefix is not None:
             rec_ts = rec["timestamp"]
-            if rec_ts is None:
+            if rec_ts is None or rec_ts[:19] < since_prefix:
+                if target_pid is not None and rec["pid"] == target_pid:
+                    stale_same_pid_rejected = True
                 continue
-            if rec_ts[:19] >= since_prefix:
-                if target_pid is None or (rec["process"] and rec["process"].startswith(f"{package_id}:")):
-                    scoped.append(rec)
-        elif target_pid is None:
+
+        if target_pid is not None:
+            if rec["pid"] == target_pid:
+                target_pid_seen_in_window = True
+                scoped.append(rec)
+            elif since_prefix is not None and rec["process"] and rec["process"].startswith(f"{package_id}:"):
+                scoped.append(rec)
+        else:
             scoped.append(rec)
 
-    if target_pid is not None and not target_pid_seen:
+    if target_pid is not None and not target_pid_seen_in_window:
+        stale_note = (
+            f" (rejected stale same-PID record predating {since_prefix})" if stale_same_pid_rejected else ""
+        )
         return ExitInfoResult(
             crash_count=None,
             anr_count=None,
             native_crash_count=None,
             verified=False,
-            reason=f"dumpsys activity exit-info did not contain exit record for run PID {target_pid}.",
+            reason=f"dumpsys activity exit-info did not contain a current-run exit record for PID {target_pid}{stale_note}.",
             matched_pid=None,
             matched_entries=0,
         )
@@ -532,23 +593,41 @@ def parse_exit_info(
     crash_count = 0
     native_crash_count = 0
     anr_count = 0
+    unexpected_reasons: list[str] = []
     for rec in scoped:
         rname = rec["reason"]
         if rname in ("CRASH_NATIVE", "REASON_CRASH_NATIVE"):
             native_crash_count += 1
             crash_count += 1
-        elif rname in ("CRASH", "REASON_CRASH", "INITIALIZATION_FAILURE", "REASON_INITIALIZATION_FAILURE", "LOW_MEMORY", "SIGNALED"):
+        elif rname in CRASH_EXIT_REASONS:
             crash_count += 1
-        elif rname in ("ANR", "REASON_ANR", "EXCESSIVE_RESOURCE_USAGE"):
+        elif rname in ANR_EXIT_REASONS:
             anr_count += 1
+        elif rname not in CLEAN_INTENTIONAL_EXIT_REASONS:
+            unexpected_reasons.append(rname)
+
+    if unexpected_reasons:
+        return ExitInfoResult(
+            crash_count=crash_count if crash_count > 0 else None,
+            anr_count=anr_count if anr_count > 0 else None,
+            native_crash_count=native_crash_count if native_crash_count > 0 else None,
+            verified=False,
+            reason=(
+                f"Unexpected non-clean ApplicationExitInfo reason(s) {unexpected_reasons} for {package_id}; "
+                "refusing to classify as clean shutdown."
+            ),
+            matched_pid=target_pid if target_pid_seen_in_window else scoped[0]["pid"],
+            matched_entries=len(scoped),
+            unexpected_reasons=unexpected_reasons,
+        )
 
     return ExitInfoResult(
         crash_count=crash_count,
         anr_count=anr_count,
         native_crash_count=native_crash_count,
         verified=True,
-        reason=f"Verified {len(scoped)} ApplicationExitInfo record(s) for {package_id}.",
-        matched_pid=target_pid if target_pid_seen else scoped[0]["pid"],
+        reason=f"Verified {len(scoped)} current-run ApplicationExitInfo record(s) for {package_id}.",
+        matched_pid=target_pid if target_pid_seen_in_window else scoped[0]["pid"],
         matched_entries=len(scoped),
     )
 
@@ -685,8 +764,21 @@ class SafeAdbClient:
             raise RuntimeError(f"adb devices failed (exit {res.returncode}): {res.stderr.strip()}")
         return parse_adb_devices(res.stdout)
 
-    def select_device(self, explicit_serial: str | None = None) -> dict[str, Any]:
+    def select_device(
+        self,
+        explicit_serial: str | None = None,
+        *,
+        require_explicit_serial: bool = False,
+    ) -> dict[str, Any]:
         """Resolve a single authorized physical Android target device or fail closed."""
+        if require_explicit_serial and (explicit_serial is None or not str(explicit_serial).strip()):
+            return {
+                "ok": False,
+                "status": "BLOCKED",
+                "serial": None,
+                "serial_redacted": None,
+                "reason": "Live device mutations require an explicit --serial target device identifier.",
+            }
         if explicit_serial is not None:
             try:
                 explicit_serial = validate_adb_serial(explicit_serial, reject_emulator=True)
@@ -959,9 +1051,11 @@ class SafeAdbClient:
         )
 
     def read_device_logcat_time(self, serial: str) -> str | None:
+        """Read current Android device timestamp formatted for `logcat -T`, properly quoted for remote `/system/bin/sh`."""
         safe_serial = validate_adb_serial(serial)
-        res = self._run_adb(["shell", "date", "+%Y-%m-%d %H:%M:%S.000"], serial=safe_serial, timeout=8.0)
-        candidate = res.stdout.strip() if res.returncode == 0 else ""
+        quoted_fmt = shlex.quote("+%Y-%m-%d %H:%M:%S.000")
+        res = self._run_adb(["shell", "date", quoted_fmt], serial=safe_serial, timeout=8.0)
+        candidate = res.stdout.strip() if (res.returncode == 0 and not getattr(res, "timed_out", False)) else ""
         if LOGCAT_TIMESTAMP_RE.fullmatch(candidate):
             return candidate
         return None
@@ -987,20 +1081,33 @@ class SafeAdbClient:
         serial: str,
         *,
         pid: int,
-        since_timestamp: str | None = None,
+        since_timestamp: str,
     ) -> str:
-        """Read `port17` logcat lines scoped strictly to `pid` (and optional device timestamp)."""
+        """Read `port17` logcat lines scoped strictly to `pid` AND mandatory `since_timestamp` anchor."""
         safe_serial = validate_adb_serial(serial)
         if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
             raise ValueError(f"Invalid process PID for logcat query: {pid!r}")
-        args = ["shell", "logcat", "-d", "-v", "threadtime", f"--pid={pid}"]
-        if since_timestamp is not None:
-            if not LOGCAT_TIMESTAMP_RE.fullmatch(since_timestamp):
-                raise ValueError(f"Invalid logcat timestamp anchor: {since_timestamp!r}")
-            args.extend(["-T", shlex.quote(since_timestamp)])
-        args.extend(["port17:I", "*:S"])
+        if not isinstance(since_timestamp, str) or not LOGCAT_TIMESTAMP_RE.fullmatch(since_timestamp):
+            raise ValueError(
+                f"Mandatory verified logcat timestamp anchor is missing or invalid: {since_timestamp!r} "
+                "(refusing to fall back to historical unscoped PID logs)."
+            )
+        args = [
+            "shell",
+            "logcat",
+            "-d",
+            "-v",
+            "threadtime",
+            f"--pid={pid}",
+            "-T",
+            shlex.quote(since_timestamp),
+            "port17:I",
+            "*:S",
+        ]
         res = self._run_adb(args, serial=safe_serial, timeout=15.0)
-        return res.stdout if res.returncode == 0 else ""
+        if res.returncode != 0 or getattr(res, "timed_out", False):
+            raise RuntimeError(f"PID-scoped logcat read failed (exit {res.returncode}).")
+        return res.stdout
 
     def read_exit_info(
         self,
@@ -1019,6 +1126,201 @@ class SafeAdbClient:
             target_pid=target_pid,
             since_timestamp=since_timestamp,
         )
+
+    def probe_remote_path_state(
+        self,
+        serial: str,
+        remote_path: str,
+        package_id: str,
+    ) -> Literal["absent", "file", "directory"]:
+        """Probe remote path state unambiguously, distinguishing actual absence from ADB/I/O failures."""
+        safe_serial = validate_adb_serial(serial)
+        safe_pkg = self._assert_safe_package(package_id)
+        normalized_remote, rel_part = normalize_and_validate_remote_path(
+            remote_path, safe_pkg, purpose="stat"
+        )
+        self._assert_no_remote_symlink_escape(safe_serial, normalized_remote, rel_part, safe_pkg)
+        quoted = shlex.quote(normalized_remote)
+        probe_script = (
+            f"if [ -s {quoted} ] || [ -f {quoted} ]; then echo CA_STATE:FILE; "
+            f"elif [ -d {quoted} ]; then echo CA_STATE:DIR; "
+            f"elif [ ! -e {quoted} ]; then echo CA_STATE:ABSENT; "
+            f"else echo CA_STATE:OTHER; fi"
+        )
+        res = self._run_adb(["shell", probe_script], serial=safe_serial, timeout=10.0)
+        if res.returncode != 0 or getattr(res, "timed_out", False):
+            raise RuntimeError(
+                f"ADB I/O failure probing remote path '{rel_part}' (exit {res.returncode}); refusing to assume absence."
+            )
+        token = res.stdout.strip()
+        if token == "CA_STATE:FILE":
+            return "file"
+        if token == "CA_STATE:DIR":
+            return "directory"
+        if token == "CA_STATE:ABSENT":
+            return "absent"
+        raise RuntimeError(
+            f"Unexpected remote path probe state '{token}' for '{rel_part}'; refusing to assume absence."
+        )
+
+    def probe_remote_nonempty_file(
+        self,
+        serial: str,
+        remote_path: str,
+        package_id: str,
+    ) -> bool:
+        """Verify an allowlisted remote file exists AND has non-zero size (`[ -s ]`), failing closed on I/O error."""
+        safe_serial = validate_adb_serial(serial)
+        safe_pkg = self._assert_safe_package(package_id)
+        normalized_remote, rel_part = normalize_and_validate_remote_path(
+            remote_path, safe_pkg, purpose="stat"
+        )
+        self._assert_no_remote_symlink_escape(safe_serial, normalized_remote, rel_part, safe_pkg)
+        quoted = shlex.quote(normalized_remote)
+        res = self._run_adb(
+            ["shell", f"if [ -f {quoted} ] && [ -s {quoted} ]; then echo CA_NONEMPTY:YES; else echo CA_NONEMPTY:NO; fi"],
+            serial=safe_serial,
+            timeout=10.0,
+        )
+        if res.returncode != 0 or getattr(res, "timed_out", False):
+            raise RuntimeError(f"ADB I/O failure checking file '{rel_part}' (exit {res.returncode}).")
+        tok = res.stdout.strip()
+        if tok == "CA_NONEMPTY:YES":
+            return True
+        if tok == "CA_NONEMPTY:NO":
+            return False
+        raise RuntimeError(f"Unexpected remote file check response '{tok}' for '{rel_part}'.")
+
+    def verify_installed_lab_apk(
+        self,
+        serial: str,
+        package_id: str,
+        *,
+        build_manifest_path: Path | None = None,
+        expected_apk_sha256: str | None = None,
+        trusted_signing_cert_sha256: str | None = None,
+        apksigner_binary: Path | None = None,
+        aapt2_binary: Path | None = None,
+        require_apksigner: bool = True,
+        require_aapt2: bool = True,
+    ) -> dict[str, Any]:
+        """Read-only verify the actually installed on-device lab APK's package ID, digest, and signature."""
+        safe_serial = validate_adb_serial(serial)
+        safe_pkg = self._assert_safe_package(package_id)
+        pm_res = self._run_adb(["shell", "pm", "path", safe_pkg], serial=safe_serial, timeout=10.0)
+        if pm_res.returncode != 0 or getattr(pm_res, "timed_out", False) or not pm_res.stdout.strip():
+            raise FileNotFoundError(
+                f"Isolated lab package '{safe_pkg}' is not installed on target device (pm path empty or failed)."
+            )
+        m_path = PM_PATH_APK_RE.search(pm_res.stdout.strip())
+        if not m_path:
+            raise PermissionError(
+                f"Unexpected `pm path {safe_pkg}` output ({pm_res.stdout.strip()!r}); refusing unverified installed path."
+            )
+        device_apk_path = m_path.group(1)
+        with tempfile.TemporaryDirectory(prefix="ca_verify_inst_") as tmpdir:
+            pulled_apk = Path(tmpdir) / "installed_base.apk"
+            pull_res = self._run_adb(["pull", device_apk_path, str(pulled_apk)], serial=safe_serial, timeout=120.0)
+            if pull_res.returncode != 0 or getattr(pull_res, "timed_out", False) or not pulled_apk.is_file():
+                raise PermissionError(
+                    f"Failed pulling installed APK '{device_apk_path}' for read-only verification (exit {pull_res.returncode})."
+                )
+            return verify_apk_before_install(
+                pulled_apk,
+                expected_package_id=safe_pkg,
+                build_manifest_path=build_manifest_path,
+                expected_apk_sha256=expected_apk_sha256,
+                trusted_signing_cert_sha256=trusted_signing_cert_sha256,
+                apksigner_binary=apksigner_binary,
+                aapt2_binary=aapt2_binary,
+                require_apksigner=require_apksigner,
+                require_aapt2=require_aapt2,
+                runner=self.runner,
+            )
+
+    def verify_imported_game_setup(
+        self,
+        serial: str,
+        package_id: str,
+        *,
+        expected_rimworld_version_full: str,
+    ) -> dict[str, Any]:
+        """Read-only verify that owner-controlled on-device Port17 game import completed (`PAYLOAD=port` setup gate).
+
+        Never copies proprietary game assemblies or `Assets.zip` off the device; inspects small setup
+        marker text files (`setup/result.txt`, `game/port-setup.txt`, `game/Version.txt`) and verifies
+        non-empty presence of required game artifacts.
+        """
+        safe_serial = validate_adb_serial(serial)
+        safe_pkg = self._assert_safe_package(package_id)
+        base_remote = f"/sdcard/Android/data/{safe_pkg}/files"
+        blockers: list[str] = []
+
+        with tempfile.TemporaryDirectory(prefix="ca_setup_check_") as tmpdir:
+            tmp = Path(tmpdir)
+            result_local = tmp / "result.txt"
+            port_setup_local = tmp / "port-setup.txt"
+            version_local = tmp / "Version.txt"
+
+            setup_result_state = self.probe_remote_path_state(safe_serial, f"{base_remote}/setup/result.txt", safe_pkg)
+            port_setup_state = self.probe_remote_path_state(safe_serial, f"{base_remote}/game/port-setup.txt", safe_pkg)
+            version_state = self.probe_remote_path_state(safe_serial, f"{base_remote}/game/Version.txt", safe_pkg)
+
+            setup_status_line: str | None = None
+            if setup_result_state == "file":
+                r_pull = self.pull_isolated_file(safe_serial, f"{base_remote}/setup/result.txt", result_local, safe_pkg)
+                if r_pull.returncode == 0 and result_local.is_file():
+                    lines = [ln.strip() for ln in result_local.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+                    setup_status_line = lines[0] if lines else None
+            if setup_status_line != "ok":
+                blockers.append(
+                    f"On-device Port17 game import has not completed (`setup/result.txt` status={setup_status_line!r}); "
+                    f"PAYLOAD=port APKs contain zero game files until the owner launches '{safe_pkg}' once and imports "
+                    "their verified RimWorld 1.7 installation on the device."
+                )
+
+            setup_rules_hash: str | None = None
+            port_setup_version: str | None = None
+            if port_setup_state == "file":
+                ps_pull = self.pull_isolated_file(safe_serial, f"{base_remote}/game/port-setup.txt", port_setup_local, safe_pkg)
+                if ps_pull.returncode == 0 and port_setup_local.is_file():
+                    ps_lines = [ln.strip() for ln in port_setup_local.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+                    if len(ps_lines) >= 2:
+                        setup_rules_hash, port_setup_version = ps_lines[0], ps_lines[1]
+            if not setup_rules_hash or not port_setup_version:
+                blockers.append("Missing or incomplete `game/port-setup.txt` from PortSetup on-device preparation.")
+
+            imported_version_full: str | None = None
+            if version_state == "file":
+                v_pull = self.pull_isolated_file(safe_serial, f"{base_remote}/game/Version.txt", version_local, safe_pkg)
+                if v_pull.returncode == 0 and version_local.is_file():
+                    v_lines = [ln.strip() for ln in version_local.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+                    imported_version_full = v_lines[0] if v_lines else None
+            if not imported_version_full:
+                blockers.append("Missing or empty `game/Version.txt` inside isolated lab package on device.")
+            elif imported_version_full != expected_rimworld_version_full:
+                blockers.append(
+                    f"Imported on-device RimWorld version '{imported_version_full}' does not match pinned "
+                    f"'{expected_rimworld_version_full}'."
+                )
+            if port_setup_version and imported_version_full and port_setup_version != imported_version_full:
+                blockers.append(
+                    f"On-device `port-setup.txt` version '{port_setup_version}' disagrees with `game/Version.txt` '{imported_version_full}'."
+                )
+
+            for req_rel in READABLE_SETUP_PROBE_FILES:
+                if not self.probe_remote_nonempty_file(safe_serial, f"{base_remote}/{req_rel}", safe_pkg):
+                    blockers.append(f"Required imported game artifact '{req_rel}' is missing or empty on device.")
+
+        ok = len(blockers) == 0
+        return {
+            "ok": ok,
+            "status": "LOCAL_VERIFIED" if ok else "LOCAL_REQUIRED",
+            "imported_rimworld_version_full": imported_version_full,
+            "imported_rimworld_build": imported_version_full.split()[0] if imported_version_full else None,
+            "port_setup_rules_hash": setup_rules_hash,
+            "blockers": blockers,
+        }
 
     def pull_isolated_file(
         self,
@@ -1056,9 +1358,10 @@ class SafeAdbClient:
         trusted_signing_cert_sha256: str | None = None,
         apksigner_binary: Path | None = None,
         aapt2_binary: Path | None = None,
-        require_apksigner: bool = False,
+        require_apksigner: bool = True,
+        require_aapt2: bool = True,
     ) -> Any:
-        """Verify actual APK manifest package ID, trusted digest, and lab signing cert BEFORE installing."""
+        """Cryptographically verify APK manifest package ID, trusted digest, and lab signing cert BEFORE installing."""
         safe_serial = validate_adb_serial(serial)
         safe_pkg = self._assert_safe_package(package_id)
         self._assert_write_authorized(f"install isolated test APK ({safe_pkg})")
@@ -1072,6 +1375,7 @@ class SafeAdbClient:
             apksigner_binary=apksigner_binary,
             aapt2_binary=aapt2_binary,
             require_apksigner=require_apksigner,
+            require_aapt2=require_aapt2,
             runner=self.runner,
         )
         return self._run_adb(["install", "-r", str(apk_file)], serial=safe_serial, timeout=180.0)

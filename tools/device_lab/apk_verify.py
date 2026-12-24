@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import struct
@@ -44,6 +45,9 @@ APKSIGNER_CERT_SHA256_RE = re.compile(
     re.IGNORECASE,
 )
 AAPT2_BADGING_PKG_RE = re.compile(r"package:\s+name='([^']+)'")
+KEYTOOL_CERT_SHA256_RE = re.compile(
+    r"\bSHA256:\s*((?:[0-9A-Fa-f]{2}:){31}[0-9A-Fa-f]{2})\b"
+)
 
 # Known default Android SDK debug certificate CN=Android Debug common test marker check
 UNTRUSTED_CERT_DIGESTS: frozenset[str] = frozenset(
@@ -330,6 +334,70 @@ def extract_apk_signing_cert_sha256s(apk_path: Path) -> list[str]:
     raise ValueError("APK Signing Block contains neither v2 (0x7109871a) nor v3 (0xf05368c0) signature.")
 
 
+def resolve_pinned_sdk_tools(deps_dir: Path) -> dict[str, Path | None]:
+    """Locate pinned Port17 SDK build-tools (`34.0.0`) and Temurin JDK (`11.0.14.1+1`) binaries."""
+    bt_dir = deps_dir / "android-sdk" / "build-tools" / "34.0.0"
+    jdk_bin = deps_dir / "jdk-11.0.14.1+1" / "bin"
+    apksigner_candidates = [bt_dir / ("apksigner.bat" if os.name == "nt" else "apksigner"), bt_dir / "apksigner"]
+    aapt2_candidates = [bt_dir / ("aapt2.exe" if os.name == "nt" else "aapt2"), bt_dir / "aapt2"]
+    keytool_candidates = [jdk_bin / ("keytool.exe" if os.name == "nt" else "keytool"), jdk_bin / "keytool"]
+
+    def _first_file(cands: list[Path]) -> Path | None:
+        for p in cands:
+            if p.is_file() and not p.is_symlink():
+                return p
+        return None
+
+    return {
+        "apksigner": _first_file(apksigner_candidates),
+        "aapt2": _first_file(aapt2_candidates),
+        "keytool": _first_file(keytool_candidates),
+    }
+
+
+def extract_keystore_cert_sha256(
+    keystore_path: Path,
+    *,
+    keytool_binary: Path,
+    ks_pass_env: str = "PORT17_KS_PASS",
+    alias: str = "port",
+    runner: CommandRunner | None = None,
+) -> str:
+    """Read the trusted signing certificate SHA-256 directly from the dedicated lab keystore via `keytool`.
+
+    Never passes secret values on the command line (`-storepass:env <VAR>` only).
+    """
+    if not keystore_path.is_file() or keystore_path.is_symlink():
+        raise FileNotFoundError("Dedicated lab signing keystore file does not exist or is a symlink.")
+    if not keytool_binary.is_file() or keytool_binary.is_symlink():
+        raise FileNotFoundError("Pinned JDK keytool binary does not exist.")
+    if not os.environ.get(ks_pass_env):
+        raise PermissionError(f"{ks_pass_env} environment variable must be set to inspect lab keystore certificate.")
+
+    cmd_runner = runner or SubprocessRunner()
+    res = cmd_runner.run(
+        [
+            str(keytool_binary),
+            "-list",
+            "-v",
+            "-keystore",
+            str(keystore_path),
+            "-alias",
+            alias,
+            "-storepass:env",
+            ks_pass_env,
+        ],
+        timeout=20.0,
+    )
+    if res.returncode != 0 or getattr(res, "timed_out", False):
+        raise PermissionError(f"keytool failed to inspect dedicated lab keystore (exit {res.returncode}).")
+    m = KEYTOOL_CERT_SHA256_RE.search(res.stdout)
+    if not m:
+        raise PermissionError("keytool output did not contain a valid SHA256 certificate fingerprint.")
+    hex64 = m.group(1).replace(":", "").lower()
+    return normalize_sha256_digest(hex64, label="lab keystore certificate")
+
+
 def load_trusted_build_manifest(manifest_path: Path) -> dict[str, Any]:
     """Load and structurally validate a Device Lab build manifest JSON."""
     if not manifest_path.is_file() or manifest_path.is_symlink():
@@ -347,7 +415,11 @@ def load_trusted_build_manifest(manifest_path: Path) -> dict[str, Any]:
         "apk_sha256": apk_sha,
         "signing_cert_sha256": cert_sha,
         "upstream_commit": raw.get("upstream_commit"),
+        "rimworld_version": raw.get("rimworld_version"),
+        "rimworld_version_full": raw.get("rimworld_version_full"),
+        "modprep_rules_version": raw.get("modprep_rules_version"),
         "apk_name": raw.get("apk_name"),
+        "keystore_fingerprint_bound": bool(raw.get("keystore_fingerprint_bound", False)),
     }
 
 
@@ -360,7 +432,8 @@ def verify_apk_before_install(
     trusted_signing_cert_sha256: str | None = None,
     apksigner_binary: Path | None = None,
     aapt2_binary: Path | None = None,
-    require_apksigner: bool = False,
+    require_apksigner: bool = True,
+    require_aapt2: bool = True,
     runner: CommandRunner | None = None,
 ) -> dict[str, Any]:
     """Fail-closed verification of APK package ID, artifact digest, and lab signing identity.
@@ -438,9 +511,9 @@ def verify_apk_before_install(
 
     cmd_runner = runner or SubprocessRunner()
     aapt2_verified = False
-    if aapt2_binary is not None and aapt2_binary.is_file():
+    if aapt2_binary is not None and aapt2_binary.is_file() and not aapt2_binary.is_symlink():
         aapt_res = cmd_runner.run([str(aapt2_binary), "dump", "badging", str(apk_path)], timeout=20.0)
-        if aapt_res.returncode != 0:
+        if aapt_res.returncode != 0 or getattr(aapt_res, "timed_out", False):
             raise PermissionError(f"aapt2 manifest verification failed (exit {aapt_res.returncode}).")
         m_pkg = AAPT2_BADGING_PKG_RE.search(aapt_res.stdout)
         if not m_pkg or m_pkg.group(1) != safe_pkg:
@@ -448,14 +521,18 @@ def verify_apk_before_install(
                 f"aapt2 reported package '{m_pkg.group(1) if m_pkg else None}', expected '{safe_pkg}'."
             )
         aapt2_verified = True
+    elif require_aapt2:
+        raise PermissionError(
+            "Pinned Android SDK aapt2 binary is required for manifest verification before live install or run."
+        )
 
     apksigner_verified = False
-    if apksigner_binary is not None and apksigner_binary.is_file():
+    if apksigner_binary is not None and apksigner_binary.is_file() and not apksigner_binary.is_symlink():
         sig_res = cmd_runner.run(
             [str(apksigner_binary), "verify", "--print-certs", str(apk_path)],
             timeout=30.0,
         )
-        if sig_res.returncode != 0:
+        if sig_res.returncode != 0 or getattr(sig_res, "timed_out", False):
             raise PermissionError(
                 f"apksigner cryptographic verification failed (exit {sig_res.returncode}): {sig_res.stderr.strip()}"
             )
@@ -466,7 +543,9 @@ def verify_apk_before_install(
             )
         apksigner_verified = True
     elif require_apksigner:
-        raise PermissionError("apksigner binary is required for cryptographic APK verification before live install.")
+        raise PermissionError(
+            "Pinned Android SDK apksigner binary is required for cryptographic APK signature verification."
+        )
 
     return {
         "verified": True,

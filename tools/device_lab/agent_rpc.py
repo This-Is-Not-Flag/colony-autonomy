@@ -5,13 +5,13 @@ Protocol verified against pinned Port17 `mobile/Agent.cs` & `mobile/Entry.cs`:
   `Verse.UIRoot_Entry.Init` runs (after XML defs and mod assemblies load). `Touch.Update()` calls
   `Agent.Update()` every UI frame, checking `<ext>/game/agent.txt` immediately on frame 1 and
   every 60 frames thereafter.
-- Pre-launch staging: `AgentSession` stages `<ext>/game/agent.txt` (`<port> <token>`, token >= 16
-  chars) and configures a non-rebinding `adb forward` BEFORE launching `MainActivity`, then
-  polls `wait_until_ready()` with bounded timeout, PID liveness, and thermal guard callbacks
-  rather than assuming an immediate post-launch socket responds before `UIRoot_Entry.Init`.
-- Teardown: `AgentSession.close()` attempts every owned resource (`agent.txt`, `agentcmd.txt`,
-  and owned `adb forward`) independently even if earlier teardown steps fail, recording all
-  `cleanup_errors`.
+- Pre-launch staging & ownership: `AgentSession` probes whether `agent.txt` or `agentcmd.txt`
+  pre-existed on the device (backing them up if present rather than blindly deleting non-owned files),
+  stages `<ext>/game/agent.txt` (`<port> <token>`, token >= 16 chars), and configures an owned
+  non-rebinding `adb forward` BEFORE launching `MainActivity`.
+- Teardown: `AgentSession.close()` restores any pre-existing backup (retaining the local backup file
+  if restoration fails), removes only files created by this session, and removes the owned `adb forward`
+  independently even if earlier teardown steps fail.
 """
 
 from __future__ import annotations
@@ -122,13 +122,7 @@ class AgentRpcClient:
         sleep_fn: Callable[[float], None] = time.sleep,
         clock_fn: Callable[[], float] = time.monotonic,
     ) -> dict[str, Any]:
-        """Poll `ping()` / `state()` until `PortMobile.Agent` is listening and reaches target state.
-
-        Note: `adb forward` accepts TCP connections on the host before `PortMobile.Agent` binds on
-        the phone (immediately closing the stream with empty EOF), so transient `OSError` / empty
-        responses are retried up to `timeout_s` while invoking `health_check()` (thermal + PID) on
-        every iteration.
-        """
+        """Poll `ping()` / `state()` until `PortMobile.Agent` is listening and reaches target state."""
         if timeout_s <= 0:
             raise ValueError("timeout_s must be positive.")
         deadline = clock_fn() + timeout_s
@@ -160,7 +154,7 @@ class AgentRpcClient:
 
 
 class AgentSession:
-    """Context manager that provisions temporary `agent.txt` + owned `adb forward` and ALWAYS cleans up."""
+    """Context manager that provisions temporary `agent.txt` + owned `adb forward` with backup-aware teardown."""
 
     def __init__(
         self,
@@ -171,6 +165,7 @@ class AgentSession:
         local_port: int = 18765,
         remote_port: int = 18765,
         timeout_s: float = 10.0,
+        backups_dir: Path | None = None,
     ) -> None:
         self.adb = adb
         self.serial = serial
@@ -178,11 +173,16 @@ class AgentSession:
         self.local_port = local_port
         self.remote_port = remote_port
         self.timeout_s = timeout_s
+        self.backups_dir = backups_dir
         self.remote_agent_file = f"/sdcard/Android/data/{self.package_id}/files/game/agent.txt"
         self.remote_agentcmd_file = f"/sdcard/Android/data/{self.package_id}/files/game/agentcmd.txt"
         self._token = generate_ephemeral_token()
         self._forward_active = False
-        self._agent_file_pushed = False
+        self._agent_file_owned = False
+        self._agentcmd_preexisted = False
+        self._agent_backup_path: Path | None = None
+        self._agentcmd_backup_path: Path | None = None
+        self.retained_backups: list[str] = []
         self.client: AgentRpcClient | None = None
         self.cleanup_errors: list[str] = []
 
@@ -192,17 +192,44 @@ class AgentSession:
             local_file = Path(tmpdir) / "agent.txt"
             local_file.write_text(content, encoding="utf-8")
             try:
+                # Probe pre-existing agent.txt / agentcmd.txt so we never destroy prior lab files without backup
+                agent_state = self.adb.probe_remote_path_state(self.serial, self.remote_agent_file, self.package_id)
+                if agent_state == "directory":
+                    raise RuntimeError("Unexpected directory at game/agent.txt.")
+                if agent_state == "file":
+                    if self.backups_dir is None:
+                        raise RuntimeError("Refused overwriting pre-existing game/agent.txt without backup directory.")
+                    self.backups_dir.mkdir(parents=True, exist_ok=True)
+                    b_path = self.backups_dir / "agent.txt.bak"
+                    b_res = self.adb.pull_isolated_file(self.serial, self.remote_agent_file, b_path, self.package_id)
+                    if b_res.returncode != 0 or not b_path.is_file():
+                        raise RuntimeError(f"Failed backing up pre-existing agent.txt (exit {b_res.returncode}).")
+                    self._agent_backup_path = b_path
+
+                cmd_state = self.adb.probe_remote_path_state(self.serial, self.remote_agentcmd_file, self.package_id)
+                if cmd_state == "directory":
+                    raise RuntimeError("Unexpected directory at game/agentcmd.txt.")
+                if cmd_state == "file":
+                    self._agentcmd_preexisted = True
+                    if self.backups_dir is not None:
+                        self.backups_dir.mkdir(parents=True, exist_ok=True)
+                        cb_path = self.backups_dir / "agentcmd.txt.bak"
+                        cb_res = self.adb.pull_isolated_file(self.serial, self.remote_agentcmd_file, cb_path, self.package_id)
+                        if cb_res.returncode != 0 or not cb_path.is_file():
+                            raise RuntimeError(f"Failed backing up pre-existing agentcmd.txt (exit {cb_res.returncode}).")
+                        self._agentcmd_backup_path = cb_path
+
                 fwd_res = self.adb.forward_loopback_port(self.serial, self.local_port, self.remote_port)
                 if fwd_res.returncode != 0:
                     raise RuntimeError(f"Failed to configure adb forward: {fwd_res.stderr.strip()}")
                 self._forward_active = True
 
+                self._agent_file_owned = True
                 push_res = self.adb.push_isolated_file(
                     self.serial, str(local_file), self.remote_agent_file, self.package_id
                 )
                 if push_res.returncode != 0:
                     raise RuntimeError(f"Failed to push temporary agent.txt: {push_res.stderr.strip()}")
-                self._agent_file_pushed = True
             except BaseException:
                 self.close()
                 raise
@@ -216,22 +243,62 @@ class AgentSession:
         return self.client
 
     def close(self) -> None:
-        """Best-effort teardown of every owned resource even if an earlier cleanup action fails."""
-        if self._agent_file_pushed:
-            for remote_target, label in (
-                (self.remote_agent_file, "agent.txt"),
-                (self.remote_agentcmd_file, "agentcmd.txt"),
-            ):
+        """Best-effort teardown of every owned resource, restoring backups and retaining failed restores."""
+        if self._agent_file_owned:
+            if self._agent_backup_path is not None and self._agent_backup_path.is_file():
                 try:
-                    res = self.adb.remove_isolated_file(self.serial, remote_target, self.package_id)
+                    res = self.adb.push_isolated_file(
+                        self.serial, self._agent_backup_path, self.remote_agent_file, self.package_id
+                    )
                     if getattr(res, "timed_out", False) or res.returncode != 0:
-                        self.cleanup_errors.append(f"remove {label} failed (exit {res.returncode})")
+                        self.retained_backups.append(str(self._agent_backup_path))
+                        self.cleanup_errors.append(
+                            f"restore agent.txt failed (exit {res.returncode}); backup retained at {self._agent_backup_path.name}"
+                        )
+                    else:
+                        self._agent_backup_path.unlink(missing_ok=True)
+                except BaseException as exc:  # noqa: BLE001
+                    self.retained_backups.append(str(self._agent_backup_path))
+                    self.cleanup_errors.append(
+                        f"restore agent.txt exception ({exc}); backup retained at {self._agent_backup_path.name}"
+                    )
+            else:
+                try:
+                    res = self.adb.remove_isolated_file(self.serial, self.remote_agent_file, self.package_id)
+                    if getattr(res, "timed_out", False) or res.returncode != 0:
+                        self.cleanup_errors.append(f"remove agent.txt failed (exit {res.returncode})")
                 except BaseException as exc:  # noqa: BLE001
                     if isinstance(exc, KeyboardInterrupt):
-                        self.cleanup_errors.append(f"remove {label} interrupted")
+                        self.cleanup_errors.append("remove agent.txt interrupted")
                     else:
-                        self.cleanup_errors.append(f"remove {label} exception: {exc}")
-            self._agent_file_pushed = False
+                        self.cleanup_errors.append(f"remove agent.txt exception: {exc}")
+
+            if self._agentcmd_backup_path is not None and self._agentcmd_backup_path.is_file():
+                try:
+                    res = self.adb.push_isolated_file(
+                        self.serial, self._agentcmd_backup_path, self.remote_agentcmd_file, self.package_id
+                    )
+                    if getattr(res, "timed_out", False) or res.returncode != 0:
+                        self.retained_backups.append(str(self._agentcmd_backup_path))
+                        self.cleanup_errors.append(
+                            f"restore agentcmd.txt failed (exit {res.returncode}); backup retained"
+                        )
+                    else:
+                        self._agentcmd_backup_path.unlink(missing_ok=True)
+                except BaseException as exc:  # noqa: BLE001
+                    self.retained_backups.append(str(self._agentcmd_backup_path))
+                    self.cleanup_errors.append(f"restore agentcmd.txt exception ({exc}); backup retained")
+            elif not self._agentcmd_preexisted:
+                try:
+                    st = self.adb.probe_remote_path_state(self.serial, self.remote_agentcmd_file, self.package_id)
+                    if st == "file":
+                        res = self.adb.remove_isolated_file(self.serial, self.remote_agentcmd_file, self.package_id)
+                        if getattr(res, "timed_out", False) or res.returncode != 0:
+                            self.cleanup_errors.append(f"remove agentcmd.txt failed (exit {res.returncode})")
+                except BaseException as exc:  # noqa: BLE001
+                    self.cleanup_errors.append(f"agentcmd.txt cleanup check failed: {exc}")
+
+            self._agent_file_owned = False
 
         if self._forward_active:
             try:

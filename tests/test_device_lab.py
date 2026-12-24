@@ -1,4 +1,4 @@
-"""Unit, dry-run, safety-guard, and CA-002-R1 regression tests for CA Device Lab (`tools/device_lab/`)."""
+"""Unit, dry-run, safety-guard, CA-002-R1, and CA-002-R2 regression tests for CA Device Lab (`tools/device_lab/`)."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import shlex
 import socket
@@ -15,6 +16,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 import zipfile
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -45,12 +47,22 @@ from tools.device_lab.apk_verify import (
     APK_SIG_SCHEME_V3_ID,
     extract_apk_manifest_package,
     extract_apk_signing_cert_sha256s,
+    extract_keystore_cert_sha256,
     verify_apk_before_install,
 )
 from tools.device_lab.builder import PORT17_BUILD_STEPS, build_port17_test_apk, stage_smoke_test_mod
 from tools.device_lab.cli import main as cli_main
 from tools.device_lab.command_runner import SubprocessRunner
-from tools.device_lab.integrity import sha256_file, verify_port17_checkout, verify_rimworld_installation
+from tools.device_lab.integrity import (
+    REQUIRED_RIMWORLD_17_BASE_FILES,
+    REQUIRED_RIMWORLD_DATA_MARKER,
+    WINDOWING_ASSEMBLY_NAME,
+    load_port17_lock,
+    sha256_file,
+    verify_harmony_assembly,
+    verify_port17_checkout,
+    verify_rimworld_installation,
+)
 from tools.device_lab.models import (
     CommandResult,
     DEFAULT_TEST_PACKAGE,
@@ -68,7 +80,10 @@ from tools.device_lab.models import (
 )
 from tools.device_lab.parsers import (
     aggregate_steady_state_samples,
+    parse_applied_graphics_evidence,
+    parse_mods_config_xml,
     parse_perf_log_lines,
+    parse_perf_timeline_events,
     parse_scene_set_events,
     parse_smoke_mod_markers,
     parse_startup_ms,
@@ -79,6 +94,8 @@ from tools.device_lab.redactor import (
     redact_text,
 )
 from tools.device_lab.runner import (
+    OwnedDeviceMutationScope,
+    build_isolated_mods_config_xml,
     check_thermal_guard,
     cleanup_temporary_device_state,
     execute_cleanup_plan,
@@ -89,6 +106,59 @@ from tools.device_lab.runner import (
     run_smoke_workflow,
     validate_lab_save_name,
 )
+
+VALID_MINIMAL_RWS_XML = (
+    '<?xml version="1.0" encoding="utf-8"?>\n'
+    "<savegame><meta><gameVersion>1.7.5028 rev893</gameVersion></meta></savegame>\n"
+)
+
+
+def _build_minimal_pe_dll_bytes(extra_ascii: bytes = b"") -> bytes:
+    """Build a minimal non-executable PE (`MZ` + `PE\\0\\0`) stub for deterministic input checks."""
+    pe_offset = 0x40
+    header = b"MZ" + (b"\x00" * (0x3C - 2)) + struct.pack("<I", pe_offset)
+    body = b"PE\x00\x00" + (b"\x00" * 64) + extra_ascii
+    if len(header) + len(body) < 160:
+        body += b"\x00" * (160 - len(header) - len(body))
+    return header + body
+
+
+def _write_valid_harmony_304_dll(path: Path, *, version_text: str = "3.0.4") -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    marker = f"0Harmony HarmonyLib {version_text}".encode("ascii")
+    path.write_bytes(_build_minimal_pe_dll_bytes(marker))
+    return path
+
+
+def _populate_valid_rimworld_5028_dir(
+    rw_dir: Path,
+    *,
+    version_line: str = "1.7.5028 rev893\n",
+) -> Path:
+    """Populate a synthetic directory matching all 18 Port17 v2026.12.05 build-input file contracts."""
+    rw_dir.mkdir(parents=True, exist_ok=True)
+    for rel_name in (*REQUIRED_RIMWORLD_17_BASE_FILES, WINDOWING_ASSEMBLY_NAME):
+        target = rw_dir / rel_name
+        if rel_name == "Version.txt":
+            target.write_text(version_line, encoding="utf-8")
+        elif rel_name == "RimWorld.runtimeconfig.json":
+            target.write_text('{"runtimeOptions":{"tfm":"net10.0"}}\n', encoding="utf-8")
+        elif rel_name == "RimWorld.deps.json":
+            target.write_text('{"targets":{}}\n', encoding="utf-8")
+        elif rel_name == "Assets.zip":
+            zbuf = io.BytesIO()
+            with zipfile.ZipFile(zbuf, "w", compression=zipfile.ZIP_STORED) as zf:
+                zf.writestr("placeholder.txt", "clean-room-test")
+            target.write_bytes(zbuf.getvalue())
+        elif rel_name.endswith(".dll"):
+            target.write_bytes(_build_minimal_pe_dll_bytes(rel_name.encode("ascii")))
+    about_xml = rw_dir / REQUIRED_RIMWORLD_DATA_MARKER
+    about_xml.parent.mkdir(parents=True, exist_ok=True)
+    about_xml.write_text(
+        "<ModMetaData><name>Core</name><packageId>ludeon.rimworld</packageId></ModMetaData>\n",
+        encoding="utf-8",
+    )
+    return rw_dir
 
 
 def _encode_minimal_axml_manifest(package_name: str) -> bytes:
@@ -129,31 +199,30 @@ def _encode_minimal_axml_manifest(package_name: str) -> bytes:
         + pool_data
     )
 
-    # RES_XML_START_ELEMENT_TYPE (0x0102): 16-byte ResXMLTree_node header + 20-byte attrExt + 20-byte attribute
     elem_header_size = 16
     elem_chunk_size = 16 + 20 + 20
     no_entry = 0xFFFFFFFF
     elem_node = struct.pack("<HHIII", 0x0102, elem_header_size, elem_chunk_size, 1, no_entry)
     elem_ext = struct.pack(
         "<IIHHHHHH",
-        no_entry,  # ns
-        0,  # name -> "manifest"
-        20,  # attributeStart
-        20,  # attributeSize
-        1,  # attributeCount
+        no_entry,
+        0,  # "manifest"
+        20,
+        20,
+        1,
         0,
         0,
         0,
     )
     attr_pkg = struct.pack(
         "<IIIHBBI",
-        no_entry,  # ns
-        1,  # name -> "package"
-        2,  # rawValue -> package_name
-        8,  # Res_value.size
-        0,  # res0
+        no_entry,
+        1,  # "package"
+        2,  # package_name
+        8,
+        0,
         0x03,  # TYPE_STRING
-        2,  # data -> package_name
+        2,
     )
     elem_chunk = elem_node + elem_ext + attr_pkg
 
@@ -204,7 +273,6 @@ def _build_synthetic_apk_bytes(
 
     def _make_der(seed: bytes) -> bytes:
         body = hashlib.sha512(seed).digest()
-        # Valid ASN.1 DER SEQUENCE tag 0x30 + short length
         return bytes([0x30, len(body)]) + body
 
     if signed_v2_cert_seed is not None:
@@ -240,16 +308,120 @@ def _build_synthetic_apk_bytes(
     return signed_apk, primary_cert_sha
 
 
+def _format_keytool_sha256(cert_sha256: str) -> str:
+    raw_hex = cert_sha256.split(":", 1)[-1].upper()
+    colon_pairs = ":".join(raw_hex[i : i + 2] for i in range(0, 64, 2))
+    return f"Certificate fingerprints:\n\t SHA256: {colon_pairs}\n"
+
+
+def _stage_verified_lab_apk_and_sdk_tools(
+    lab_paths: LabPaths,
+    *,
+    package_name: str = DEFAULT_TEST_PACKAGE,
+    cert_seed: bytes = b"ca-device-lab-keystore-cert-v1",
+) -> dict[str, object]:
+    """Create stub pinned SDK/JDK binaries and a verified lab APK + build manifest inside `lab_paths`."""
+    lab_paths.ensure_dirs()
+    bt_dir = lab_paths.deps_dir / "android-sdk" / "build-tools" / "34.0.0"
+    jdk_bin = lab_paths.deps_dir / "jdk-11.0.14.1+1" / "bin"
+    bt_dir.mkdir(parents=True, exist_ok=True)
+    jdk_bin.mkdir(parents=True, exist_ok=True)
+    (lab_paths.deps_dir / ".fetched").mkdir(parents=True, exist_ok=True)
+
+    for tool_path in (
+        bt_dir / "apksigner",
+        bt_dir / "apksigner.bat",
+        bt_dir / "aapt2",
+        bt_dir / "aapt2.exe",
+        jdk_bin / "keytool",
+        jdk_bin / "keytool.exe",
+    ):
+        tool_path.write_text("stub-binary\n", encoding="utf-8")
+
+    apk_bytes, cert_sha = _build_synthetic_apk_bytes(package_name, signed_v2_cert_seed=cert_seed)
+    assert cert_sha is not None
+    apk_path = lab_paths.staged_apk_path(package_name)
+    apk_path.write_bytes(apk_bytes)
+    apk_sha = f"sha256:{sha256_file(apk_path)}"
+    manifest_path = lab_paths.build_manifest_path(package_name)
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "test_package": package_name,
+                "apk_sha256": apk_sha,
+                "signing_cert_sha256": cert_sha,
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    raw_hex = cert_sha.split(":", 1)[1]
+    return {
+        "apk_path": apk_path,
+        "apk_bytes": apk_bytes,
+        "apk_sha256": apk_sha,
+        "cert_sha256": cert_sha,
+        "manifest_path": manifest_path,
+        "apksigner_path": bt_dir / ("apksigner.bat" if os.name == "nt" else "apksigner"),
+        "aapt2_path": bt_dir / ("aapt2.exe" if os.name == "nt" else "aapt2"),
+        "keytool_path": jdk_bin / ("keytool.exe" if os.name == "nt" else "keytool"),
+        "apksigner_stdout": f"Signer #1 certificate SHA-256 digest: {raw_hex}\n",
+        "aapt2_stdout": f"package: name='{package_name}' versionCode='1' versionName='1.0'\n",
+        "keytool_stdout": _format_keytool_sha256(cert_sha),
+    }
+
+
+def _canonicalize_remote(path_str: str) -> str:
+    unquoted = path_str.strip().strip("'")
+    if unquoted.startswith("/sdcard/"):
+        return "/storage/emulated/0/" + unquoted[len("/sdcard/") :]
+    return unquoted
+
+
+def _default_imported_remote_fs(
+    package_id: str = DEFAULT_TEST_PACKAGE,
+    *,
+    rimworld_version_full: str = "1.7.5028 rev893",
+    setup_result: str = "ok",
+) -> dict[str, bytes]:
+    """Build an in-memory remote filesystem representing a completed on-device `PortSetup` import."""
+    base = f"/storage/emulated/0/Android/data/{package_id}/files"
+    return {
+        f"{base}/setup/result.txt": f"{setup_result}\n".encode("utf-8"),
+        f"{base}/game/port-setup.txt": f"0123456789abcdef\n{rimworld_version_full}\n".encode("utf-8"),
+        f"{base}/game/Version.txt": f"{rimworld_version_full}\n".encode("utf-8"),
+        f"{base}/game/Assembly-CSharp.dll": _build_minimal_pe_dll_bytes(b"Assembly-CSharp"),
+        f"{base}/game/Assets.zip": b"PK\x03\x04stub-assets",
+        f"{base}/game/Data/Core/About/About.xml": b"<ModMetaData><packageId>ludeon.rimworld</packageId></ModMetaData>\n",
+        f"{base}/logs/stderr.txt": b"",
+        f"{base}/{RIMWORLD_DATA_REL}/Config/Prefs.xml": (
+            b"<PrefsData><uiScale>1.0</uiScale><plantWindSway>true</plantWindSway></PrefsData>\n"
+        ),
+    }
+
+
 class FakeCommandRunner:
-    """Deterministic stub CommandRunner with safe remote symlink/realpath defaults and optional callback."""
+    """Deterministic stub CommandRunner simulating remote `/system/bin/sh` quoting, APK tools, and virtual remote FS."""
 
     def __init__(
         self,
         responses: dict[str, CommandResult] | None = None,
         handler: Callable[[list[str]], CommandResult | None] | None = None,
+        *,
+        remote_fs: dict[str, bytes] | None = None,
+        installed_apk_bytes: bytes | None = None,
+        installed_package_id: str = DEFAULT_TEST_PACKAGE,
+        installed_cert_sha256: str | None = None,
     ) -> None:
         self.responses = responses or {}
         self.handler = handler
+        self.remote_fs: dict[str, bytes] = (
+            dict(remote_fs) if remote_fs is not None else _default_imported_remote_fs(installed_package_id)
+        )
+        self.installed_apk_bytes = installed_apk_bytes
+        self.installed_package_id = installed_package_id
+        self.installed_cert_sha256 = installed_cert_sha256
         self.calls: list[list[str]] = []
 
     def run(self, cmd, *, timeout=30.0, cwd=None, env=None) -> CommandResult:
@@ -263,19 +435,133 @@ class FakeCommandRunner:
         for key, result in self.responses.items():
             if key in joined:
                 return result
-        # Default Android shell `test -L <path>` -> 1 (not a symlink)
-        if len(cmd_list) >= 4 and cmd_list[-4:-1] == ["shell", "test", "-L"]:
-            return CommandResult(command=cmd_list, returncode=1, stdout="", stderr="", duration_s=0.01)
-        # Default Android shell `realpath -m <quoted_path>` -> canonical storage path
-        if len(cmd_list) >= 4 and cmd_list[-4:-1] == ["shell", "realpath", "-m"]:
-            unquoted = cmd_list[-1].strip("'")
-            canonical = unquoted.replace("/sdcard/", "/storage/emulated/0/", 1)
-            return CommandResult(command=cmd_list, returncode=0, stdout=f"{canonical}\n", stderr="", duration_s=0.01)
+
+        # Simulate `apksigner verify --print-certs` and `aapt2 dump badging` when installed_apk_bytes/cert configured
+        if "verify" in cmd_list and "--print-certs" in cmd_list and self.installed_cert_sha256 is not None:
+            raw_hex = self.installed_cert_sha256.split(":", 1)[-1]
+            return CommandResult(
+                cmd_list,
+                0,
+                f"Signer #1 certificate SHA-256 digest: {raw_hex}\n",
+                "",
+                0.01,
+            )
+        if "dump" in cmd_list and "badging" in cmd_list and self.installed_apk_bytes is not None:
+            return CommandResult(
+                cmd_list,
+                0,
+                f"package: name='{self.installed_package_id}' versionCode='1'\n",
+                "",
+                0.01,
+            )
+
+        # Simulate `adb [-s <SER>] ...` subcommands against `self.remote_fs`
+        if "shell" in cmd_list:
+            sh_idx = cmd_list.index("shell")
+            remote_tokens_raw = cmd_list[sh_idx + 1 :]
+            remote_cmd_str = " ".join(remote_tokens_raw)
+
+            # Realistic Android `/system/bin/sh -c` tokenization for `date`
+            if remote_tokens_raw and remote_tokens_raw[0] == "date":
+                parsed_remote = shlex.split(remote_cmd_str)
+                if len(parsed_remote) != 2 or not parsed_remote[1].startswith("+"):
+                    return CommandResult(
+                        cmd_list,
+                        1,
+                        "",
+                        f"date: unexpected operands in remote sh: {parsed_remote!r}\n",
+                        0.01,
+                    )
+                return CommandResult(cmd_list, 0, "2026-12-24 12:00:00.000\n", "", 0.01)
+
+            if remote_tokens_raw[:2] == ["test", "-L"]:
+                return CommandResult(cmd_list, 1, "", "", 0.01)
+
+            if remote_tokens_raw[:2] == ["realpath", "-m"] and len(remote_tokens_raw) >= 3:
+                canonical = _canonicalize_remote(remote_tokens_raw[2])
+                return CommandResult(cmd_list, 0, f"{canonical}\n", "", 0.01)
+
+            if remote_tokens_raw[:2] == ["pm", "path"] and len(remote_tokens_raw) >= 3:
+                if self.installed_apk_bytes is not None and remote_tokens_raw[2] == self.installed_package_id:
+                    return CommandResult(
+                        cmd_list,
+                        0,
+                        f"package:/data/app/~~{self.installed_package_id}~~/base.apk\n",
+                        "",
+                        0.01,
+                    )
+                return CommandResult(cmd_list, 1, "", "", 0.01)
+
+            if "CA_STATE:FILE" in remote_cmd_str:
+                # Extract single-quoted path from probe script
+                parts = shlex.split(remote_cmd_str)
+                target_paths = [p for p in parts if p.startswith("/storage/") or p.startswith("/sdcard/")]
+                if target_paths:
+                    canon = _canonicalize_remote(target_paths[0])
+                    if canon in self.remote_fs:
+                        return CommandResult(cmd_list, 0, "CA_STATE:FILE\n", "", 0.01)
+                    if any(k.startswith(canon.rstrip("/") + "/") for k in self.remote_fs):
+                        return CommandResult(cmd_list, 0, "CA_STATE:DIR\n", "", 0.01)
+                    return CommandResult(cmd_list, 0, "CA_STATE:ABSENT\n", "", 0.01)
+
+            if "CA_NONEMPTY:YES" in remote_cmd_str:
+                parts = shlex.split(remote_cmd_str)
+                target_paths = [p for p in parts if p.startswith("/storage/") or p.startswith("/sdcard/")]
+                if target_paths:
+                    canon = _canonicalize_remote(target_paths[0])
+                    nonempty = canon in self.remote_fs and len(self.remote_fs[canon]) > 0
+                    return CommandResult(
+                        cmd_list, 0, "CA_NONEMPTY:YES\n" if nonempty else "CA_NONEMPTY:NO\n", "", 0.01
+                    )
+
+            if remote_tokens_raw[:3] == ["rm", "-f", "--"] and len(remote_tokens_raw) >= 4:
+                canon = _canonicalize_remote(remote_tokens_raw[3])
+                self.remote_fs.pop(canon, None)
+                return CommandResult(cmd_list, 0, "", "", 0.01)
+
+            if remote_tokens_raw[:1] == ["rmdir"] and len(remote_tokens_raw) >= 2:
+                return CommandResult(cmd_list, 0, "", "", 0.01)
+
+        if "push" in cmd_list:
+            p_idx = cmd_list.index("push")
+            if p_idx + 2 < len(cmd_list):
+                local_src = Path(cmd_list[p_idx + 1])
+                remote_dst = _canonicalize_remote(cmd_list[p_idx + 2])
+                if local_src.is_file():
+                    self.remote_fs[remote_dst] = local_src.read_bytes()
+                return CommandResult(cmd_list, 0, "1 file pushed\n", "", 0.01)
+
+        if "pull" in cmd_list:
+            p_idx = cmd_list.index("pull")
+            if p_idx + 2 < len(cmd_list):
+                remote_src_raw = cmd_list[p_idx + 1]
+                local_dst = Path(cmd_list[p_idx + 2])
+                if remote_src_raw.startswith("/data/app/") and self.installed_apk_bytes is not None:
+                    local_dst.parent.mkdir(parents=True, exist_ok=True)
+                    local_dst.write_bytes(self.installed_apk_bytes)
+                    return CommandResult(cmd_list, 0, "1 file pulled\n", "", 0.01)
+                canon = _canonicalize_remote(remote_src_raw)
+                if canon in self.remote_fs:
+                    local_dst.parent.mkdir(parents=True, exist_ok=True)
+                    local_dst.write_bytes(self.remote_fs[canon])
+                    return CommandResult(cmd_list, 0, "1 file pulled\n", "", 0.01)
+                return CommandResult(cmd_list, 1, "", "remote object does not exist", 0.01)
+
+        if "install" in cmd_list and "-r" in cmd_list:
+            apk_arg = Path(cmd_list[-1])
+            if apk_arg.is_file():
+                self.installed_apk_bytes = apk_arg.read_bytes()
+            return CommandResult(cmd_list, 0, "Success\n", "", 0.05)
+
         return CommandResult(command=cmd_list, returncode=0, stdout="", stderr="", duration_s=0.01)
 
 
-def _physical_device_adb_responses(serial: str = "PHYS_ARM64_01") -> dict[str, CommandResult]:
-    """Standard read-only ADB property responses for a verified physical ARM64 Android device."""
+def _physical_device_adb_responses(
+    serial: str = "PHYS_ARM64_01",
+    *,
+    ca_commit: str = "89f768be7e9a68e360fa066245ff0734d3d0fcfb",
+) -> dict[str, CommandResult]:
+    """Standard read-only ADB & Git property responses for a verified physical ARM64 Android device."""
     return {
         "devices -l": CommandResult([], 0, f"List of devices attached\n{serial} device model:Pixel_Test\n", "", 0.01),
         "getprop ro.product.model": CommandResult([], 0, "Pixel-Test-ARM64\n", "", 0.01),
@@ -297,55 +583,89 @@ def _physical_device_adb_responses(serial: str = "PHYS_ARM64_01") -> dict[str, C
         ),
         "pm list features": CommandResult([], 0, "feature:android.hardware.vulkan.version=4206592\n", "", 0.01),
         "shell wm size": CommandResult([], 0, "Physical size: 1080x2400\n", "", 0.01),
-        "shell date": CommandResult([], 0, "2026-12-24 12:00:00.000\n", "", 0.01),
+        "rev-parse HEAD": CommandResult([], 0, f"{ca_commit}\n", "", 0.01),
+        "status --porcelain": CommandResult([], 0, "", "", 0.01),
     }
 
 
-SAMPLE_PERF_LOG_PID_4200 = """\
-12-24 12:00:05.100   999  1001 I port17  : [mobile] perf: 12.0 fps, 45 tps (Normal), frame median 83.0 ms, 99% 120.0, longest 180; main 99% on cpu7 at 1800/3200, render 50% on cpu6 at 1800/2800, process 210%; gc 9/2/1 pause 45 ms, alloc 40.0 MB/s, gen0 at last gc 30.00 MB, promoted 8.00 MB; frames=30 schedule=2 wait 0.0ms batches 8; scene 1 for 40.0 s
-12-24 12:00:14.800  4200  4215 I port17  : [mobile] main menu 14.8 s after the runtime started
-12-24 12:00:15.000  4200  4215 I port17  : [CA-SmokeTest] loaded version=0.1.0 runtime=10.0.12 rimworld=1.7.4998
-12-24 12:00:18.000  4200  4215 I port17  : [mobile] perf: loading the saved game ca_lab_baseline_10p
-12-24 12:00:22.000  4200  4215 I port17  : [CA-SmokeTest] game_finalize_init program=Playing
-12-24 12:00:22.100  4200  4215 I port17  : [mobile] perf: scene set (map 250x250, 12 pawns spawned, 10 colonists, speed Superfast)
-12-24 12:00:37.100  4200  4215 I port17  : [mobile] perf: 58.2 fps, 345 tps (Superfast), frame median 16.8 ms, 99% 21.4, longest 28; main 82% on cpu7 at 2800/3200, render 34% on cpu6 at 2400/2800, process 165%; gc 3/0/0 pause 6 ms, alloc 14.2 MB/s, gen0 at last gc 24.50 MB, promoted 1.10 MB; frames=60 schedule=0 wait 1.2ms batches 8; scene 1 for 15.0 s
-12-24 12:00:57.100  4200  4215 I port17  : [mobile] perf: 59.4 fps, 358 tps (Superfast), frame median 16.6 ms, 99% 19.2, longest 24; main 84% on cpu7 at 2900/3200, render 32% on cpu6 at 2400/2800, process 162%; gc 4/1/0 pause 9 ms, alloc 12.8 MB/s, gen0 at last gc 28.00 MB, promoted 0.90 MB; frames=60 schedule=0 wait 1.1ms batches 8; scene 1 for 35.0 s
-12-24 12:01:02.100  4200  4215 I port17  : [mobile] perf: 59.8 fps, 360 tps (Superfast), frame median 16.5 ms, 99% 18.8, longest 22; main 83% on cpu7 at 2900/3200, render 31% on cpu6 at 2400/2800, process 160%; gc 5/0/0 pause 8 ms, alloc 12.4 MB/s, gen0 at last gc 27.50 MB, promoted 0.85 MB; frames=60 schedule=0 wait 1.0ms batches 8; scene 1 for 40.0 s
-12-24 12:01:07.100  4200  4215 I port17  : [mobile] perf: 59.6 fps, 359 tps (Superfast), frame median 16.7 ms, 99% 19.5, longest 25; main 85% on cpu7 at 2900/3200, render 33% on cpu6 at 2400/2800, process 164%; gc 4/0/1 pause 11 ms, alloc 13.0 MB/s, gen0 at last gc 28.10 MB, promoted 0.95 MB; frames=60 schedule=0 wait 1.1ms batches 8; scene 1 for 45.0 s
-12-24 12:03:50.100  4200  4215 I port17  : [mobile] perf: 41.0 fps, 210 tps (Superfast), frame median 24.4 ms, 99% 40.0, longest 65; main 95% on cpu7 at 2100/3200, render 40% on cpu6 at 2000/2800, process 190%; gc 8/1/1 pause 22 ms, alloc 18.0 MB/s, gen0 at last gc 30.00 MB, promoted 2.50 MB; frames=60 schedule=0 wait 0.2ms batches 8; scene 1 for 210.0 s
-"""
+def _render_stock_benchmark_log(
+    pid: int,
+    *,
+    save_name: str = "ca_lab_baseline_10p",
+    colonists: int = 10,
+    all_pawns: int = 12,
+    include_graphics_logs: bool = True,
+    elapsed_points: tuple[float, ...] = (15.0, 35.0, 40.0, 45.0, 210.0),
+) -> str:
+    """Render realistic PID-scoped Port17 benchmark logcat lines (plus a contaminating PID 999 line)."""
+    lines = [
+        "12-24 12:00:05.100   999  1001 I port17  : [mobile] perf: 12.0 fps, 45 tps (Normal), frame median 83.0 ms, 99% 120.0, longest 180; main 99% on cpu7 at 1800/3200, render 50% on cpu6 at 1800/2800, process 210%; gc 9/2/1 pause 45 ms, alloc 40.0 MB/s, gen0 at last gc 30.00 MB, promoted 8.00 MB; frames=30 schedule=2 wait 0.0ms batches 8; scene 1 for 40.0 s",
+        f"12-24 12:00:10.100  {pid}  4215 I port17  : [mobile] perf: measuring every 5 s, loading '{save_name}', speed 3, camera 24",
+    ]
+    if include_graphics_logs:
+        lines.extend(
+            [
+                f"12-24 12:00:11.000  {pid}  4215 I port17  : [mobile] resolution: the screen's own, 1080p and 720p offered",
+                f"12-24 12:00:11.200  {pid}  4215 I port17  : [port17] astc: off, textures stay RGBA",
+            ]
+        )
+    lines.extend(
+        [
+            f"12-24 12:00:14.800  {pid}  4215 I port17  : [mobile] main menu 14.8 s after the runtime started",
+            f"12-24 12:00:18.000  {pid}  4215 I port17  : [mobile] perf: loading the saved game {save_name}",
+            f"12-24 12:00:22.100  {pid}  4215 I port17  : [mobile] perf: scene set (map 250x250, {all_pawns} pawns spawned, {colonists} colonists, speed Superfast)",
+        ]
+    )
+    sample_specs = [
+        (58.2, 345, 16.8, 21.4, 28),
+        (59.4, 358, 16.6, 19.2, 24),
+        (59.8, 360, 16.5, 18.8, 22),
+        (59.6, 359, 16.7, 19.5, 25),
+        (41.0, 210, 24.4, 40.0, 65),
+    ]
+    for idx, elapsed in enumerate(elapsed_points):
+        fps, tps, p50, p99, longest = sample_specs[min(idx, len(sample_specs) - 1)]
+        lines.append(
+            f"12-24 12:01:{idx:02d}.100  {pid}  4215 I port17  : "
+            f"[mobile] perf: {fps:.1f} fps, {tps} tps (Superfast), frame median {p50:.1f} ms, 99% {p99:.1f}, longest {longest}; "
+            f"main 84% on cpu7 at 2900/3200, render 32% on cpu6 at 2400/2800, process 162%; "
+            f"gc 4/1/0 pause 9 ms, alloc 12.8 MB/s, gen0 at last gc 28.00 MB, promoted 0.90 MB; "
+            f"frames=60 schedule=0 wait 1.1ms batches 8; scene 1 for {elapsed:.1f} s"
+        )
+    return "\n".join(lines) + "\n"
+
+
+SAMPLE_PERF_LOG_PID_4200 = _render_stock_benchmark_log(4200)
 
 
 class TestApkIdentityHashAndSigningVerification(unittest.TestCase):
-    """CA-002-R1 Finding #1: Pre-installation APK package ID, digest, and lab signing identity."""
+    """CA-002-R1 & CA-002-R2 Finding #1: Pre-installation APK package ID, digest, and cryptographic lab signing."""
 
     def test_valid_lab_apk_manifest_digest_and_v2_cert_passes_before_install(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            apk_bytes, cert_sha = _build_synthetic_apk_bytes(DEFAULT_TEST_PACKAGE)
-            assert cert_sha is not None
-            apk_file = base / "calab.apk"
-            apk_file.write_bytes(apk_bytes)
-            apk_sha = f"sha256:{sha256_file(apk_file)}"
-
-            manifest_file = base / "com.local.waylith.port.calab-build-manifest.json"
-            manifest_file.write_text(
-                json.dumps(
-                    {
-                        "test_package": DEFAULT_TEST_PACKAGE,
-                        "apk_sha256": apk_sha,
-                        "signing_cert_sha256": cert_sha,
-                    }
-                ),
-                encoding="utf-8",
-            )
+            lab_paths = LabPaths(lab_home=base / "lab")
+            staged = _stage_verified_lab_apk_and_sdk_tools(lab_paths)
+            apk_file = staged["apk_path"]
+            assert isinstance(apk_file, Path)
+            cert_sha = str(staged["cert_sha256"])
 
             self.assertEqual(extract_apk_manifest_package(apk_file), DEFAULT_TEST_PACKAGE)
             self.assertEqual(extract_apk_signing_cert_sha256s(apk_file), [cert_sha])
 
-            fake = FakeCommandRunner({"install -r": CommandResult(["adb"], 0, "Success\n", "", 0.05)})
+            fake = FakeCommandRunner(
+                installed_apk_bytes=bytes(staged["apk_bytes"]),  # type: ignore[arg-type]
+                installed_cert_sha256=cert_sha,
+            )
             adb = SafeAdbClient("adb", policy=SafetyPolicy(authorize_device_writes=True), runner=fake)
-            res = adb.install_test_apk("PHYS_DEV_01", apk_file, DEFAULT_TEST_PACKAGE, build_manifest_path=manifest_file)
+            res = adb.install_test_apk(
+                "PHYS_DEV_01",
+                apk_file,
+                DEFAULT_TEST_PACKAGE,
+                build_manifest_path=staged["manifest_path"],  # type: ignore[arg-type]
+                apksigner_binary=staged["apksigner_path"],  # type: ignore[arg-type]
+                aapt2_binary=staged["aapt2_path"],  # type: ignore[arg-type]
+            )
             self.assertEqual(res.returncode, 0)
             self.assertEqual(sum(1 for c in fake.calls if "install" in c), 1)
 
@@ -369,7 +689,6 @@ class TestApkIdentityHashAndSigningVerification(unittest.TestCase):
                         expected_apk_sha256=apk_sha,
                         trusted_signing_cert_sha256=cert_sha,
                     )
-                # Zero `adb install` calls must ever reach the device
                 self.assertEqual(sum(1 for c in fake.calls if "install" in c), 0)
 
     def test_artifact_sha256_mismatch_and_missing_provenance_rejected(self) -> None:
@@ -382,10 +701,8 @@ class TestApkIdentityHashAndSigningVerification(unittest.TestCase):
 
             fake = FakeCommandRunner()
             adb = SafeAdbClient("adb", policy=SafetyPolicy(authorize_device_writes=True), runner=fake)
-            # Missing provenance -> PermissionError
             with self.assertRaises(PermissionError):
                 adb.install_test_apk("PHYS_DEV_01", apk_file, DEFAULT_TEST_PACKAGE)
-            # Wrong SHA-256 -> PermissionError
             with self.assertRaises(PermissionError):
                 adb.install_test_apk(
                     "PHYS_DEV_01",
@@ -410,6 +727,8 @@ class TestApkIdentityHashAndSigningVerification(unittest.TestCase):
                     expected_package_id=DEFAULT_TEST_PACKAGE,
                     expected_apk_sha256=unsigned_sha,
                     trusted_signing_cert_sha256="sha256:" + ("a" * 64),
+                    require_apksigner=False,
+                    require_aapt2=False,
                 )
 
             signed_bytes, actual_cert = _build_synthetic_apk_bytes(
@@ -426,9 +745,10 @@ class TestApkIdentityHashAndSigningVerification(unittest.TestCase):
                     expected_package_id=DEFAULT_TEST_PACKAGE,
                     expected_apk_sha256=signed_sha,
                     trusted_signing_cert_sha256="sha256:" + ("b" * 64),
+                    require_apksigner=False,
+                    require_aapt2=False,
                 )
 
-            # v2 vs v3 certificate disagreement inside APK Signing Block must also fail closed
             disagree_bytes, _ = _build_synthetic_apk_bytes(
                 DEFAULT_TEST_PACKAGE,
                 signed_v2_cert_seed=b"v2-key",
@@ -453,9 +773,11 @@ class TestApkIdentityHashAndSigningVerification(unittest.TestCase):
             fake_aapt2 = base / "aapt2"
             fake_aapt2.write_text("stub", encoding="utf-8")
 
-            # Failing apksigner exit code -> rejected
             bad_sig_runner = FakeCommandRunner(
-                {"verify --print-certs": CommandResult(["apksigner"], 1, "", "DOES NOT VERIFY", 0.02)}
+                {
+                    "dump badging": CommandResult(["aapt2"], 0, f"package: name='{DEFAULT_TEST_PACKAGE}'\n", "", 0.02),
+                    "verify --print-certs": CommandResult(["apksigner"], 1, "", "DOES NOT VERIFY", 0.02),
+                }
             )
             with self.assertRaises(PermissionError):
                 verify_apk_before_install(
@@ -463,11 +785,11 @@ class TestApkIdentityHashAndSigningVerification(unittest.TestCase):
                     expected_package_id=DEFAULT_TEST_PACKAGE,
                     expected_apk_sha256=apk_sha,
                     trusted_signing_cert_sha256=cert_sha,
+                    aapt2_binary=fake_aapt2,
                     apksigner_binary=fake_apksigner,
                     runner=bad_sig_runner,
                 )
 
-            # Mismatched aapt2 package output -> rejected
             bad_aapt_runner = FakeCommandRunner(
                 {"dump badging": CommandResult(["aapt2"], 0, "package: name='com.local.waylith.port'\n", "", 0.02)}
             )
@@ -478,10 +800,10 @@ class TestApkIdentityHashAndSigningVerification(unittest.TestCase):
                     expected_apk_sha256=apk_sha,
                     trusted_signing_cert_sha256=cert_sha,
                     aapt2_binary=fake_aapt2,
+                    apksigner_binary=fake_apksigner,
                     runner=bad_aapt_runner,
                 )
 
-            # Matching aapt2 + apksigner -> passes
             raw_cert_hex = cert_sha.split(":", 1)[1]
             ok_runner = FakeCommandRunner(
                 {
@@ -502,7 +824,6 @@ class TestApkIdentityHashAndSigningVerification(unittest.TestCase):
                 trusted_signing_cert_sha256=cert_sha,
                 aapt2_binary=fake_aapt2,
                 apksigner_binary=fake_apksigner,
-                require_apksigner=True,
                 runner=ok_runner,
             )
             self.assertTrue(ver["aapt2_verified"])
@@ -540,7 +861,6 @@ class TestPackageSerialDeviceAndPathIsolation(unittest.TestCase):
         with self.assertRaises(PermissionError):
             validate_adb_serial("emulator-5554")
 
-        # select_device blocks empty, unauthorized, multi-device without --serial, and emulator serials
         adb_empty = SafeAdbClient(
             "adb",
             runner=FakeCommandRunner({"devices -l": CommandResult(["adb"], 0, "List of devices attached\n\n", "", 0.01)}),
@@ -572,14 +892,12 @@ class TestPackageSerialDeviceAndPathIsolation(unittest.TestCase):
         self.assertTrue(sel_explicit["ok"])
         self.assertEqual(sel_explicit["serial_redacted"], redact_serial("DEV2"))
 
-        # Emulator property (`ro.kernel.qemu=1`) or missing RAM/ABI must set is_physical_device=False and fail validation
         emu_props = _physical_device_adb_responses("FAKE_QEMU_1")
         emu_props["getprop ro.kernel.qemu"] = CommandResult([], 0, "1\n", "", 0.01)
         emu_profile = SafeAdbClient("adb", runner=FakeCommandRunner(emu_props)).discover_device_profile("FAKE_QEMU_1")
         self.assertFalse(emu_profile.is_physical_device)
         self.assertTrue(len(validate_physical_device_profile(emu_profile)) > 0)
 
-        # Default DeviceProfile has is_physical_device=False
         incomplete_profile = DeviceProfile(
             serial_redacted=redact_serial("DEV_X"),
             state="device",
@@ -622,7 +940,6 @@ class TestPackageSerialDeviceAndPathIsolation(unittest.TestCase):
                 with self.assertRaises(PermissionError, msg=f"Failed to reject {bad_path!r} for {purpose}"):
                     normalize_and_validate_remote_path(bad_path, DEFAULT_TEST_PACKAGE, purpose=purpose)  # type: ignore[arg-type]
 
-        # Valid owned temporary files and `ca_lab_*.rws` saves pass normalization
         norm, rel = normalize_and_validate_remote_path(
             f"{base_prefix}/game/agent.txt", DEFAULT_TEST_PACKAGE, purpose="remove"
         )
@@ -637,7 +954,6 @@ class TestPackageSerialDeviceAndPathIsolation(unittest.TestCase):
         self.assertTrue(save_rel.endswith("Saves/ca_lab_tier10.rws"))
         self.assertTrue(save_norm.endswith("Saves/ca_lab_tier10.rws"))
 
-        # Readonly log files can be pulled, NEVER removed or overwritten
         log_path = f"{base_prefix}/logs/stderr.txt"
         normalize_and_validate_remote_path(log_path, DEFAULT_TEST_PACKAGE, purpose="pull")
         with self.assertRaises(PermissionError):
@@ -645,7 +961,6 @@ class TestPackageSerialDeviceAndPathIsolation(unittest.TestCase):
         with self.assertRaises(PermissionError):
             normalize_and_validate_remote_path(log_path, DEFAULT_TEST_PACKAGE, purpose="push")
 
-        # Verify `remove_isolated_file` executes `rm -f -- <quoted_path>` (never `rm -rf`)
         fake = FakeCommandRunner()
         adb = SafeAdbClient("adb", policy=SafetyPolicy(authorize_device_writes=True), runner=fake)
         adb.remove_isolated_file("SER1", f"{base_prefix}/game/agent.txt", DEFAULT_TEST_PACKAGE)
@@ -658,7 +973,6 @@ class TestPackageSerialDeviceAndPathIsolation(unittest.TestCase):
         base_prefix = f"/sdcard/Android/data/{DEFAULT_TEST_PACKAGE}/files"
         target = f"{base_prefix}/game/agent.txt"
 
-        # Case 1: `test -L` returns 0 (file is a symlink) -> PermissionError
         symlink_adb = SafeAdbClient(
             "adb",
             policy=SafetyPolicy(authorize_device_writes=True),
@@ -667,7 +981,6 @@ class TestPackageSerialDeviceAndPathIsolation(unittest.TestCase):
         with self.assertRaises(PermissionError):
             symlink_adb.remove_isolated_file("SER1", target, DEFAULT_TEST_PACKAGE)
 
-        # Case 2: parent symlink resolves via `realpath -m` into protected personal package -> PermissionError
         escaped_adb = SafeAdbClient(
             "adb",
             policy=SafetyPolicy(authorize_device_writes=True),
@@ -682,7 +995,6 @@ class TestPackageSerialDeviceAndPathIsolation(unittest.TestCase):
         with self.assertRaises(PermissionError):
             escaped_adb.remove_isolated_file("SER1", target, DEFAULT_TEST_PACKAGE)
 
-        # Case 3: `realpath -m` returns empty stdout -> fails closed with PermissionError
         empty_rp_adb = SafeAdbClient(
             "adb",
             policy=SafetyPolicy(authorize_device_writes=True),
@@ -705,7 +1017,6 @@ class TestPackageSerialDeviceAndPathIsolation(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             forwards_file = Path(tmp) / "owned_forwards.json"
-            # Pre-existing unrelated forward on tcp:18765 must NOT be overwritten or removed!
             collision_runner = FakeCommandRunner(
                 {"forward --list": CommandResult([], 0, "SER1 tcp:18765 tcp:9999\n", "", 0.01)}
             )
@@ -720,7 +1031,6 @@ class TestPackageSerialDeviceAndPathIsolation(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 adb_collision.remove_forward("SER1", 18765)
 
-            # Owned forward uses `--no-rebind`, persists ownership, and can be removed by a fresh client
             active_forwards: list[str] = []
 
             def _fwd_handler(cmd: list[str]) -> CommandResult | None:
@@ -745,7 +1055,6 @@ class TestPackageSerialDeviceAndPathIsolation(unittest.TestCase):
             self.assertTrue(any("--no-rebind" in c for c in runner1.calls))
             self.assertTrue(forwards_file.is_file())
 
-            # Fresh client recovers ownership from `owned_forwards.json` and removes it cleanly
             adb2 = SafeAdbClient(
                 "adb",
                 policy=SafetyPolicy(authorize_device_writes=True),
@@ -780,7 +1089,6 @@ class TestThermalFailClosedCeilingsAndResilientCleanup(unittest.TestCase):
             self.assertTrue(check_thermal_guard(snap, policy, is_start=True)["abort_required"])
             self.assertTrue(check_thermal_guard(snap, policy, is_start=False)["abort_required"])
 
-        # Empty `dumpsys thermalservice` or `dumpsys battery` parses to None and fails closed
         parsed_missing = parse_thermal_and_battery("", "")
         self.assertTrue(check_thermal_guard(parsed_missing, policy, is_start=False)["abort_required"])
 
@@ -793,7 +1101,6 @@ class TestThermalFailClosedCeilingsAndResilientCleanup(unittest.TestCase):
             SafetyPolicy(severe_thermal_status=4)
         with self.assertRaises(ValueError):
             SafetyPolicy(command_timeout_s=301.0)
-        # Stricter thresholds within ceilings ARE permitted
         strict_policy = SafetyPolicy(max_start_temp_c=32.0, max_run_temp_c=40.0, severe_thermal_status=2)
         self.assertEqual(strict_policy.max_start_temp_c, 32.0)
 
@@ -834,13 +1141,11 @@ class TestThermalFailClosedCeilingsAndResilientCleanup(unittest.TestCase):
         self.assertEqual(plan_res["completed"], ["step4"])
         self.assertEqual(len(plan_res["errors"]), 3)
 
-        # AgentSession.close() must still remove owned adb forward even if removing `agent.txt` fails!
         active_fwd = ["SER1 tcp:18766 tcp:18766"]
 
         def _partial_fail_handler(cmd: list[str]) -> CommandResult | None:
             joined = " ".join(cmd)
             if "forward --list" in joined:
-                # Empty before forward_loopback_port, populated after
                 return CommandResult(cmd, 0, "\n".join(active_fwd) + "\n" if "--launched" in active_fwd else "", "", 0.01)
             if "forward --no-rebind" in joined:
                 active_fwd.append("--launched")
@@ -866,18 +1171,18 @@ class TestThermalFailClosedCeilingsAndResilientCleanup(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             lab_paths = LabPaths(lab_home=base / "lab")
+            staged = _stage_verified_lab_apk_and_sdk_tools(lab_paths)
             save_file = base / "ca_lab_tier10.rws"
-            save_file.write_text("<?xml version='1.0'?><savegame><meta/></savegame>", encoding="utf-8")
+            save_file.write_text(VALID_MINIMAL_RWS_XML, encoding="utf-8")
 
             base_props = _physical_device_adb_responses("PHYS_THERM_01")
-            # Thermal sequence: cool start (31.0 C) -> warm mid-run peak (39.6 C) -> broken thermalservice ("") -> cool end
             thermal_seq = [
                 ("Current Status: 0\n", "  USB powered: true\n  temperature: 310\n"),
                 ("Current Status: 1\n", "  USB powered: true\n  temperature: 396\n"),
-                ("", "  USB powered: true\n  temperature: 380\n"),  # sensor dropout mid-run!
+                ("", "  USB powered: true\n  temperature: 380\n"),
                 ("Current Status: 0\n", "  USB powered: true\n  temperature: 350\n"),
             ]
-            t_idx = {"i": 0}
+            t_idx = {"i": 0, "running": False}
 
             def _mid_run_dropout_handler(cmd: list[str]) -> CommandResult | None:
                 joined = " ".join(cmd)
@@ -888,17 +1193,29 @@ class TestThermalFailClosedCeilingsAndResilientCleanup(unittest.TestCase):
                     cur = thermal_seq[min(t_idx["i"], len(thermal_seq) - 1)][1]
                     t_idx["i"] += 1
                     return CommandResult(cmd, 0, cur, "", 0.01)
+                if "am start -n" in joined:
+                    t_idx["running"] = True
+                    return CommandResult(cmd, 0, "Starting: Intent\n", "", 0.01)
+                if "am force-stop" in joined:
+                    t_idx["running"] = False
+                    return CommandResult(cmd, 0, "", "", 0.01)
                 if "shell pidof" in joined:
-                    return CommandResult(cmd, 0, "5501\n", "", 0.01)
+                    return CommandResult(cmd, 0, "5501\n" if t_idx["running"] else "", "", 0.01)
                 return None
 
-            runner = FakeCommandRunner(responses=base_props, handler=_mid_run_dropout_handler)
+            runner = FakeCommandRunner(
+                responses=base_props,
+                handler=_mid_run_dropout_handler,
+                installed_apk_bytes=bytes(staged["apk_bytes"]),  # type: ignore[arg-type]
+                installed_cert_sha256=str(staged["cert_sha256"]),
+            )
             policy = SafetyPolicy(authorize_device_writes=True)
             adb = SafeAdbClient("adb", policy=policy, runner=runner)
             res = run_benchmark_workflow(
                 adb,
                 lab_paths=lab_paths,
                 policy=policy,
+                serial="PHYS_THERM_01",
                 scenario_id="ca002-thermal-dropout",
                 scenario_category="normal_operation",
                 population_tier=10,
@@ -920,7 +1237,7 @@ class TestThermalFailClosedCeilingsAndResilientCleanup(unittest.TestCase):
             self.assertTrue(any("perftest.txt" in c and "rm -f --" in c for c in joined_calls))
             self.assertTrue(any("mobile.txt" in c and "rm -f --" in c for c in joined_calls))
 
-            # Now test operator KeyboardInterrupt cancellation mid-run -> still stops process and cleans up!
+            cancel_state = {"running": False}
             cancel_calls: list[str] = []
 
             def _interrupt_sleep(_s: float) -> None:
@@ -933,19 +1250,31 @@ class TestThermalFailClosedCeilingsAndResilientCleanup(unittest.TestCase):
                     return CommandResult(cmd, 0, "Current Status: 0\n", "", 0.01)
                 if "dumpsys battery" in joined:
                     return CommandResult(cmd, 0, "  USB powered: true\n  temperature: 305\n", "", 0.01)
+                if "am start -n" in joined:
+                    cancel_state["running"] = True
+                    return CommandResult(cmd, 0, "Starting: Intent\n", "", 0.01)
+                if "am force-stop" in joined:
+                    cancel_state["running"] = False
+                    return CommandResult(cmd, 0, "", "", 0.01)
                 if "shell pidof" in joined:
-                    return CommandResult(cmd, 0, "5502\n", "", 0.01)
+                    return CommandResult(cmd, 0, "5502\n" if cancel_state["running"] else "", "", 0.01)
                 return None
 
             cancel_adb = SafeAdbClient(
                 "adb",
                 policy=policy,
-                runner=FakeCommandRunner(responses=base_props, handler=_cancel_handler),
+                runner=FakeCommandRunner(
+                    responses=base_props,
+                    handler=_cancel_handler,
+                    installed_apk_bytes=bytes(staged["apk_bytes"]),  # type: ignore[arg-type]
+                    installed_cert_sha256=str(staged["cert_sha256"]),
+                ),
             )
             res_cancel = run_benchmark_workflow(
                 cancel_adb,
                 lab_paths=lab_paths,
                 policy=policy,
+                serial="PHYS_THERM_01",
                 scenario_id="ca002-cancel",
                 scenario_category="normal_operation",
                 population_tier=10,
@@ -965,7 +1294,7 @@ class TestThermalFailClosedCeilingsAndResilientCleanup(unittest.TestCase):
 
 
 class TestTruthfulStockAndModSmokeWorkflow(unittest.TestCase):
-    """CA-002-R1 Finding #3: Truthful stock vs smoke-mod configuration, pre-launch RPC, and save/load round-trip."""
+    """CA-002-R1 & CA-002-R2 Finding #3: Truthful stock vs smoke-mod configuration, pre-launch RPC, and save/load round-trip."""
 
     def test_smoke_workflow_separates_missing_local_prerequisites_and_never_claims_verified_from_ping_alone(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -974,11 +1303,11 @@ class TestTruthfulStockAndModSmokeWorkflow(unittest.TestCase):
             policy = SafetyPolicy(authorize_device_writes=True)
             adb = SafeAdbClient("adb", policy=policy, runner=FakeCommandRunner(_physical_device_adb_responses()))
 
-            # Missing seed save & missing compiled smoke mod DLL -> LOCAL_REQUIRED with per-substep ledger
             missing_res = run_smoke_workflow(
                 adb,
                 lab_paths=lab_paths,
                 policy=policy,
+                serial="PHYS_ARM64_01",
                 with_smoke_mod=True,
                 dry_run=False,
                 repo_root=REPO_ROOT,
@@ -995,34 +1324,37 @@ class TestTruthfulStockAndModSmokeWorkflow(unittest.TestCase):
                 with tempfile.TemporaryDirectory() as tmp:
                     base = Path(tmp)
                     lab_paths = LabPaths(lab_home=base / "lab")
-                    lab_paths.ensure_dirs()
+                    staged = _stage_verified_lab_apk_and_sdk_tools(lab_paths)
                     seed_save = base / "ca_lab_smoke_seed.rws"
-                    seed_save.write_text("<?xml version='1.0'?><savegame><meta/></savegame>", encoding="utf-8")
+                    seed_save.write_text(VALID_MINIMAL_RWS_XML, encoding="utf-8")
 
                     if with_smoke_mod:
                         mod_dir = lab_paths.staging_dir / "mods" / "ColonyAutonomy.SmokeTest"
                         (mod_dir / "About").mkdir(parents=True)
                         (mod_dir / "1.7" / "Assemblies").mkdir(parents=True)
                         (mod_dir / "About" / "About.xml").write_text("<ModMetaData/>", encoding="utf-8")
-                        (mod_dir / "1.7" / "Assemblies" / "ColonyAutonomy.SmokeTest.dll").write_bytes(b"MZ-smoke-dll")
+                        (mod_dir / "1.7" / "Assemblies" / "ColonyAutonomy.SmokeTest.dll").write_bytes(
+                            _build_minimal_pe_dll_bytes(b"ColonyAutonomy.SmokeTest")
+                        )
 
-                    # Bind an ephemeral local TCP server simulating `PortMobile.Agent` on the forwarded port
                     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                     srv.bind(("127.0.0.1", 0))
                     port = srv.getsockname()[1]
                     srv.listen(16)
                     srv.settimeout(0.2)
 
-                    sim_state = {
+                    run_pid = 7102
+                    sim_state: dict[str, object] = {
                         "launched": False,
                         "agent_staged_before_launch": False,
                         "perftest_staged_before_launch": False,
                         "expected_token": "",
                         "program": "Entry",
-                        "saved_names": set(),
                         "modsconfig_pushed": "",
+                        "log_lines": [],
                         "stop_server": False,
                     }
+                    fake_runner_ref: list[FakeCommandRunner] = []
 
                     def _agent_server() -> None:
                         while not sim_state["stop_server"]:
@@ -1034,27 +1366,40 @@ class TestTruthfulStockAndModSmokeWorkflow(unittest.TestCase):
                                 break
                             with conn:
                                 raw = conn.recv(4096).decode("utf-8", errors="replace").strip()
-                                if not raw:
-                                    continue
-                                if not sim_state["launched"]:
-                                    # Before MainActivity launch, adb forward closes immediately
+                                if not raw or not sim_state["launched"]:
                                     continue
                                 req = json.loads(raw)
                                 if req.get("token") != sim_state["expected_token"]:
-                                    resp = {"ok": False, "error": "unauthorized token"}
+                                    resp: dict[str, object] = {"ok": False, "error": "unauthorized token"}
                                 elif req["cmd"] == "ping":
                                     resp = {"ok": True, "program": sim_state["program"], "loading": False, "frame": 120}
                                 elif req["cmd"] == "state":
                                     resp = {
                                         "ok": True,
                                         "program": sim_state["program"],
-                                        "map": {"sizeX": 250, "sizeZ": 250} if sim_state["program"] == "Playing" else None,
+                                        "ticks": 142500 if sim_state["program"] == "Playing" else 0,
+                                        "map": (
+                                            {
+                                                "index": 0,
+                                                "sizeX": 250,
+                                                "sizeZ": 250,
+                                                "label": "Temperate Forest",
+                                                "date": "6th of Aprimay, 5500",
+                                            }
+                                            if sim_state["program"] == "Playing"
+                                            else None
+                                        ),
                                     }
                                 elif req["cmd"] == "speed":
                                     resp = {"ok": True, "speed": "Paused"}
                                 elif req["cmd"] == "save":
                                     sname = req["args"]["name"]
-                                    sim_state["saved_names"].add(sname)
+                                    if fake_runner_ref:
+                                        save_key = (
+                                            f"/storage/emulated/0/Android/data/{DEFAULT_TEST_PACKAGE}/files/"
+                                            f"{RIMWORLD_DATA_REL}/Saves/{sname}.rws"
+                                        )
+                                        fake_runner_ref[0].remote_fs[save_key] = VALID_MINIMAL_RWS_XML.encode("utf-8")
                                     resp = {"ok": True, "saved": sname}
                                 else:
                                     resp = {"ok": False, "error": "unknown cmd"}
@@ -1065,10 +1410,11 @@ class TestTruthfulStockAndModSmokeWorkflow(unittest.TestCase):
 
                     base_props = _physical_device_adb_responses("PHYS_SMOKE_01")
                     active_forwards: list[str] = []
-                    run_pid = 7102
 
                     def _smoke_adb_handler(cmd: list[str]) -> CommandResult | None:
                         joined = " ".join(cmd)
+                        log_lines = sim_state["log_lines"]
+                        assert isinstance(log_lines, list)
                         if "dumpsys thermalservice" in joined:
                             return CommandResult(cmd, 0, "Current Status: 0\n", "", 0.01)
                         if "dumpsys battery" in joined:
@@ -1083,7 +1429,7 @@ class TestTruthfulStockAndModSmokeWorkflow(unittest.TestCase):
                         if "forward --remove" in joined:
                             active_forwards.clear()
                             return CommandResult(cmd, 0, "", "", 0.01)
-                        if len(cmd) >= 5 and cmd[3] == "push":
+                        if len(cmd) >= 6 and cmd[3] == "push":
                             local_src = Path(cmd[4])
                             remote_dst = cmd[5]
                             if remote_dst.endswith("/game/agent.txt"):
@@ -1098,48 +1444,47 @@ class TestTruthfulStockAndModSmokeWorkflow(unittest.TestCase):
                                 sim_state["modsconfig_pushed"] = local_src.read_text(encoding="utf-8")
                             elif remote_dst.endswith("/game/perfcmd.txt"):
                                 txt = local_src.read_text(encoding="utf-8")
-                                if "load=" in txt:
-                                    sim_state["program"] = "Playing"
-                                elif "menu=1" in txt:
-                                    sim_state["program"] = "Entry"
-                            return CommandResult(cmd, 0, "1 file pushed\n", "", 0.01)
+                                for line in txt.splitlines():
+                                    if line.startswith("load="):
+                                        sv = line.split("=", 1)[1].strip()
+                                        sim_state["program"] = "Playing"
+                                        log_lines.append(
+                                            f"12-24 12:00:20.000  {run_pid}  7120 I port17  : [mobile] perf: loading the saved game {sv}"
+                                        )
+                                        if with_smoke_mod or inject_contaminating_marker:
+                                            log_lines.append(
+                                                f"12-24 12:00:21.000  {run_pid}  7120 I port17  : [CA-SmokeTest] game_finalize_init program=Playing"
+                                            )
+                                        log_lines.append(
+                                            f"12-24 12:00:22.000  {run_pid}  7120 I port17  : [mobile] perf: scene set (map 250x250, 5 pawns spawned, 3 colonists, speed Normal)"
+                                        )
+                                    elif line.startswith("menu=1"):
+                                        sim_state["program"] = "Entry"
+                                        log_lines.append(
+                                            f"12-24 12:00:25.000  {run_pid}  7120 I port17  : [mobile] perf: back to the main menu"
+                                        )
+                            # Return None so FakeCommandRunner persists the pushed file in `remote_fs`!
+                            return None
                         if "am start -n" in joined:
                             sim_state["launched"] = True
                             sim_state["program"] = "Entry"
+                            if with_smoke_mod or inject_contaminating_marker:
+                                log_lines.append(
+                                    f"12-24 12:00:11.000  {run_pid}  7120 I port17  : "
+                                    "[CA-SmokeTest] loaded version=0.1.0 runtime=10.0.12 rimworld=1.7.5028 rev893"
+                                )
+                            log_lines.append(
+                                f"12-24 12:00:12.400  {run_pid}  7120 I port17  : "
+                                "[mobile] main menu 12.4 s after the runtime started"
+                            )
                             return CommandResult(cmd, 0, "Starting: Intent\n", "", 0.01)
                         if "am force-stop" in joined:
                             sim_state["launched"] = False
                             return CommandResult(cmd, 0, "", "", 0.01)
                         if "shell pidof" in joined:
                             return CommandResult(cmd, 0, f"{run_pid}\n" if sim_state["launched"] else "", "", 0.01)
-                        if len(cmd) >= 5 and cmd[3] == "pull":
-                            remote_src = cmd[4]
-                            local_dst = Path(cmd[5])
-                            if remote_src.endswith(".rws") and any(
-                                remote_src.endswith(f"/{n}.rws") for n in sim_state["saved_names"]
-                            ):
-                                local_dst.write_text(
-                                    "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<savegame><meta><gameVersion>1.7.4998 rev312</gameVersion></meta></savegame>\n",
-                                    encoding="utf-8",
-                                )
-                                return CommandResult(cmd, 0, "1 file pulled\n", "", 0.01)
-                            if remote_src.endswith("/logs/stderr.txt"):
-                                local_dst.write_text("", encoding="utf-8")
-                                return CommandResult(cmd, 0, "1 file pulled\n", "", 0.01)
-                            return CommandResult(cmd, 1, "", "remote object does not exist", 0.01)
                         if f"--pid={run_pid}" in joined and "logcat" in joined:
-                            lines = [
-                                f"12-24 12:00:12.400  {run_pid}  7120 I port17  : [mobile] main menu 12.4 s after the runtime started",
-                            ]
-                            if with_smoke_mod or inject_contaminating_marker:
-                                lines.extend(
-                                    [
-                                        f"12-24 12:00:11.000  {run_pid}  7120 I port17  : [CA-SmokeTest] loaded version=0.1.0 runtime=10.0.12 rimworld=1.7.4998",
-                                        f"12-24 12:00:20.000  {run_pid}  7120 I port17  : [CA-SmokeTest] game_finalize_init program=Playing",
-                                        f"12-24 12:00:32.000  {run_pid}  7120 I port17  : [CA-SmokeTest] game_finalize_init program=Playing",
-                                    ]
-                                )
-                            return CommandResult(cmd, 0, "\n".join(lines) + "\n", "", 0.01)
+                            return CommandResult(cmd, 0, "\n".join(log_lines) + "\n", "", 0.01)
                         if "dumpsys activity exit-info" in joined:
                             exit_txt = (
                                 f"  ApplicationExitInfo #0:\n"
@@ -1151,16 +1496,24 @@ class TestTruthfulStockAndModSmokeWorkflow(unittest.TestCase):
 
                     try:
                         policy = SafetyPolicy(authorize_device_writes=True)
+                        fake_runner = FakeCommandRunner(
+                            responses=base_props,
+                            handler=_smoke_adb_handler,
+                            installed_apk_bytes=bytes(staged["apk_bytes"]),  # type: ignore[arg-type]
+                            installed_cert_sha256=str(staged["cert_sha256"]),
+                        )
+                        fake_runner_ref.append(fake_runner)
                         adb = SafeAdbClient(
                             "adb",
                             policy=policy,
-                            runner=FakeCommandRunner(responses=base_props, handler=_smoke_adb_handler),
+                            runner=fake_runner,
                             owned_forwards_file=lab_paths.owned_forwards_file,
                         )
                         smoke_res = run_smoke_workflow(
                             adb,
                             lab_paths=lab_paths,
                             policy=policy,
+                            serial="PHYS_SMOKE_01",
                             with_smoke_mod=with_smoke_mod,
                             seed_save_file=seed_save,
                             local_port=port,
@@ -1186,28 +1539,36 @@ class TestTruthfulStockAndModSmokeWorkflow(unittest.TestCase):
                         self.assertEqual(smoke_res["status"], "LOCAL_VERIFIED")
                         self.assertTrue(smoke_res["save_roundtrip_verified"])
                         self.assertEqual(smoke_res["startup_ms"], 12400.0)
+                        self.assertIn("<version>1.7.5028 rev893</version>", str(sim_state["modsconfig_pushed"]))
+                        self.assertNotIn("1.7.4998", str(sim_state["modsconfig_pushed"]))
                         if with_smoke_mod:
-                            self.assertIn("thisisnotflag.colonyautonomy.smoketest", sim_state["modsconfig_pushed"])
+                            self.assertIn("thisisnotflag.colonyautonomy.smoketest", str(sim_state["modsconfig_pushed"]))
                             self.assertGreaterEqual(smoke_res["smoke_mod_markers"]["game_finalize_init_count"], 2)
                         else:
-                            self.assertNotIn("thisisnotflag.colonyautonomy.smoketest", sim_state["modsconfig_pushed"])
+                            self.assertNotIn(
+                                "thisisnotflag.colonyautonomy.smoketest", str(sim_state["modsconfig_pushed"])
+                            )
                             self.assertFalse(smoke_res["smoke_mod_markers"]["mod_loaded"])
 
 
 class TestBenchmarkDataIntegrityAndRedactedExport(unittest.TestCase):
-    """CA-002-R1 Finding #4: Multi-repeat cooldown, live meminfo, PID scoping, honest stats, exit-info, and bound redaction."""
+    """CA-002-R1 & CA-002-R2 Finding #4: Multi-repeat cooldown, live meminfo, PID scoping, honest stats, exit-info, and bound redaction."""
 
     def test_multi_repeat_benchmark_cooldown_settings_live_meminfo_and_pid_scoped_logs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             lab_paths = LabPaths(lab_home=base / "lab")
+            staged = _stage_verified_lab_apk_and_sdk_tools(lab_paths)
+            apk_sha = str(staged["apk_sha256"])
+            cert_sha = str(staged["cert_sha256"])
             save_file = base / "ca_lab_baseline_10p.rws"
-            save_file.write_text("<?xml version='1.0'?><savegame><meta/></savegame>", encoding="utf-8")
+            save_file.write_text(VALID_MINIMAL_RWS_XML, encoding="utf-8")
 
-            apk_sha = "sha256:" + ("c" * 64)
-            base_props = _physical_device_adb_responses("PHYS_BENCH_01")
+            expected_ca_commit = "89f768be7e9a68e360fa066245ff0734d3d0fcfb"
+            pinned_upstream_commit = str(load_port17_lock(REPO_ROOT)["pinned_commit_sha"])
+            base_props = _physical_device_adb_responses("PHYS_BENCH_01", ca_commit=expected_ca_commit)
 
-            state = {
+            state: dict[str, object] = {
                 "launch_idx": 0,
                 "running": False,
                 "current_pid": 0,
@@ -1216,6 +1577,7 @@ class TestBenchmarkDataIntegrityAndRedactedExport(unittest.TestCase):
                 "meminfo_captured_while_running_count": 0,
                 "mobile_pushes": [],
                 "perftest_pushes": [],
+                "last_loaded_save": "ca_lab_baseline_10p",
             }
 
             def _bench_handler(cmd: list[str]) -> CommandResult | None:
@@ -1223,33 +1585,43 @@ class TestBenchmarkDataIntegrityAndRedactedExport(unittest.TestCase):
                 if "dumpsys thermalservice" in joined:
                     return CommandResult(cmd, 0, "Current Status: 0\n", "", 0.01)
                 if "dumpsys battery" in joined:
-                    if not state["running"] and state["cooldown_polls_remaining"] > 0:
-                        state["cooldown_polls_remaining"] -= 1
-                        # Still cooling down from previous repeat (36.2 C > 34.0 C start envelope)
-                        return CommandResult(cmd, 0, "  USB powered: true\n  temperature: 362\n  Charge counter: 4000000\n", "", 0.01)
-                    if state["running"]:
-                        state["mid_run_poll"] += 1
-                        temp_tenths = 394 if state["mid_run_poll"] % 2 == 1 else 360
+                    if not state["running"] and int(state["cooldown_polls_remaining"]) > 0:  # type: ignore[arg-type]
+                        state["cooldown_polls_remaining"] = int(state["cooldown_polls_remaining"]) - 1  # type: ignore[arg-type]
                         return CommandResult(
-                            cmd, 0, f"  USB powered: true\n  temperature: {temp_tenths}\n  Charge counter: 4000000\n", "", 0.01
+                            cmd, 0, "  USB powered: true\n  temperature: 362\n  Charge counter: 4000000\n", "", 0.01
                         )
-                    return CommandResult(cmd, 0, "  USB powered: true\n  temperature: 325\n  Charge counter: 4000000\n", "", 0.01)
-                if len(cmd) >= 5 and cmd[3] == "push":
+                    if state["running"]:
+                        state["mid_run_poll"] = int(state["mid_run_poll"]) + 1  # type: ignore[arg-type]
+                        temp_tenths = 394 if int(state["mid_run_poll"]) % 2 == 1 else 360  # type: ignore[arg-type]
+                        return CommandResult(
+                            cmd,
+                            0,
+                            f"  USB powered: true\n  temperature: {temp_tenths}\n  Charge counter: 4000000\n",
+                            "",
+                            0.01,
+                        )
+                    return CommandResult(
+                        cmd, 0, "  USB powered: true\n  temperature: 325\n  Charge counter: 4000000\n", "", 0.01
+                    )
+                if len(cmd) >= 6 and cmd[3] == "push":
                     src, dst = Path(cmd[4]), cmd[5]
                     if dst.endswith("/game/mobile.txt"):
-                        state["mobile_pushes"].append(src.read_text(encoding="utf-8"))
+                        state["mobile_pushes"].append(src.read_text(encoding="utf-8"))  # type: ignore[union-attr]
                     elif dst.endswith("/game/perftest.txt"):
-                        state["perftest_pushes"].append(src.read_text(encoding="utf-8"))
-                    return CommandResult(cmd, 0, "1 file pushed\n", "", 0.01)
+                        pt_txt = src.read_text(encoding="utf-8")
+                        state["perftest_pushes"].append(pt_txt)  # type: ignore[union-attr]
+                        for ln in pt_txt.splitlines():
+                            if ln.startswith("load "):
+                                state["last_loaded_save"] = ln.split(" ", 1)[1].strip()
+                    return None
                 if "am start -n" in joined:
-                    state["launch_idx"] += 1
-                    state["current_pid"] = 4100 + state["launch_idx"]
+                    state["launch_idx"] = int(state["launch_idx"]) + 1  # type: ignore[arg-type]
+                    state["current_pid"] = 4100 + int(state["launch_idx"])  # type: ignore[arg-type]
                     state["running"] = True
                     state["mid_run_poll"] = 0
                     return CommandResult(cmd, 0, "Starting: Intent\n", "", 0.01)
                 if "am force-stop" in joined:
                     if state["running"]:
-                        # Next repeat will need 2 cooldown polls before entering <= 34 C envelope
                         state["cooldown_polls_remaining"] = 2
                     state["running"] = False
                     return CommandResult(cmd, 0, "", "", 0.01)
@@ -1259,8 +1631,10 @@ class TestBenchmarkDataIntegrityAndRedactedExport(unittest.TestCase):
                     )
                 if "dumpsys meminfo" in joined:
                     assert state["running"], "meminfo MUST be queried BEFORE force-stop while process is running!"
-                    state["meminfo_captured_while_running_count"] += 1
-                    pid = state["current_pid"]
+                    state["meminfo_captured_while_running_count"] = (
+                        int(state["meminfo_captured_while_running_count"]) + 1  # type: ignore[arg-type]
+                    )
+                    pid = int(state["current_pid"])  # type: ignore[arg-type]
                     out = (
                         f"Applications Memory Usage (in Kilobytes):\n"
                         f"** MEMINFO in pid {pid} [{DEFAULT_TEST_PACKAGE}] **\n"
@@ -1271,25 +1645,15 @@ class TestBenchmarkDataIntegrityAndRedactedExport(unittest.TestCase):
                     return CommandResult(cmd, 0, out, "", 0.01)
                 if "dumpsys gfxinfo" in joined:
                     assert state["running"], "gfxinfo MUST be probed while process is running!"
-                    return CommandResult(cmd, 0, "---PROFILEDATA---\nFlags,IntendedVsync,Vsync\n---PROFILEDATA---\n", "", 0.01)
+                    return CommandResult(
+                        cmd, 0, "---PROFILEDATA---\nFlags,IntendedVsync,Vsync\n---PROFILEDATA---\n", "", 0.01
+                    )
                 if "logcat" in joined and f"--pid={state['current_pid']}" in joined:
-                    pid = state["current_pid"]
-                    log_txt = SAMPLE_PERF_LOG_PID_4200.replace(" 4200 ", f" {pid} ")
+                    pid = int(state["current_pid"])  # type: ignore[arg-type]
+                    log_txt = _render_stock_benchmark_log(pid, save_name=str(state["last_loaded_save"]), colonists=10)
                     return CommandResult(cmd, 0, log_txt, "", 0.01)
-                if len(cmd) >= 5 and cmd[3] == "pull":
-                    remote_src, local_dst = cmd[4], Path(cmd[5])
-                    if remote_src.endswith("/Config/Prefs.xml"):
-                        local_dst.write_text(
-                            "<PrefsData><uiScale>1.0</uiScale><plantWindSway>true</plantWindSway></PrefsData>",
-                            encoding="utf-8",
-                        )
-                        return CommandResult(cmd, 0, "1 file pulled\n", "", 0.01)
-                    if remote_src.endswith("/logs/stderr.txt"):
-                        local_dst.write_text("", encoding="utf-8")
-                        return CommandResult(cmd, 0, "1 file pulled\n", "", 0.01)
-                    return CommandResult(cmd, 1, "", "does not exist", 0.01)
                 if "dumpsys activity exit-info" in joined:
-                    pid = state["current_pid"]
+                    pid = int(state["current_pid"])  # type: ignore[arg-type]
                     out = (
                         f"  ApplicationExitInfo #0:\n"
                         f"    timestamp=2026-12-24 12:05:00.000 pid={pid}\n"
@@ -1302,11 +1666,18 @@ class TestBenchmarkDataIntegrityAndRedactedExport(unittest.TestCase):
                 return None
 
             policy = SafetyPolicy(authorize_device_writes=True)
-            adb = SafeAdbClient("adb", policy=policy, runner=FakeCommandRunner(responses=base_props, handler=_bench_handler))
+            fake_runner = FakeCommandRunner(
+                responses=base_props,
+                handler=_bench_handler,
+                installed_apk_bytes=bytes(staged["apk_bytes"]),  # type: ignore[arg-type]
+                installed_cert_sha256=cert_sha,
+            )
+            adb = SafeAdbClient("adb", policy=policy, runner=fake_runner)
             suite = run_benchmark_workflow(
                 adb,
                 lab_paths=lab_paths,
                 policy=policy,
+                serial="PHYS_BENCH_01",
                 scenario_id="ca002-normal-10p",
                 scenario_category="normal_operation",
                 population_tier=10,
@@ -1318,7 +1689,6 @@ class TestBenchmarkDataIntegrityAndRedactedExport(unittest.TestCase):
                 simulation_speed="3x",
                 target_fps_cap=60,
                 port17_schedule_mode="default",
-                artifact_sha256=apk_sha,
                 poll_interval_s=0.05,
                 repo_root=REPO_ROOT,
                 sleep_fn=lambda _s: None,
@@ -1330,20 +1700,18 @@ class TestBenchmarkDataIntegrityAndRedactedExport(unittest.TestCase):
             self.assertEqual(suite["repeats_completed"], 3)
             self.assertEqual(state["launch_idx"], 3)
             self.assertEqual(state["meminfo_captured_while_running_count"], 3)
-            self.assertEqual(len(state["mobile_pushes"]), 3)
-            self.assertTrue(all("frameRate=60" in m and "schedule=0" in m for m in state["mobile_pushes"]))
-            self.assertTrue(all("load ca_lab_baseline_10p" in p and "speed 3" in p for p in state["perftest_pushes"]))
+            self.assertEqual(len(state["mobile_pushes"]), 3)  # type: ignore[arg-type]
+            self.assertTrue(all("frameRate=60" in m and "schedule=0" in m for m in state["mobile_pushes"]))  # type: ignore[union-attr]
+            self.assertTrue(all("load ca_lab_bmk_" in p and "speed 3" in p for p in state["perftest_pushes"]))  # type: ignore[union-attr]
 
-            # Verify mid-run peak (39.4 C > start 32.5 C & end 36.0 C), live PSS (2000 MiB), and stale PID 999 exclusion
             t1 = suite["trials"][0]
             self.assertEqual(t1["thermal_peak_celsius"], 39.4)
             self.assertEqual(t1["meminfo"]["android_pss_mib"], 2000.0)
             self.assertTrue(t1["meminfo"]["captured_while_running"])
-            # Samples at 15.0s (<30s warmup) and 210.0s (>30+15+3s upper bound) and PID 999 (30 fps) excluded!
             self.assertEqual(t1["perf_summary"]["samples_steady_state"], 3)
+            self.assertTrue(t1["perf_summary"]["continuity_valid"])
             self.assertEqual(t1["perf_summary"]["observed_fps_caps"], [60])
 
-            # Export repeat_01 private bundle through `redact_private_bundle_to_public_report`
             repeat1_bundle = lab_paths.private_runs_dir / suite["run_id"] / "repeat_01"
             meta = {
                 "report_id": "ca002-verified-trial1-10p",
@@ -1351,9 +1719,9 @@ class TestBenchmarkDataIntegrityAndRedactedExport(unittest.TestCase):
                 "verification_status": "LOCAL_VERIFIED",
                 "package_id": DEFAULT_TEST_PACKAGE,
                 "artifact_sha256": apk_sha,
-                "upstream_commit": "26f3d5876eccc6f9ebf00a38dc9ed9f41ce2e3ac",
-                "ca_commit": "7089ee93330e0ba158f8316df9bedfcbf992def8",
-                "rimworld_version": "1.7.4998",
+                "upstream_commit": pinned_upstream_commit,
+                "ca_commit": expected_ca_commit,
+                "rimworld_version": "1.7.5028",
                 "dotnet_runtime_version": "10.0.12",
                 "active_dlcs": [],
                 "active_mods": [],
@@ -1380,8 +1748,6 @@ class TestBenchmarkDataIntegrityAndRedactedExport(unittest.TestCase):
                 "repeat_count": 3,
                 "adb_connection_mode": "usb",
                 "adb_version": "1.0.41",
-                "save_corruption_count": 0,
-                "save_roundtrip_verified": True,
             }
             meta_path = base / "meta_ok.json"
             meta_path.write_text(json.dumps(meta), encoding="utf-8")
@@ -1397,13 +1763,11 @@ class TestBenchmarkDataIntegrityAndRedactedExport(unittest.TestCase):
             emitted = json.loads(out_json.read_text(encoding="utf-8"))
             self.assertEqual(emitted["metrics"]["thermal_and_power"]["peak_temp_celsius"], 39.4)
             self.assertEqual(emitted["metrics"]["memory_mib"]["android_pss"], 2000.0)
-            # Multi-interval stock PortMobile.Perf leaves pooled p50/p99 null while keeping exact global max (25.0 ms)
             self.assertIsNone(emitted["metrics"]["frame_time_ms"]["p50"])
             self.assertIsNone(emitted["metrics"]["frame_time_ms"]["p99"])
             self.assertEqual(emitted["metrics"]["frame_time_ms"]["max"], 25.0)
             self.assertIn("5s-interval PortMobile.Perf frame summary", emitted["variance_and_limitations"]["notes"])
 
-            # Mismatched caller metadata (e.g., lying about pawn_count or target_fps_cap or graphics) MUST be rejected!
             bad_meta = dict(meta)
             bad_meta["pawn_count"] = 50
             bad_meta_path = base / "meta_mismatch.json"
@@ -1421,21 +1785,32 @@ class TestBenchmarkDataIntegrityAndRedactedExport(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             lab_paths = LabPaths(lab_home=base / "lab")
+            staged = _stage_verified_lab_apk_and_sdk_tools(lab_paths)
             save_file = base / "ca_lab_fail.rws"
-            save_file.write_text("<?xml version='1.0'?><savegame/>", encoding="utf-8")
+            save_file.write_text(VALID_MINIMAL_RWS_XML, encoding="utf-8")
             base_props = _physical_device_adb_responses("PHYS_FAIL_01")
             policy = SafetyPolicy(authorize_device_writes=True)
 
-            # 1. Failed `am start` launch -> BLOCKED
             fail_launch_props = dict(base_props)
             fail_launch_props["am start -n"] = CommandResult([], 1, "Error: Activity class does not exist\n", "", 0.01)
             fail_launch_props["dumpsys thermalservice"] = CommandResult([], 0, "Current Status: 0\n", "", 0.01)
-            fail_launch_props["dumpsys battery"] = CommandResult([], 0, "  USB powered: true\n  temperature: 300\n", "", 0.01)
-            adb_launch_fail = SafeAdbClient("adb", policy=policy, runner=FakeCommandRunner(fail_launch_props))
+            fail_launch_props["dumpsys battery"] = CommandResult(
+                [], 0, "  USB powered: true\n  temperature: 300\n", "", 0.01
+            )
+            adb_launch_fail = SafeAdbClient(
+                "adb",
+                policy=policy,
+                runner=FakeCommandRunner(
+                    fail_launch_props,
+                    installed_apk_bytes=bytes(staged["apk_bytes"]),  # type: ignore[arg-type]
+                    installed_cert_sha256=str(staged["cert_sha256"]),
+                ),
+            )
             res_launch = run_benchmark_workflow(
                 adb_launch_fail,
                 lab_paths=lab_paths,
                 policy=policy,
+                serial="PHYS_FAIL_01",
                 scenario_id="ca002-launch-fail",
                 scenario_category="normal_operation",
                 population_tier=3,
@@ -1449,8 +1824,7 @@ class TestBenchmarkDataIntegrityAndRedactedExport(unittest.TestCase):
             self.assertFalse(res_launch["ok"])
             self.assertEqual(res_launch["status"], "BLOCKED")
 
-            # 2. Early process exit mid-run -> early_exit_detected=True, BLOCKED, and aborted export rejected
-            pid_calls = {"n": 0}
+            pid_calls = {"n": 0, "running": False}
 
             def _early_exit_handler(cmd: list[str]) -> CommandResult | None:
                 joined = " ".join(cmd)
@@ -1458,19 +1832,34 @@ class TestBenchmarkDataIntegrityAndRedactedExport(unittest.TestCase):
                     return CommandResult(cmd, 0, "Current Status: 0\n", "", 0.01)
                 if "dumpsys battery" in joined:
                     return CommandResult(cmd, 0, "  USB powered: true\n  temperature: 305\n", "", 0.01)
+                if "am start -n" in joined:
+                    pid_calls["running"] = True
+                    return CommandResult(cmd, 0, "Starting: Intent\n", "", 0.01)
+                if "am force-stop" in joined:
+                    pid_calls["running"] = False
+                    return CommandResult(cmd, 0, "", "", 0.01)
                 if "shell pidof" in joined:
-                    pid_calls["n"] += 1
-                    # Alive on launch check (#1), then vanishes (#2+)
+                    if not pid_calls["running"]:
+                        return CommandResult(cmd, 0, "", "", 0.01)
+                    pid_calls["n"] = int(pid_calls["n"]) + 1
                     return CommandResult(cmd, 0, "8801\n" if pid_calls["n"] == 1 else "", "", 0.01)
                 return None
 
             adb_early = SafeAdbClient(
-                "adb", policy=policy, runner=FakeCommandRunner(responses=base_props, handler=_early_exit_handler)
+                "adb",
+                policy=policy,
+                runner=FakeCommandRunner(
+                    responses=base_props,
+                    handler=_early_exit_handler,
+                    installed_apk_bytes=bytes(staged["apk_bytes"]),  # type: ignore[arg-type]
+                    installed_cert_sha256=str(staged["cert_sha256"]),
+                ),
             )
             res_early = run_benchmark_workflow(
                 adb_early,
                 lab_paths=lab_paths,
                 policy=policy,
+                serial="PHYS_FAIL_01",
                 scenario_id="ca002-early-exit",
                 scenario_category="normal_operation",
                 population_tier=3,
@@ -1484,34 +1873,10 @@ class TestBenchmarkDataIntegrityAndRedactedExport(unittest.TestCase):
             self.assertFalse(res_early["ok"])
             self.assertTrue(res_early["trials"][0]["early_exit_detected"])
 
-            # Attempt to export that aborted repeat_01 bundle as LOCAL_VERIFIED -> MUST fail closed!
             aborted_bundle = lab_paths.private_runs_dir / res_early["run_id"] / "repeat_01"
             meta_file = base / "aborted_meta.json"
             meta_file.write_text(
-                json.dumps(
-                    {
-                        "report_id": "ca002-aborted-attempt",
-                        "verification_status": "LOCAL_VERIFIED",
-                        "package_id": DEFAULT_TEST_PACKAGE,
-                        "artifact_sha256": "sha256:" + ("d" * 64),
-                        "upstream_commit": "26f3d5876eccc6f9ebf00a38dc9ed9f41ce2e3ac",
-                        "ca_commit": "7089ee93330e0ba158f8316df9bedfcbf992def8",
-                        "rimworld_version": "1.7.4998",
-                        "scenario_id": "ca002-early-exit",
-                        "scenario_category": "normal_operation",
-                        "population_tier": 3,
-                        "pawn_count": 3,
-                        "map_size": "250x250",
-                        "save_id_hash": res_early["save_id_hash"],
-                        "graphics_settings": {
-                            "render_resolution_px": "2400x1080",
-                            "ui_scale": 1.0,
-                            "plant_wind_sway": True,
-                            "texture_compression_astc": False,
-                            "camera_zoom_tier": "middle",
-                        },
-                    }
-                ),
+                json.dumps({"report_id": "ca002-aborted-attempt", "verification_status": "LOCAL_VERIFIED"}),
                 encoding="utf-8",
             )
             aborted_exp = redact_private_bundle_to_public_report(
@@ -1523,7 +1888,6 @@ class TestBenchmarkDataIntegrityAndRedactedExport(unittest.TestCase):
             self.assertFalse(aborted_exp["ok"])
             self.assertTrue(any("unsuccessful run" in e or "premature process exit" in e for e in aborted_exp["errors"]))
 
-            # 3. Post-stop `read_meminfo` (when `pidof` is empty) returns `captured_while_running=False` and `None` PSS
             dead_adb = SafeAdbClient(
                 "adb",
                 policy=policy,
@@ -1535,12 +1899,11 @@ class TestBenchmarkDataIntegrityAndRedactedExport(unittest.TestCase):
 
     def test_aggregate_steady_state_samples_upper_bound_and_honest_non_pooled_percentiles(self) -> None:
         samples = parse_perf_log_lines(SAMPLE_PERF_LOG_PID_4200, expected_pid=4200)
-        # PID 999 line excluded; 5 lines remain for PID 4200 (15.0s, 35.0s, 40.0s, 45.0s, 210.0s)
         self.assertEqual(len(samples), 5)
 
         agg_multi = aggregate_steady_state_samples(samples, warmup_seconds=30.0, measurement_seconds=15.0)
-        # Only 35.0s, 40.0s, 45.0s fall inside [30.0, 48.0]; 15.0s (<30) and 210.0s (>48) are excluded!
         self.assertEqual(agg_multi["samples_steady_state"], 3)
+        self.assertTrue(agg_multi["continuity_valid"])
         self.assertIsNone(agg_multi["frame_time_ms"]["p50"])
         self.assertIsNone(agg_multi["frame_time_ms"]["p95"])
         self.assertIsNone(agg_multi["frame_time_ms"]["p99"])
@@ -1549,7 +1912,6 @@ class TestBenchmarkDataIntegrityAndRedactedExport(unittest.TestCase):
         self.assertEqual(agg_multi["interval_frame_time_summary_ms"]["median_of_interval_p50_ms"], 16.6)
         self.assertEqual(agg_multi["interval_frame_time_summary_ms"]["median_of_interval_p99_ms"], 19.2)
 
-        # Single-interval window preserves exact single-window p50 & p99
         agg_single = aggregate_steady_state_samples(samples[:2], warmup_seconds=30.0, measurement_seconds=10.0)
         self.assertEqual(agg_single["samples_steady_state"], 1)
         self.assertEqual(agg_single["frame_time_ms"]["p50"], 16.6)
@@ -1557,14 +1919,20 @@ class TestBenchmarkDataIntegrityAndRedactedExport(unittest.TestCase):
         self.assertEqual(agg_single["frame_time_ms"]["max"], 24.0)
 
     def test_parse_exit_info_real_android_blocks_pid_scoping_and_unknown_output_fail_closed(self) -> None:
-        for unknown_out in ("", "Unknown command: exit-info\n", "Random OEM garbage without blocks\n", "ApplicationExitInfo #0: foo=bar\n", "ApplicationExitInfo #0: reason=TOTALLY_MADE_UP_REASON\n"):
+        for unknown_out in (
+            "",
+            "Unknown command: exit-info\n",
+            "Random OEM garbage without blocks\n",
+            "ApplicationExitInfo #0: foo=bar\n",
+            "ApplicationExitInfo #0: reason=TOTALLY_MADE_UP_REASON\n",
+        ):
             res = parse_exit_info(unknown_out, DEFAULT_TEST_PACKAGE)
             self.assertFalse(res.verified, msg=f"Should fail closed for {unknown_out!r}")
             self.assertIsNone(res.crash_count)
             self.assertIsNone(res.anr_count)
 
         aosp_dump = (
-            f"Activity managerowsky exit info:\n"
+            f"Activity manager exit info:\n"
             f"  ApplicationExitInfo #0:\n"
             f"    timestamp=2026-12-24 14:22:10.123 pid=6200 realUid=10311\n"
             f"    process={DEFAULT_TEST_PACKAGE} reason=10 (USER REQUESTED) subreason=0 status=0\n"
@@ -1572,25 +1940,23 @@ class TestBenchmarkDataIntegrityAndRedactedExport(unittest.TestCase):
             f"    timestamp=2026-12-23 08:10:00.000 pid=5100 realUid=10311\n"
             f"    process={DEFAULT_TEST_PACKAGE} reason=5 (CRASH NATIVE) subreason=0 status=11\n"
         )
-        # Scoped to current run PID 6200 -> 0 crashes, ignores yesterday's PID 5100
-        clean_6200 = parse_exit_info(aosp_dump, DEFAULT_TEST_PACKAGE, target_pid=6200)
+        clean_6200 = parse_exit_info(
+            aosp_dump, DEFAULT_TEST_PACKAGE, target_pid=6200, since_timestamp="2026-12-24 14:00:00.000"
+        )
         self.assertTrue(clean_6200.verified)
         self.assertEqual(clean_6200.crash_count, 0)
         self.assertEqual(clean_6200.anr_count, 0)
 
-        # Scoped to PID 5100 -> detects native crash!
         crash_5100 = parse_exit_info(aosp_dump, DEFAULT_TEST_PACKAGE, target_pid=5100)
         self.assertTrue(crash_5100.verified)
         self.assertEqual(crash_5100.crash_count, 1)
         self.assertEqual(crash_5100.native_crash_count, 1)
 
-        # Scoped to unseen PID 9999 -> fails closed (verified=False, None counts)
         unmatched = parse_exit_info(aosp_dump, DEFAULT_TEST_PACKAGE, target_pid=9999)
         self.assertFalse(unmatched.verified)
         self.assertIsNone(unmatched.crash_count)
 
     def test_redactor_rejects_missing_ram_fake_fallbacks_unbacked_metadata_and_aborted_exports(self) -> None:
-        # Privacy text redaction still strips usernames, serials, tokens, IPs, MACs, SteamIDs, saves
         synthetic_tok = "gh" + "p_" + ("a1b2c3d4" * 5)
         raw_sensitive = (
             r"Path C:\Users\alice\RimWorld\MyColony.rws serial=ZX998877 "
@@ -1598,10 +1964,17 @@ class TestBenchmarkDataIntegrityAndRedactedExport(unittest.TestCase):
             "steam=76561198012345678"
         )
         redacted = redact_text(raw_sensitive, serials=["ZX998877"])
-        for leak in ("alice", "ZX998877", "192.168.1.42", "AA:BB:CC:DD:EE:FF", synthetic_tok[:8], "76561198012345678", "MyColony.rws"):
+        for leak in (
+            "alice",
+            "ZX998877",
+            "192.168.1.42",
+            "AA:BB:CC:DD:EE:FF",
+            synthetic_tok[:8],
+            "76561198012345678",
+            "MyColony.rws",
+        ):
             self.assertNotIn(leak, redacted)
 
-        # DeviceProfile with `ram_mib=None` MUST raise ValueError (never silently substitute 4096 MiB!)
         missing_ram_device = DeviceProfile(
             serial_redacted=redact_serial("DEV_NORAM"),
             state="device",
@@ -1633,9 +2006,9 @@ class TestBenchmarkDataIntegrityAndRedactedExport(unittest.TestCase):
                 device=missing_ram_device,
                 package_id=DEFAULT_TEST_PACKAGE,
                 artifact_sha256="sha256:" + ("a" * 64),
-                upstream_commit="26f3d5876eccc6f9ebf00a38dc9ed9f41ce2e3ac",
-                ca_commit="7089ee93330e0ba158f8316df9bedfcbf992def8",
-                rimworld_version="1.7.4998",
+                upstream_commit="31b10332317715a8a833607f5035fece81f84f32",
+                ca_commit="89f768be7e9a68e360fa066245ff0734d3d0fcfb",
+                rimworld_version="1.7.5028",
                 dotnet_runtime_version="10.0.12",
                 active_dlcs=[],
                 active_mods=[],
@@ -1671,7 +2044,6 @@ class TestBenchmarkDataIntegrityAndRedactedExport(unittest.TestCase):
                 exit_info=ExitInfoResult(0, 0, 0, verified=True, matched_pid=4200, matched_entries=1),
             )
 
-        # Unbacked bundle missing `captured_evidence.json` MUST be rejected
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             unbacked = root / "unbacked_bundle"
@@ -1695,46 +2067,30 @@ class TestDryRunCliAndIntegrityChecks(unittest.TestCase):
     def test_verify_rimworld_installation_and_port17_checkout_missing_policy(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            harmony = base / "0Harmony.dll"
-            harmony.write_bytes(b"placeholder-harmony")
+            harmony = _write_valid_harmony_304_dll(base / "0Harmony.dll")
 
-            # Unverified archive file path as RIMWORLD_DIR MUST be refused without extraction/execution
             unverified_zip = base / "RimWorld_1.7.5028_rev893.zip"
             unverified_zip.write_bytes(b"PK\x03\x04unverified")
-            res_zip = verify_rimworld_installation(unverified_zip, harmony, repo_root=REPO_ROOT)
+            res_zip = verify_rimworld_installation(unverified_zip, harmony, repo_root=REPO_ROOT, provenance_attested=True)
             self.assertFalse(res_zip["ok"])
-            self.assertTrue(any("never extracts or executes unverified game archives" in e for e in res_zip["errors"]))
+            self.assertTrue(any("never extracts, imports, or executes unverified game archives" in e for e in res_zip["errors"]))
 
-            rw16 = base / "rw16"
-            rw16.mkdir()
-            (rw16 / "Version.txt").write_text("1.6.4400 rev100\n", encoding="utf-8")
-            for f in ("Assembly-CSharp.dll", "Waylith.dll", "UnityStubs.dll"):
-                (rw16 / f).write_bytes(b"placeholder-unit-test")
-
-            res16 = verify_rimworld_installation(rw16, harmony, repo_root=REPO_ROOT)
+            rw16 = _populate_valid_rimworld_5028_dir(base / "rw16", version_line="1.6.4400 rev100\n")
+            res16 = verify_rimworld_installation(rw16, harmony, repo_root=REPO_ROOT, provenance_attested=True)
             self.assertFalse(res16["ok"])
             self.assertEqual(res16["status"], "LOCAL_REQUIRED")
 
-            # Pre-1.7.5028 installation without Waylith.Windowing.dll is flagged at compile time for v2026.12.05
-            rw_old17 = base / "rw4998"
-            rw_old17.mkdir()
-            (rw_old17 / "Version.txt").write_text("1.7.4998 rev312\n", encoding="utf-8")
-            for f in ("Assembly-CSharp.dll", "Waylith.dll", "UnityStubs.dll"):
-                (rw_old17 / f).write_bytes(b"placeholder-unit-test")
-            res_old17 = verify_rimworld_installation(rw_old17, harmony, repo_root=REPO_ROOT)
+            rw_old17 = _populate_valid_rimworld_5028_dir(base / "rw4998", version_line="1.7.4998 rev312\n")
+            (rw_old17 / WINDOWING_ASSEMBLY_NAME).unlink()
+            res_old17 = verify_rimworld_installation(rw_old17, harmony, repo_root=REPO_ROOT, provenance_attested=True)
             self.assertFalse(res_old17["ok"])
             self.assertTrue(any("Waylith.Windowing.dll" in e for e in res_old17["errors"]))
 
-            # Verified local RimWorld 1.7.5028 rev893 directory with Waylith.Windowing.dll passes
-            rw5028 = base / "rw5028"
-            rw5028.mkdir()
-            (rw5028 / "Version.txt").write_text("1.7.5028 rev893\n", encoding="utf-8")
-            for f in ("Assembly-CSharp.dll", "Waylith.dll", "UnityStubs.dll", "Waylith.Windowing.dll"):
-                (rw5028 / f).write_bytes(b"placeholder-unit-test")
-
-            res5028 = verify_rimworld_installation(rw5028, harmony, repo_root=REPO_ROOT)
+            rw5028 = _populate_valid_rimworld_5028_dir(base / "rw5028")
+            res5028 = verify_rimworld_installation(rw5028, harmony, repo_root=REPO_ROOT, provenance_attested=True)
             self.assertTrue(res5028["ok"], msg=f"Unexpected errors: {res5028['errors']}")
             self.assertEqual(res5028["detected_version"], "1.7.5028")
+            self.assertEqual(res5028["detected_version_full"], "1.7.5028 rev893")
             self.assertIn("Waylith.Windowing.dll", res5028["input_digests"])
 
             missing_p17 = verify_port17_checkout(base / "nonexistent-port17", repo_root=REPO_ROOT)
@@ -1783,7 +2139,6 @@ class TestDryRunCliAndIntegrityChecks(unittest.TestCase):
                 self.assertEqual(cli_main(["--lab-home", lab_home, "smoke", "--dry-run", "--json"]), 0)
                 self.assertEqual(cli_main(["--lab-home", lab_home, "benchmark", "--dry-run", "--json"]), 0)
                 self.assertEqual(cli_main(["--lab-home", lab_home, "cleanup", "--dry-run", "--json"]), 0)
-                # Refusing protected personal package, third-party package, or relaxed thermal ceiling exits non-zero (2)
                 self.assertEqual(
                     cli_main(["--lab-home", lab_home, "build", "--dry-run", "--test-package", "com.local.waylith.port"]),
                     2,
@@ -1796,7 +2151,6 @@ class TestDryRunCliAndIntegrityChecks(unittest.TestCase):
                     cli_main(["--lab-home", lab_home, "benchmark", "--dry-run", "--max-run-temp", "49.0"]),
                     2,
                 )
-                # Refusing non-lab save name in benchmark exits 2
                 self.assertEqual(
                     cli_main(["--lab-home", lab_home, "benchmark", "--dry-run", "--save-name", "PersonalColony"]),
                     2,
@@ -1825,7 +2179,1097 @@ class TestDryRunCliAndIntegrityChecks(unittest.TestCase):
         self.assertEqual(th.max_thermal_status, 1)
         self.assertEqual(len(parse_scene_set_events(SAMPLE_PERF_LOG_PID_4200, expected_pid=4200)), 1)
         self.assertEqual(parse_startup_ms(SAMPLE_PERF_LOG_PID_4200, expected_pid=4200), 14800.0)
-        self.assertTrue(parse_smoke_mod_markers(SAMPLE_PERF_LOG_PID_4200, expected_pid=4200)["mod_loaded"])
+
+
+# ==============================================================================
+# CA-002-R2 Focused Regression Test Suites (Findings #1 .. #5)
+# ==============================================================================
+
+
+class TestCa002R2RealApkSetupAndKeystoreBinding(unittest.TestCase):
+    """CA-002-R2 Finding #1: Mandatory apksigner/aapt2, explicit serial, installed APK verification, keystore binding, and PortSetup gate."""
+
+    def test_live_install_and_workflows_require_apksigner_aapt2_and_explicit_serial(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            lab_paths = LabPaths(lab_home=base / "lab")
+            staged = _stage_verified_lab_apk_and_sdk_tools(lab_paths)
+            apk_file = staged["apk_path"]
+            assert isinstance(apk_file, Path)
+            save_file = base / "ca_lab_seed.rws"
+            save_file.write_text(VALID_MINIMAL_RWS_XML, encoding="utf-8")
+
+            policy = SafetyPolicy(authorize_device_writes=True)
+            base_props = _physical_device_adb_responses("PHYS_ONLY_01")
+
+            # 1. `install_test_apk` requires both apksigner and aapt2 by default (structural-only is rejected)
+            no_tools_runner = FakeCommandRunner(base_props)
+            no_tools_adb = SafeAdbClient("adb", policy=policy, runner=no_tools_runner)
+            with self.assertRaises(PermissionError):
+                no_tools_adb.install_test_apk(
+                    "PHYS_ONLY_01",
+                    apk_file,
+                    DEFAULT_TEST_PACKAGE,
+                    build_manifest_path=staged["manifest_path"],  # type: ignore[arg-type]
+                )
+            self.assertEqual(sum(1 for c in no_tools_runner.calls if "install" in c), 0)
+
+            # 2. Live smoke and benchmark require explicit `--serial` even when a single device is attached
+            single_dev_adb = SafeAdbClient(
+                "adb",
+                policy=policy,
+                runner=FakeCommandRunner(
+                    base_props,
+                    installed_apk_bytes=bytes(staged["apk_bytes"]),  # type: ignore[arg-type]
+                    installed_cert_sha256=str(staged["cert_sha256"]),
+                ),
+            )
+            smoke_no_serial = run_smoke_workflow(
+                single_dev_adb,
+                lab_paths=lab_paths,
+                policy=policy,
+                serial=None,
+                seed_save_file=save_file,
+                repo_root=REPO_ROOT,
+            )
+            self.assertFalse(smoke_no_serial["ok"])
+            self.assertEqual(smoke_no_serial["status"], "BLOCKED")
+            self.assertIn("explicit --serial", smoke_no_serial["blockers"][0])
+
+            bench_no_serial = run_benchmark_workflow(
+                single_dev_adb,
+                lab_paths=lab_paths,
+                policy=policy,
+                serial=None,
+                scenario_id="ca002-no-serial",
+                scenario_category="normal_operation",
+                population_tier=10,
+                save_name="ca_lab_tier10",
+                save_file=save_file,
+                repo_root=REPO_ROOT,
+            )
+            self.assertFalse(bench_no_serial["ok"])
+            self.assertEqual(bench_no_serial["status"], "BLOCKED")
+            self.assertIn("explicit --serial", bench_no_serial["blockers"][0])
+
+            # 3. Omitting `--apk` still pulls and cryptographically verifies the installed on-device APK,
+            #    rejecting a re-signed / modified installed APK before any push or launch!
+            tampered_apk_bytes, tampered_cert = _build_synthetic_apk_bytes(
+                DEFAULT_TEST_PACKAGE, signed_v2_cert_seed=b"tampered-on-device-signer"
+            )
+            tampered_runner = FakeCommandRunner(
+                {
+                    **base_props,
+                    "dumpsys thermalservice": CommandResult([], 0, "Current Status: 0\n", "", 0.01),
+                    "dumpsys battery": CommandResult([], 0, "  USB powered: true\n  temperature: 300\n", "", 0.01),
+                },
+                installed_apk_bytes=tampered_apk_bytes,
+                installed_cert_sha256=tampered_cert,
+            )
+            tampered_adb = SafeAdbClient("adb", policy=policy, runner=tampered_runner)
+            smoke_tampered = run_smoke_workflow(
+                tampered_adb,
+                lab_paths=lab_paths,
+                policy=policy,
+                serial="PHYS_ONLY_01",
+                apk_path=None,  # `--apk` intentionally omitted!
+                seed_save_file=save_file,
+                repo_root=REPO_ROOT,
+            )
+            self.assertFalse(smoke_tampered["ok"])
+            self.assertEqual(smoke_tampered["status"], "BLOCKED")
+            self.assertEqual(smoke_tampered["substeps"]["apk_verification_and_install"]["status"], "BLOCKED")
+            self.assertEqual(sum(1 for c in tampered_runner.calls if "push" in c or "start" in c), 0)
+
+    def test_builder_binds_dedicated_lab_keystore_refuses_upstream_keystore_and_clears_stale_manifest_on_failure(self) -> None:
+        # Confirm build step graph never invokes host/stage.sh device/root/chown modes
+        for step_name, argv, env_ov in PORT17_BUILD_STEPS:
+            if "host/stage.sh" in " ".join(argv):
+                self.assertEqual(argv, ["bash", "host/stage.sh", "build"])
+            if step_name == "apk":
+                self.assertEqual(env_ov.get("PAYLOAD"), "port")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            lab_paths = LabPaths(lab_home=base / "lab")
+            staged = _stage_verified_lab_apk_and_sdk_tools(lab_paths, cert_seed=b"dedicated-calab-keystore-v1")
+            expected_cert_sha = str(staged["cert_sha256"])
+
+            # Populate verified RimWorld 1.7.5028 rev893 + Harmony 3.0.4 + clean pinned Port17 stub checkout
+            rw_dir = _populate_valid_rimworld_5028_dir(base / "rw5028")
+            harmony = _write_valid_harmony_304_dll(base / "0Harmony.dll")
+            fake_bash = base / "bash.exe"
+            fake_bash.write_text("stub", encoding="utf-8")
+
+            lock = load_port17_lock(REPO_ROOT)
+            lab_paths.upstream_port17.mkdir(parents=True, exist_ok=True)
+            # Copy actual verified upstream files from external checkout if present, or mock verify_port17_checkout
+            policy = SafetyPolicy(authorize_key_creation=True)
+
+            # 1. Pre-existing `upstream/port17/port17.keystore` MUST block immediately AND clear any stale manifest
+            upstream_ks = lab_paths.upstream_port17 / "port17.keystore"
+            upstream_ks.write_bytes(b"preexisting-upstream-ks")
+            self.assertTrue(Path(staged["manifest_path"]).is_file())  # type: ignore[arg-type]
+
+            res_pre_ks = build_port17_test_apk(
+                lab_paths=lab_paths,
+                policy=policy,
+                rimworld_dir=rw_dir,
+                harmony_dll=harmony,
+                provenance_attested=True,
+                bash_binary=str(fake_bash),
+                repo_root=REPO_ROOT,
+                dry_run=False,
+            )
+            self.assertFalse(res_pre_ks["ok"])
+            self.assertEqual(res_pre_ks["status"], "BLOCKED")
+            self.assertIn("port17.keystore", res_pre_ks["blockers"][0])
+            # Stale manifest and staged APK were cleared!
+            self.assertFalse(Path(staged["manifest_path"]).exists())  # type: ignore[arg-type]
+            self.assertFalse(Path(staged["apk_path"]).exists())  # type: ignore[arg-type]
+            upstream_ks.unlink()
+
+            # 2. Build output signed by a DIFFERENT certificate than `calab.keystore` MUST fail closed (zero self-attestation!)
+            lab_paths.keystore_path.write_bytes(b"dedicated-calab-jks")
+            wrong_apk_bytes, wrong_cert_sha = _build_synthetic_apk_bytes(
+                DEFAULT_TEST_PACKAGE, signed_v2_cert_seed=b"unexpected-rogue-build-key"
+            )
+            assert wrong_cert_sha is not None and wrong_cert_sha != expected_cert_sha
+
+            def _rogue_build_handler(cmd: list[str]) -> CommandResult | None:
+                joined = " ".join(cmd)
+                if "-list" in cmd and "-keystore" in cmd:
+                    # Keytool reports dedicated calab.keystore fingerprint (`expected_cert_sha`)
+                    self.assertNotIn("secret-ks-pass", joined)
+                    self.assertIn("-storepass:env", cmd)
+                    return CommandResult(cmd, 0, _format_keytool_sha256(expected_cert_sha), "", 0.01)
+                if cmd[-1] == "host/build.sh":
+                    out_apk = lab_paths.upstream_port17 / "build" / "port17-tester-test.apk"
+                    out_apk.parent.mkdir(parents=True, exist_ok=True)
+                    out_apk.write_bytes(wrong_apk_bytes)
+                    return CommandResult(cmd, 0, "built\n", "", 0.05)
+                if "dump" in cmd and "badging" in cmd:
+                    return CommandResult(cmd, 0, f"package: name='{DEFAULT_TEST_PACKAGE}'\n", "", 0.01)
+                if "verify" in cmd and "--print-certs" in cmd:
+                    raw_wrong = wrong_cert_sha.split(":", 1)[1]
+                    return CommandResult(cmd, 0, f"Signer #1 certificate SHA-256 digest: {raw_wrong}\n", "", 0.01)
+                return None
+
+            ok_p17_stub = {
+                "ok": True,
+                "status": "LOCAL_VERIFIED",
+                "official_evidence_eligible": True,
+                "pinned_commit_sha": lock["pinned_commit_sha"],
+                "actual_commit_sha": lock["pinned_commit_sha"],
+                "errors": [],
+                "warnings": [],
+            }
+            with (
+                mock.patch("tools.device_lab.builder.verify_port17_checkout", return_value=ok_p17_stub),
+                mock.patch.dict(os.environ, {"PORT17_KS_PASS": "secret-ks-pass"}),
+            ):
+                res_mismatch = build_port17_test_apk(
+                    lab_paths=lab_paths,
+                    policy=policy,
+                    rimworld_dir=rw_dir,
+                    harmony_dll=harmony,
+                    provenance_attested=True,
+                    bash_binary=str(fake_bash),
+                    repo_root=REPO_ROOT,
+                    dry_run=False,
+                    runner=FakeCommandRunner(handler=_rogue_build_handler),
+                )
+            self.assertFalse(res_mismatch["ok"])
+            self.assertEqual(res_mismatch["status"], "BLOCKED")
+            self.assertFalse(lab_paths.build_manifest_path(DEFAULT_TEST_PACKAGE).exists())
+            self.assertFalse(lab_paths.staged_apk_path(DEFAULT_TEST_PACKAGE).exists())
+            self.assertFalse(upstream_ks.exists())
+
+            # 3. Matching keystore-signed APK passes verification and writes keystore-bound build manifest
+            good_apk_bytes = bytes(staged["apk_bytes"])  # type: ignore[arg-type]
+
+            def _good_build_handler(cmd: list[str]) -> CommandResult | None:
+                if "-list" in cmd and "-keystore" in cmd:
+                    return CommandResult(cmd, 0, _format_keytool_sha256(expected_cert_sha), "", 0.01)
+                if cmd[-1] == "host/build.sh":
+                    out_apk = lab_paths.upstream_port17 / "build" / "port17-tester-test.apk"
+                    out_apk.parent.mkdir(parents=True, exist_ok=True)
+                    out_apk.write_bytes(good_apk_bytes)
+                    return CommandResult(cmd, 0, "built\n", "", 0.05)
+                if "dump" in cmd and "badging" in cmd:
+                    return CommandResult(cmd, 0, f"package: name='{DEFAULT_TEST_PACKAGE}'\n", "", 0.01)
+                if "verify" in cmd and "--print-certs" in cmd:
+                    raw_ok = expected_cert_sha.split(":", 1)[1]
+                    return CommandResult(cmd, 0, f"Signer #1 certificate SHA-256 digest: {raw_ok}\n", "", 0.01)
+                return None
+
+            with (
+                mock.patch("tools.device_lab.builder.verify_port17_checkout", return_value=ok_p17_stub),
+                mock.patch.dict(os.environ, {"PORT17_KS_PASS": "secret-ks-pass"}),
+            ):
+                res_good = build_port17_test_apk(
+                    lab_paths=lab_paths,
+                    policy=policy,
+                    rimworld_dir=rw_dir,
+                    harmony_dll=harmony,
+                    provenance_attested=True,
+                    bash_binary=str(fake_bash),
+                    repo_root=REPO_ROOT,
+                    dry_run=False,
+                    runner=FakeCommandRunner(handler=_good_build_handler),
+                )
+            self.assertTrue(res_good["ok"], msg=f"Unexpected build blockers: {res_good.get('blockers')}")
+            self.assertEqual(res_good["signing_cert_sha256"], expected_cert_sha)
+            self.assertTrue(lab_paths.build_manifest_path(DEFAULT_TEST_PACKAGE).is_file())
+            self.assertFalse(upstream_ks.exists())
+
+    def test_unimported_on_device_game_setup_blocks_before_any_prelaunch_config_writes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            lab_paths = LabPaths(lab_home=base / "lab")
+            staged = _stage_verified_lab_apk_and_sdk_tools(lab_paths)
+            save_file = base / "ca_lab_seed.rws"
+            save_file.write_text(VALID_MINIMAL_RWS_XML, encoding="utf-8")
+            policy = SafetyPolicy(authorize_device_writes=True)
+            base_props = {
+                **_physical_device_adb_responses("PHYS_SETUP_01"),
+                "dumpsys thermalservice": CommandResult([], 0, "Current Status: 0\n", "", 0.01),
+                "dumpsys battery": CommandResult([], 0, "  USB powered: true\n  temperature: 302\n", "", 0.01),
+            }
+
+            # Case A: `PAYLOAD=port` freshly installed -> `remote_fs` is empty (zero game files imported yet)
+            empty_fs_runner = FakeCommandRunner(
+                base_props,
+                remote_fs={},
+                installed_apk_bytes=bytes(staged["apk_bytes"]),  # type: ignore[arg-type]
+                installed_cert_sha256=str(staged["cert_sha256"]),
+            )
+            adb_empty_setup = SafeAdbClient("adb", policy=policy, runner=empty_fs_runner)
+            smoke_unimported = run_smoke_workflow(
+                adb_empty_setup,
+                lab_paths=lab_paths,
+                policy=policy,
+                serial="PHYS_SETUP_01",
+                seed_save_file=save_file,
+                repo_root=REPO_ROOT,
+            )
+            self.assertFalse(smoke_unimported["ok"])
+            self.assertEqual(smoke_unimported["status"], "LOCAL_REQUIRED")
+            self.assertEqual(smoke_unimported["substeps"]["imported_game_setup_gate"]["status"], "LOCAL_REQUIRED")
+            self.assertEqual(sum(1 for c in empty_fs_runner.calls if "push" in c or "start" in c), 0)
+
+            # Case B: Wrong imported RimWorld version (`1.7.4998 rev312` instead of `1.7.5028 rev893`)
+            old_ver_runner = FakeCommandRunner(
+                base_props,
+                remote_fs=_default_imported_remote_fs(rimworld_version_full="1.7.4998 rev312"),
+                installed_apk_bytes=bytes(staged["apk_bytes"]),  # type: ignore[arg-type]
+                installed_cert_sha256=str(staged["cert_sha256"]),
+            )
+            adb_old_ver = SafeAdbClient("adb", policy=policy, runner=old_ver_runner)
+            bench_old_ver = run_benchmark_workflow(
+                adb_old_ver,
+                lab_paths=lab_paths,
+                policy=policy,
+                serial="PHYS_SETUP_01",
+                scenario_id="ca002-old-import",
+                scenario_category="normal_operation",
+                population_tier=10,
+                save_name="ca_lab_tier10",
+                save_file=save_file,
+                repo_root=REPO_ROOT,
+            )
+            self.assertFalse(bench_old_ver["ok"])
+            self.assertEqual(bench_old_ver["status"], "LOCAL_REQUIRED")
+            self.assertTrue(any("1.7.4998 rev312" in b for b in bench_old_ver["blockers"]))
+            self.assertEqual(sum(1 for c in old_ver_runner.calls if "push" in c or "start" in c), 0)
+
+
+class TestCa002R2NumericPolicyGuardsAndMutationOwnership(unittest.TestCase):
+    """CA-002-R2 Finding #2: Reject NaN/Inf/bool policy bypasses, check I/O errors vs absence, preserve pre-existing artifacts, and retain backups on failed restore."""
+
+    def test_safety_policy_thermal_snapshot_and_cli_reject_nan_infinity_booleans_and_invalid_types(self) -> None:
+        bad_floats: tuple[object, ...] = (float("nan"), float("inf"), float("-inf"), True, False, "34.0", None)
+        for bad_val in bad_floats:
+            with self.assertRaises(ValueError, msg=f"max_start_temp_c accepted {bad_val!r}"):
+                SafetyPolicy(max_start_temp_c=bad_val)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError, msg=f"max_run_temp_c accepted {bad_val!r}"):
+                SafetyPolicy(max_run_temp_c=bad_val)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError, msg=f"command_timeout_s accepted {bad_val!r}"):
+                SafetyPolicy(command_timeout_s=bad_val)  # type: ignore[arg-type]
+
+        for non_bool in (1, 0, "true", None):
+            with self.assertRaises(ValueError):
+                SafetyPolicy(authorize_device_writes=non_bool)  # type: ignore[arg-type]
+
+        for bad_int in (True, False, 2.5, "3", -1, 4):
+            with self.assertRaises(ValueError, msg=f"severe_thermal_status accepted {bad_int!r}"):
+                SafetyPolicy(severe_thermal_status=bad_int)  # type: ignore[arg-type]
+
+        policy = SafetyPolicy()
+        for nonfinite_temp in (float("nan"), float("inf"), float("-inf"), True):
+            snap = ThermalSnapshot(0, nonfinite_temp, True, None)  # type: ignore[arg-type]
+            self.assertFalse(snap.monitoring_valid()[0])
+            self.assertTrue(snap.is_unsafe(policy)[0])
+            self.assertTrue(snap.exceeds_start_envelope(policy)[0])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            lab_home = str(Path(tmp) / "nan_cli_lab")
+            for bad_cli in (
+                ["--lab-home", lab_home, "benchmark", "--dry-run", "--max-run-temp", "nan"],
+                ["--lab-home", lab_home, "benchmark", "--dry-run", "--max-start-temp", "inf"],
+                ["--lab-home", lab_home, "benchmark", "--dry-run", "--warmup=-inf"],
+                ["--lab-home", lab_home, "benchmark", "--dry-run", "--duration", "NaN"],
+            ):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(cli_main(bad_cli), 2)
+
+    def test_owned_mutation_scope_preserves_preexisting_lab_artifacts_distinguishes_io_errors_and_retains_backup_on_failed_restore(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            backups_dir = base / "backups"
+            scratch = base / "scratch"
+            scratch.mkdir()
+            policy = SafetyPolicy(authorize_device_writes=True)
+            remote_base = f"/storage/emulated/0/Android/data/{DEFAULT_TEST_PACKAGE}/files"
+
+            # 1. `ensure_stopped` fails closed if `am force-stop` returns non-zero
+            stop_fail_adb = SafeAdbClient(
+                "adb",
+                policy=policy,
+                runner=FakeCommandRunner({"am force-stop": CommandResult([], 1, "", "device offline", 0.01)}),
+            )
+            scope_stop_fail = OwnedDeviceMutationScope(
+                stop_fail_adb, serial="SER1", package_id=DEFAULT_TEST_PACKAGE, backups_dir=backups_dir
+            )
+            with self.assertRaises(RuntimeError):
+                scope_stop_fail.ensure_stopped(timeout_s=0.5, sleep_fn=lambda _s: None)
+
+            # 2. `probe_remote_path_state` raises on ADB I/O failure (exit 255) instead of assuming absence!
+            io_fail_runner = FakeCommandRunner(
+                {"CA_STATE:FILE": CommandResult([], 255, "", "adb: device transport lost", 0.01)}
+            )
+            io_fail_adb = SafeAdbClient("adb", policy=policy, runner=io_fail_runner)
+            scope_io_fail = OwnedDeviceMutationScope(
+                io_fail_adb, serial="SER1", package_id=DEFAULT_TEST_PACKAGE, backups_dir=backups_dir
+            )
+            with self.assertRaises(RuntimeError):
+                scope_io_fail.stage_text_file(
+                    "game/mobile.txt", "frameRate=60\n", scratch_dir=scratch, local_name="mobile.txt"
+                )
+            self.assertEqual(sum(1 for c in io_fail_runner.calls if "push" in c or "rm" in c), 0)
+
+            # 3. Pre-existing files are backed up and restored byte-for-byte; save collisions are refused; untouched files survive!
+            pre_fs = _default_imported_remote_fs()
+            prior_save_key = f"{remote_base}/{RIMWORLD_DATA_REL}/Saves/ca_lab_prior_fixture.rws"
+            untouched_save_key = f"{remote_base}/{RIMWORLD_DATA_REL}/Saves/ca_lab_untouched_user.rws"
+            prior_mc_key = f"{remote_base}/{RIMWORLD_DATA_REL}/Config/ModsConfig.xml"
+            prior_mobile_key = f"{remote_base}/game/mobile.txt"
+            prior_mod_dll_key = f"{remote_base}/game/Mods/ColonyAutonomy.SmokeTest/1.7/Assemblies/ColonyAutonomy.SmokeTest.dll"
+
+            pre_fs[prior_save_key] = b"<savegame>PRIOR_FIXTURE</savegame>"
+            pre_fs[untouched_save_key] = b"<savegame>UNTOUCHED</savegame>"
+            pre_fs[prior_mc_key] = b"<ModsConfigData><version>PRIOR_USER_MC</version></ModsConfigData>"
+            pre_fs[prior_mobile_key] = b"frameRate=120\nschedule=1\n"
+            pre_fs[prior_mod_dll_key] = b"MZ-prior-mod-dll"
+
+            fs_runner = FakeCommandRunner(remote_fs=pre_fs)
+            adb = SafeAdbClient("adb", policy=policy, runner=fs_runner)
+            scope = OwnedDeviceMutationScope(
+                adb, serial="SER1", package_id=DEFAULT_TEST_PACKAGE, backups_dir=backups_dir
+            )
+
+            # Save collision with `allow_backup_overwrite=False` MUST refuse without modifying or deleting `prior_save_key`!
+            new_save = scratch / "new.rws"
+            new_save.write_text(VALID_MINIMAL_RWS_XML, encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                scope.stage_local_file(
+                    f"{RIMWORLD_DATA_REL}/Saves/ca_lab_prior_fixture.rws",
+                    new_save,
+                    allow_backup_overwrite=False,
+                )
+            self.assertEqual(fs_runner.remote_fs[prior_save_key], b"<savegame>PRIOR_FIXTURE</savegame>")
+
+            # Overwrite `ModsConfig.xml` and `mobile.txt`, quarantine `ColonyAutonomy.SmokeTest.dll`, and stage a brand-new save
+            scope.stage_text_file(
+                f"{RIMWORLD_DATA_REL}/Config/ModsConfig.xml",
+                "<ModsConfigData><version>TEMP_RUN</version></ModsConfigData>",
+                scratch_dir=scratch,
+                local_name="ModsConfig.xml",
+            )
+            scope.stage_text_file("game/mobile.txt", "frameRate=60\n", scratch_dir=scratch, local_name="mobile.txt")
+            scope.temporarily_absent_file(
+                "game/Mods/ColonyAutonomy.SmokeTest/1.7/Assemblies/ColonyAutonomy.SmokeTest.dll"
+            )
+            scope.stage_local_file(
+                f"{RIMWORLD_DATA_REL}/Saves/ca_lab_created_this_run.rws",
+                new_save,
+                allow_backup_overwrite=False,
+            )
+
+            self.assertNotIn(prior_mod_dll_key, fs_runner.remote_fs)
+            self.assertIn(f"{remote_base}/{RIMWORLD_DATA_REL}/Saves/ca_lab_created_this_run.rws", fs_runner.remote_fs)
+
+            td = scope.teardown()
+            self.assertTrue(td["ok"], msg=f"Unexpected teardown errors: {td['errors']}")
+            self.assertEqual(fs_runner.remote_fs[prior_save_key], b"<savegame>PRIOR_FIXTURE</savegame>")
+            self.assertEqual(fs_runner.remote_fs[untouched_save_key], b"<savegame>UNTOUCHED</savegame>")
+            self.assertEqual(
+                fs_runner.remote_fs[prior_mc_key],
+                b"<ModsConfigData><version>PRIOR_USER_MC</version></ModsConfigData>",
+            )
+            self.assertEqual(fs_runner.remote_fs[prior_mobile_key], b"frameRate=120\nschedule=1\n")
+            self.assertEqual(fs_runner.remote_fs[prior_mod_dll_key], b"MZ-prior-mod-dll")
+            self.assertNotIn(
+                f"{remote_base}/{RIMWORLD_DATA_REL}/Saves/ca_lab_created_this_run.rws",
+                fs_runner.remote_fs,
+            )
+
+            # 4. Failed restore MUST retain local `.bak` file on disk and report `retained_backups`!
+            fail_restore_state = {"fail_push": False}
+
+            def _fail_restore_handler(cmd: list[str]) -> CommandResult | None:
+                if fail_restore_state["fail_push"] and "push" in cmd:
+                    return CommandResult(cmd, 1, "", "simulated USB disconnect during restore", 0.01)
+                return None
+
+            backups_dir_2 = base / "backups_retained"
+            fr_runner = FakeCommandRunner(remote_fs=pre_fs, handler=_fail_restore_handler)
+            fr_adb = SafeAdbClient("adb", policy=policy, runner=fr_runner)
+            fr_scope = OwnedDeviceMutationScope(
+                fr_adb, serial="SER1", package_id=DEFAULT_TEST_PACKAGE, backups_dir=backups_dir_2
+            )
+            fr_scope.stage_text_file("game/mobile.txt", "frameRate=30\n", scratch_dir=scratch, local_name="m2.txt")
+            fail_restore_state["fail_push"] = True
+            td_failed = fr_scope.teardown()
+            self.assertFalse(td_failed["ok"])
+            self.assertEqual(len(fr_scope.retained_backups), 1)
+            retained_path = Path(fr_scope.retained_backups[0])
+            self.assertTrue(retained_path.is_file())
+            self.assertEqual(retained_path.read_bytes(), b"frameRate=120\nschedule=1\n")
+
+
+class TestCa002R2FreshLogAnchorExitInfoAndSmokeSaveIdentity(unittest.TestCase):
+    """CA-002-R2 Finding #3: Remote shell date quoting contract, mandatory logcat -T anchor, stale same-PID exit-info rejection, and map/timeline save identity."""
+
+    def test_remote_shell_date_quoting_contract_and_mandatory_logcat_timestamp_anchor(self) -> None:
+        fake = FakeCommandRunner()
+        adb = SafeAdbClient("adb", runner=fake)
+        ts = adb.read_device_logcat_time("SER1")
+        self.assertEqual(ts, "2026-12-24 12:00:00.000")
+
+        # Verify exact remote `/system/bin/sh -c` tokenization contract
+        date_call = next(c for c in fake.calls if "date" in " ".join(c))
+        sh_idx = date_call.index("shell")
+        remote_command_string = " ".join(date_call[sh_idx + 1 :])
+        remote_tokens = shlex.split(remote_command_string)
+        self.assertEqual(remote_tokens, ["date", "+%Y-%m-%d %H:%M:%S.000"])
+
+        # `read_logcat_for_pid` rejects missing or malformed timestamp anchor (never falls back to unscoped PID logs)
+        for bad_ts in ("", "   ", "not-a-timestamp", "2026-12-24"):
+            with self.assertRaises(ValueError):
+                adb.read_logcat_for_pid("SER1", pid=4200, since_timestamp=bad_ts)
+
+        # Failed `adb shell date` aborts benchmark before any unscoped logcat read
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            lab_paths = LabPaths(lab_home=base / "lab")
+            staged = _stage_verified_lab_apk_and_sdk_tools(lab_paths)
+            save_file = base / "ca_lab_tier10.rws"
+            save_file.write_text(VALID_MINIMAL_RWS_XML, encoding="utf-8")
+            policy = SafetyPolicy(authorize_device_writes=True)
+            props = {
+                **_physical_device_adb_responses("PHYS_NODATE_01"),
+                "dumpsys thermalservice": CommandResult([], 0, "Current Status: 0\n", "", 0.01),
+                "dumpsys battery": CommandResult([], 0, "  USB powered: true\n  temperature: 300\n", "", 0.01),
+            }
+
+            def _bad_date_handler(cmd: list[str]) -> CommandResult | None:
+                if "shell" in cmd and any("date" in tok for tok in cmd):
+                    return CommandResult(cmd, 1, "", "date failed", 0.01)
+                return None
+
+            bad_date_runner = FakeCommandRunner(
+                props,
+                handler=_bad_date_handler,
+                installed_apk_bytes=bytes(staged["apk_bytes"]),  # type: ignore[arg-type]
+                installed_cert_sha256=str(staged["cert_sha256"]),
+            )
+            res = run_benchmark_workflow(
+                SafeAdbClient("adb", policy=policy, runner=bad_date_runner),
+                lab_paths=lab_paths,
+                policy=policy,
+                serial="PHYS_NODATE_01",
+                scenario_id="ca002-nodate",
+                scenario_category="normal_operation",
+                population_tier=10,
+                save_name="ca_lab_tier10",
+                save_file=save_file,
+                repeats=1,
+                poll_interval_s=0.05,
+                repo_root=REPO_ROOT,
+                sleep_fn=lambda _s: None,
+            )
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["status"], "BLOCKED")
+            self.assertTrue(any("timestamp anchor" in b for b in res["blockers"]))
+            self.assertEqual(sum(1 for c in bad_date_runner.calls if "logcat" in " ".join(c)), 0)
+
+    def test_exit_info_rejects_stale_same_pid_and_unexpected_exit_reasons(self) -> None:
+        # Same PID 6200, but timestamp predates current run's `since_timestamp` -> MUST fail closed (`verified=False`)
+        stale_same_pid_dump = (
+            f"  ApplicationExitInfo #0:\n"
+            f"    timestamp=2026-12-23 11:59:59.000 pid=6200 realUid=10311\n"
+            f"    process={DEFAULT_TEST_PACKAGE} reason=10 (USER REQUESTED) status=0\n"
+        )
+        stale_res = parse_exit_info(
+            stale_same_pid_dump,
+            DEFAULT_TEST_PACKAGE,
+            target_pid=6200,
+            since_timestamp="2026-12-24 12:00:00.000",
+        )
+        self.assertFalse(stale_res.verified)
+        self.assertIsNone(stale_res.crash_count)
+        self.assertIn("stale same-PID", stale_res.reason or "")
+
+        # Current-run PID and timestamp, but unexpected non-clean reasons (`UNKNOWN`, `OTHER`, `DEPENDENCY DIED`)
+        for code_and_name, expected_token in (
+            ("0 (UNKNOWN)", "UNKNOWN"),
+            ("13 (OTHER)", "OTHER"),
+            ("12 (DEPENDENCY DIED)", "DEPENDENCY_DIED"),
+        ):
+            unexpected_dump = (
+                f"  ApplicationExitInfo #0:\n"
+                f"    timestamp=2026-12-24 12:04:00.000 pid=6200 realUid=10311\n"
+                f"    process={DEFAULT_TEST_PACKAGE} reason={code_and_name} status=0\n"
+            )
+            ures = parse_exit_info(
+                unexpected_dump,
+                DEFAULT_TEST_PACKAGE,
+                target_pid=6200,
+                since_timestamp="2026-12-24 12:00:00.000",
+            )
+            self.assertFalse(ures.verified)
+            self.assertIn(expected_token, ures.unexpected_reasons)
+
+    def test_smoke_rejects_wrong_save_with_same_map_size_and_verifies_dynamic_modsconfig_version(self) -> None:
+        mc_xml = build_isolated_mods_config_xml(rimworld_version="1.7.5028 rev893", with_smoke_mod=True)
+        self.assertIn("<version>1.7.5028 rev893</version>", mc_xml)
+        self.assertNotIn("1.7.4998", mc_xml)
+        parsed = parse_mods_config_xml(mc_xml)
+        self.assertTrue(parsed["valid"])
+        self.assertEqual(parsed["version"], "1.7.5028 rev893")
+        self.assertEqual(parsed["non_core_mods"], ["thisisnotflag.colonyautonomy.smoketest"])
+
+        # End-to-end smoke test where reload loads a DIFFERENT 250x250 colony (mismatched date & ticks) -> BLOCKED!
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            lab_paths = LabPaths(lab_home=base / "lab")
+            staged = _stage_verified_lab_apk_and_sdk_tools(lab_paths)
+            seed_save = base / "ca_lab_smoke_seed.rws"
+            seed_save.write_text(VALID_MINIMAL_RWS_XML, encoding="utf-8")
+
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.bind(("127.0.0.1", 0))
+            port = srv.getsockname()[1]
+            srv.listen(16)
+            srv.settimeout(0.2)
+
+            run_pid = 7205
+            sim = {
+                "launched": False,
+                "token": "",
+                "program": "Entry",
+                "load_count": 0,
+                "log_lines": [],
+                "stop": False,
+            }
+            runner_ref: list[FakeCommandRunner] = []
+
+            def _wrong_reload_agent() -> None:
+                while not sim["stop"]:
+                    try:
+                        conn, _ = srv.accept()
+                    except TimeoutError:
+                        continue
+                    except OSError:
+                        break
+                    with conn:
+                        raw = conn.recv(4096).decode("utf-8", errors="replace").strip()
+                        if not raw or not sim["launched"]:
+                            continue
+                        req = json.loads(raw)
+                        if req.get("token") != sim["token"]:
+                            resp: dict[str, object] = {"ok": False, "error": "unauthorized"}
+                        elif req["cmd"] == "ping":
+                            resp = {"ok": True, "program": sim["program"], "loading": False, "frame": 80}
+                        elif req["cmd"] == "state":
+                            is_second_load = int(sim["load_count"]) >= 2  # type: ignore[arg-type]
+                            resp = {
+                                "ok": True,
+                                "program": sim["program"],
+                                # Same 250x250 map dimensions, DIFFERENT colony date and ticks!
+                                "ticks": 999999 if is_second_load else 142500,
+                                "map": (
+                                    {
+                                        "index": 0,
+                                        "sizeX": 250,
+                                        "sizeZ": 250,
+                                        "label": "Temperate Forest",
+                                        "date": "12th of Decembary, 5504" if is_second_load else "6th of Aprimay, 5500",
+                                    }
+                                    if sim["program"] == "Playing"
+                                    else None
+                                ),
+                            }
+                        elif req["cmd"] == "speed":
+                            resp = {"ok": True, "speed": "Paused"}
+                        elif req["cmd"] == "save":
+                            sname = req["args"]["name"]
+                            if runner_ref:
+                                sk = (
+                                    f"/storage/emulated/0/Android/data/{DEFAULT_TEST_PACKAGE}/files/"
+                                    f"{RIMWORLD_DATA_REL}/Saves/{sname}.rws"
+                                )
+                                runner_ref[0].remote_fs[sk] = VALID_MINIMAL_RWS_XML.encode("utf-8")
+                            resp = {"ok": True, "saved": sname}
+                        else:
+                            resp = {"ok": False}
+                        conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+
+            th = threading.Thread(target=_wrong_reload_agent, daemon=True)
+            th.start()
+            fwds: list[str] = []
+            base_props = _physical_device_adb_responses("PHYS_SMK_BAD_01")
+
+            def _handler(cmd: list[str]) -> CommandResult | None:
+                joined = " ".join(cmd)
+                log_lines = sim["log_lines"]
+                assert isinstance(log_lines, list)
+                if "dumpsys thermalservice" in joined:
+                    return CommandResult(cmd, 0, "Current Status: 0\n", "", 0.01)
+                if "dumpsys battery" in joined:
+                    return CommandResult(cmd, 0, "  USB powered: true\n  temperature: 305\n", "", 0.01)
+                if "forward --list" in joined:
+                    return CommandResult(cmd, 0, "\n".join(fwds) + ("\n" if fwds else ""), "", 0.01)
+                if "forward --no-rebind" in joined:
+                    fwds.append(f"PHYS_SMK_BAD_01 {cmd[-2]} {cmd[-1]}")
+                    return CommandResult(cmd, 0, "", "", 0.01)
+                if "forward --remove" in joined:
+                    fwds.clear()
+                    return CommandResult(cmd, 0, "", "", 0.01)
+                if len(cmd) >= 6 and cmd[3] == "push":
+                    src, dst = Path(cmd[4]), cmd[5]
+                    if dst.endswith("/game/agent.txt"):
+                        sim["token"] = src.read_text(encoding="utf-8").strip().split()[1]
+                    elif dst.endswith("/game/perfcmd.txt"):
+                        txt = src.read_text(encoding="utf-8")
+                        if "load=" in txt:
+                            sim["load_count"] = int(sim["load_count"]) + 1  # type: ignore[arg-type]
+                            sim["program"] = "Playing"
+                        elif "menu=1" in txt:
+                            sim["program"] = "Entry"
+                    return None
+                if "am start -n" in joined:
+                    sim["launched"] = True
+                    sim["program"] = "Entry"
+                    log_lines.append(
+                        f"12-24 12:00:10.000  {run_pid}  7120 I port17  : [mobile] main menu 10.0 s after the runtime started"
+                    )
+                    return CommandResult(cmd, 0, "Starting: Intent\n", "", 0.01)
+                if "am force-stop" in joined:
+                    sim["launched"] = False
+                    return CommandResult(cmd, 0, "", "", 0.01)
+                if "shell pidof" in joined:
+                    return CommandResult(cmd, 0, f"{run_pid}\n" if sim["launched"] else "", "", 0.01)
+                if f"--pid={run_pid}" in joined and "logcat" in joined:
+                    return CommandResult(cmd, 0, "\n".join(log_lines) + "\n", "", 0.01)
+                if "dumpsys activity exit-info" in joined:
+                    return CommandResult(
+                        cmd,
+                        0,
+                        f"  ApplicationExitInfo #0:\n"
+                        f"    timestamp=2026-12-24 12:01:00.000 pid={run_pid}\n"
+                        f"    process={DEFAULT_TEST_PACKAGE} reason=10 (USER REQUESTED) status=0\n",
+                        "",
+                        0.01,
+                    )
+                return None
+
+            try:
+                policy = SafetyPolicy(authorize_device_writes=True)
+                fr = FakeCommandRunner(
+                    responses=base_props,
+                    handler=_handler,
+                    installed_apk_bytes=bytes(staged["apk_bytes"]),  # type: ignore[arg-type]
+                    installed_cert_sha256=str(staged["cert_sha256"]),
+                )
+                runner_ref.append(fr)
+                bad_smoke = run_smoke_workflow(
+                    SafeAdbClient("adb", policy=policy, runner=fr, owned_forwards_file=lab_paths.owned_forwards_file),
+                    lab_paths=lab_paths,
+                    policy=policy,
+                    serial="PHYS_SMK_BAD_01",
+                    with_smoke_mod=False,
+                    seed_save_file=seed_save,
+                    local_port=port,
+                    poll_interval_s=0.05,
+                    repo_root=REPO_ROOT,
+                    sleep_fn=lambda _s: None,
+                )
+            finally:
+                sim["stop"] = True
+                th.join(timeout=2.0)
+                srv.close()
+
+            self.assertFalse(bad_smoke["ok"])
+            self.assertEqual(bad_smoke["status"], "BLOCKED")
+            self.assertFalse(bad_smoke["save_roundtrip_verified"])
+            self.assertEqual(bad_smoke["substeps"]["save_load_roundtrip"]["status"], "BLOCKED")
+
+
+class TestCa002R2BenchmarkWorkloadContinuityAndStrictRedaction(unittest.TestCase):
+    """CA-002-R2 Finding #4: Colonist-count & graphics binding, gap/duplicate continuity detection, and zero unbacked metadata fallbacks."""
+
+    def test_benchmark_rejects_wrong_colonist_count_missing_graphics_and_gapped_or_duplicate_intervals(self) -> None:
+        # 1. Unit check on `aggregate_steady_state_samples` with duplicate timestamps and missing 5s intervals
+        dup_log = _render_stock_benchmark_log(4200, elapsed_points=(35.0, 35.0, 35.0))
+        agg_dup = aggregate_steady_state_samples(
+            parse_perf_log_lines(dup_log, expected_pid=4200), warmup_seconds=30.0, measurement_seconds=15.0
+        )
+        self.assertFalse(agg_dup["continuity_valid"])
+        self.assertEqual(agg_dup["duplicate_sample_count"], 2)
+        self.assertEqual(agg_dup["observed_duration_s"], 5.0)
+
+        gap_log = _render_stock_benchmark_log(4200, elapsed_points=(35.0, 40.0, 60.0))
+        agg_gap = aggregate_steady_state_samples(
+            parse_perf_log_lines(gap_log, expected_pid=4200), warmup_seconds=30.0, measurement_seconds=30.0
+        )
+        self.assertFalse(agg_gap["continuity_valid"])
+        self.assertEqual(agg_gap["gap_count"], 1)
+        # 3 distinct 5s samples cover only 15.0s of actual measured time, NOT (60 - 35) + 5 = 30.0s!
+        self.assertEqual(agg_gap["observed_duration_s"], 15.0)
+
+        # 2. End-to-end `run_benchmark_workflow` rejects mismatched colonist count, missing graphics logs, and gapped intervals
+        for case_name, colonists, include_gfx, points in (
+            ("wrong_colonist_count", 3, True, (15.0, 35.0, 40.0, 45.0)),
+            ("missing_runtime_graphics", 10, False, (15.0, 35.0, 40.0, 45.0)),
+            ("gapped_steady_state_window", 10, True, (15.0, 35.0, 55.0)),
+        ):
+            with self.subTest(case=case_name):
+                with tempfile.TemporaryDirectory() as tmp:
+                    base = Path(tmp)
+                    lab_paths = LabPaths(lab_home=base / "lab")
+                    staged = _stage_verified_lab_apk_and_sdk_tools(lab_paths)
+                    save_file = base / "ca_lab_t10.rws"
+                    save_file.write_text(VALID_MINIMAL_RWS_XML, encoding="utf-8")
+                    base_props = _physical_device_adb_responses("PHYS_BMK_CHK_01")
+                    st = {"running": False, "pid": 5301, "save": "ca_lab_t10"}
+
+                    def _case_handler(cmd: list[str]) -> CommandResult | None:
+                        joined = " ".join(cmd)
+                        if "dumpsys thermalservice" in joined:
+                            return CommandResult(cmd, 0, "Current Status: 0\n", "", 0.01)
+                        if "dumpsys battery" in joined:
+                            return CommandResult(cmd, 0, "  USB powered: true\n  temperature: 315\n", "", 0.01)
+                        if len(cmd) >= 6 and cmd[3] == "push" and cmd[5].endswith("/game/perftest.txt"):
+                            for ln in Path(cmd[4]).read_text(encoding="utf-8").splitlines():
+                                if ln.startswith("load "):
+                                    st["save"] = ln.split(" ", 1)[1].strip()
+                            return None
+                        if "am start -n" in joined:
+                            st["running"] = True
+                            return CommandResult(cmd, 0, "Starting: Intent\n", "", 0.01)
+                        if "am force-stop" in joined:
+                            st["running"] = False
+                            return CommandResult(cmd, 0, "", "", 0.01)
+                        if "shell pidof" in joined:
+                            return CommandResult(cmd, 0, f"{st['pid']}\n" if st["running"] else "", "", 0.01)
+                        if "dumpsys meminfo" in joined:
+                            return CommandResult(
+                                cmd,
+                                0,
+                                f"** MEMINFO in pid {st['pid']} [{DEFAULT_TEST_PACKAGE}] **\n"
+                                "  Native Heap   400000\n  Graphics   200000\nTOTAL PSS:   1800000   TOTAL RSS:   2100000\n",
+                                "",
+                                0.01,
+                            )
+                        if "dumpsys gfxinfo" in joined:
+                            return CommandResult(cmd, 0, "---PROFILEDATA---\n---PROFILEDATA---\n", "", 0.01)
+                        if "logcat" in joined and f"--pid={st['pid']}" in joined:
+                            return CommandResult(
+                                cmd,
+                                0,
+                                _render_stock_benchmark_log(
+                                    int(st["pid"]),  # type: ignore[arg-type]
+                                    save_name=str(st["save"]),
+                                    colonists=colonists,
+                                    all_pawns=max(colonists, 10),
+                                    include_graphics_logs=include_gfx,
+                                    elapsed_points=points,
+                                ),
+                                "",
+                                0.01,
+                            )
+                        if "dumpsys activity exit-info" in joined:
+                            return CommandResult(
+                                cmd,
+                                0,
+                                f"  ApplicationExitInfo #0:\n"
+                                f"    timestamp=2026-12-24 12:05:00.000 pid={st['pid']}\n"
+                                f"    process={DEFAULT_TEST_PACKAGE} reason=10 (USER REQUESTED) status=0\n",
+                                "",
+                                0.01,
+                            )
+                        return None
+
+                    policy = SafetyPolicy(authorize_device_writes=True)
+                    fr = FakeCommandRunner(
+                        responses=base_props,
+                        handler=_case_handler,
+                        installed_apk_bytes=bytes(staged["apk_bytes"]),  # type: ignore[arg-type]
+                        installed_cert_sha256=str(staged["cert_sha256"]),
+                    )
+                    res = run_benchmark_workflow(
+                        SafeAdbClient("adb", policy=policy, runner=fr),
+                        lab_paths=lab_paths,
+                        policy=policy,
+                        serial="PHYS_BMK_CHK_01",
+                        scenario_id=f"ca002-{case_name}",
+                        scenario_category="normal_operation",
+                        population_tier=10,
+                        save_name="ca_lab_t10",
+                        save_file=save_file,
+                        repeats=1,
+                        warmup_seconds=30.0,
+                        measurement_seconds=15.0,
+                        poll_interval_s=0.05,
+                        repo_root=REPO_ROOT,
+                        sleep_fn=lambda _s: None,
+                    )
+                    self.assertFalse(res["ok"], msg=f"Case {case_name} should have been rejected!")
+                    self.assertEqual(res["status"], "BLOCKED")
+
+    def test_redactor_rejects_incomplete_repeat_suite_mismatched_pss_pid_and_unbacked_caller_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            lab_paths = LabPaths(lab_home=base / "lab")
+            staged = _stage_verified_lab_apk_and_sdk_tools(lab_paths)
+            save_file = base / "ca_lab_t10.rws"
+            save_file.write_text(VALID_MINIMAL_RWS_XML, encoding="utf-8")
+            base_props = _physical_device_adb_responses("PHYS_REDACT_01")
+            st = {"running": False, "idx": 0, "pid": 0, "save": "ca_lab_t10"}
+
+            def _ok_suite_handler(cmd: list[str]) -> CommandResult | None:
+                joined = " ".join(cmd)
+                if "dumpsys thermalservice" in joined:
+                    return CommandResult(cmd, 0, "Current Status: 0\n", "", 0.01)
+                if "dumpsys battery" in joined:
+                    return CommandResult(cmd, 0, "  USB powered: true\n  temperature: 315\n", "", 0.01)
+                if len(cmd) >= 6 and cmd[3] == "push" and cmd[5].endswith("/game/perftest.txt"):
+                    for ln in Path(cmd[4]).read_text(encoding="utf-8").splitlines():
+                        if ln.startswith("load "):
+                            st["save"] = ln.split(" ", 1)[1].strip()
+                    return None
+                if "am start -n" in joined:
+                    st["idx"] = int(st["idx"]) + 1  # type: ignore[arg-type]
+                    st["pid"] = 6100 + int(st["idx"])  # type: ignore[arg-type]
+                    st["running"] = True
+                    return CommandResult(cmd, 0, "Starting: Intent\n", "", 0.01)
+                if "am force-stop" in joined:
+                    st["running"] = False
+                    return CommandResult(cmd, 0, "", "", 0.01)
+                if "shell pidof" in joined:
+                    return CommandResult(cmd, 0, f"{st['pid']}\n" if st["running"] else "", "", 0.01)
+                if "dumpsys meminfo" in joined:
+                    return CommandResult(
+                        cmd,
+                        0,
+                        f"** MEMINFO in pid {st['pid']} [{DEFAULT_TEST_PACKAGE}] **\n"
+                        "  Native Heap   512000\n  Graphics   262144\nTOTAL PSS:   2048000   TOTAL RSS:   2560000\n",
+                        "",
+                        0.01,
+                    )
+                if "dumpsys gfxinfo" in joined:
+                    return CommandResult(cmd, 0, "---PROFILEDATA---\n---PROFILEDATA---\n", "", 0.01)
+                if "logcat" in joined and f"--pid={st['pid']}" in joined:
+                    return CommandResult(
+                        cmd,
+                        0,
+                        _render_stock_benchmark_log(int(st["pid"]), save_name=str(st["save"]), colonists=10),  # type: ignore[arg-type]
+                        "",
+                        0.01,
+                    )
+                if "dumpsys activity exit-info" in joined:
+                    return CommandResult(
+                        cmd,
+                        0,
+                        f"  ApplicationExitInfo #0:\n"
+                        f"    timestamp=2026-12-24 12:05:00.000 pid={st['pid']}\n"
+                        f"    process={DEFAULT_TEST_PACKAGE} reason=10 (USER REQUESTED) status=0\n",
+                        "",
+                        0.01,
+                    )
+                return None
+
+            policy = SafetyPolicy(authorize_device_writes=True)
+            fr = FakeCommandRunner(
+                responses=base_props,
+                handler=_ok_suite_handler,
+                installed_apk_bytes=bytes(staged["apk_bytes"]),  # type: ignore[arg-type]
+                installed_cert_sha256=str(staged["cert_sha256"]),
+            )
+            suite = run_benchmark_workflow(
+                SafeAdbClient("adb", policy=policy, runner=fr),
+                lab_paths=lab_paths,
+                policy=policy,
+                serial="PHYS_REDACT_01",
+                scenario_id="ca002-redact-strict",
+                scenario_category="normal_operation",
+                population_tier=10,
+                save_name="ca_lab_t10",
+                save_file=save_file,
+                repeats=3,
+                warmup_seconds=30.0,
+                measurement_seconds=15.0,
+                poll_interval_s=0.05,
+                repo_root=REPO_ROOT,
+                sleep_fn=lambda _s: None,
+            )
+            self.assertTrue(suite["ok"], msg=f"Suite failed: {suite['blockers']}")
+            suite_dir = lab_paths.private_runs_dir / suite["run_id"]
+            r1_dir = suite_dir / "repeat_01"
+
+            # 1. Minimal `meta.json` with ONLY `report_id` succeeds because all fields come from captured evidence!
+            min_meta = base / "min_meta.json"
+            min_meta.write_text(json.dumps({"report_id": "ca002-evidence-only-ok"}), encoding="utf-8")
+            ok_exp = redact_private_bundle_to_public_report(
+                private_bundle_dir=r1_dir,
+                metadata_file=min_meta,
+                output_path=base / "pub" / "evidence_only.json",
+                repo_root=REPO_ROOT,
+            )
+            self.assertTrue(ok_exp["ok"], msg=f"Minimal-meta export failed: {ok_exp.get('errors')}")
+
+            # 2. Every unbacked or conflicting caller metadata override MUST be rejected!
+            for bad_field, bad_value in (
+                ("upstream_commit", "0" * 40),
+                ("ca_commit", "f" * 40),
+                ("rimworld_version", "1.7.4998"),
+                ("active_mods", ["some.unauthorized.mod"]),
+                ("animal_count", 99),
+                ("save_roundtrip_verified", True),
+                ("artifact_sha256", "sha256:" + ("9" * 64)),
+            ):
+                bad_meta = base / f"bad_{bad_field}.json"
+                bad_meta.write_text(
+                    json.dumps({"report_id": f"ca002-bad-{bad_field}", bad_field: bad_value}),
+                    encoding="utf-8",
+                )
+                bad_exp = redact_private_bundle_to_public_report(
+                    private_bundle_dir=r1_dir,
+                    metadata_file=bad_meta,
+                    output_path=base / "pub" / f"bad_{bad_field}.json",
+                    repo_root=REPO_ROOT,
+                )
+                self.assertFalse(bad_exp["ok"], msg=f"Caller override {bad_field}={bad_value!r} should be rejected!")
+
+            # 3. Incomplete multi-repeat parent `run_summary.json` (`repeats_completed=1` of `3`) -> rejected!
+            summary_path = suite_dir / "run_summary.json"
+            orig_summary = summary_path.read_text(encoding="utf-8")
+            incomplete_summary = json.loads(orig_summary)
+            incomplete_summary["ok"] = False
+            incomplete_summary["repeats_completed"] = 1
+            summary_path.write_text(json.dumps(incomplete_summary), encoding="utf-8")
+            inc_exp = redact_private_bundle_to_public_report(
+                private_bundle_dir=r1_dir,
+                metadata_file=min_meta,
+                output_path=base / "pub" / "incomplete.json",
+                repo_root=REPO_ROOT,
+            )
+            self.assertFalse(inc_exp["ok"])
+            self.assertTrue(any("multi-repeat suite" in e for e in inc_exp["errors"]))
+            summary_path.write_text(orig_summary, encoding="utf-8")
+
+            # 4. Mismatched `meminfo.captured_pid != run_pid` -> rejected!
+            ev_path = r1_dir / "captured_evidence.json"
+            ev_data = json.loads(ev_path.read_text(encoding="utf-8"))
+            ev_data["meminfo"]["captured_pid"] = 99999
+            ev_path.write_text(json.dumps(ev_data), encoding="utf-8")
+            pid_exp = redact_private_bundle_to_public_report(
+                private_bundle_dir=r1_dir,
+                metadata_file=min_meta,
+                output_path=base / "pub" / "wrong_pid.json",
+                repo_root=REPO_ROOT,
+            )
+            self.assertFalse(pid_exp["ok"])
+            self.assertTrue(any("Android PSS captured while PID" in e for e in pid_exp["errors"]))
+
+
+class TestCa002R2GameInputsHarmonyAndProvenanceAttestation(unittest.TestCase):
+    """CA-002-R2 Finding #5: Complete 18-file Port17 input validation, empty/revision Version.txt checks, Harmony 3.0.4 PE check, and owner provenance attestation."""
+
+    def test_verify_rimworld_installation_validates_all_upstream_inputs_empty_version_exact_revision_harmony_304_and_owner_attestation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            good_harmony = _write_valid_harmony_304_dll(base / "harmony_ok" / "0Harmony.dll")
+
+            # 1. Empty or whitespace-only `Version.txt` fails cleanly without IndexError
+            for idx, empty_content in enumerate(("", "\n   \n")):
+                rw_empty = _populate_valid_rimworld_5028_dir(base / f"rw_empty_{idx}", version_line=empty_content)
+                res_empty = verify_rimworld_installation(
+                    rw_empty, good_harmony, repo_root=REPO_ROOT, provenance_attested=True
+                )
+                self.assertFalse(res_empty["ok"])
+                self.assertTrue(any("Version.txt is empty" in e for e in res_empty["errors"]))
+
+            # 2. Missing `rev893` OR unknown newer build `1.7.5099 rev999` both fail closed (zero warning fallback)
+            for idx, bad_ver in enumerate(("1.7.5028\n", "1.7.5028 rev800\n", "1.7.5099 rev999\n")):
+                rw_ver = _populate_valid_rimworld_5028_dir(base / f"rw_badver_{idx}", version_line=bad_ver)
+                res_ver = verify_rimworld_installation(
+                    rw_ver, good_harmony, repo_root=REPO_ROOT, provenance_attested=True
+                )
+                self.assertFalse(res_ver["ok"], msg=f"Version {bad_ver!r} should have failed closed!")
+
+            # 3. Missing any upstream-required file (Assets.zip, runtimeconfig, Data/Core/About/About.xml, imgui.dll) fails closed
+            for idx, rel_to_remove in enumerate(
+                ("Assets.zip", "RimWorld.runtimeconfig.json", "imgui.dll", "Data/Core/About/About.xml")
+            ):
+                rw_miss = _populate_valid_rimworld_5028_dir(base / f"rw_miss_{idx}")
+                (rw_miss / rel_to_remove).unlink()
+                res_miss = verify_rimworld_installation(
+                    rw_miss, good_harmony, repo_root=REPO_ROOT, provenance_attested=True
+                )
+                self.assertFalse(res_miss["ok"], msg=f"Missing {rel_to_remove} should fail!")
+
+            # 4. Non-PE `0Harmony.dll` or wrong Harmony version (`2.3.3`) fails closed
+            fake_harmony = base / "bad_harmony" / "0Harmony.dll"
+            fake_harmony.parent.mkdir(parents=True, exist_ok=True)
+            fake_harmony.write_bytes(b"not-a-pe-assembly")
+            self.assertFalse(verify_harmony_assembly(fake_harmony)["verified"])
+
+            wrong_ver_harmony = _write_valid_harmony_304_dll(
+                base / "harmony_233" / "0Harmony.dll", version_text="2.3.3"
+            )
+            self.assertFalse(verify_harmony_assembly(wrong_ver_harmony)["verified"])
+
+            # 5. Technical inputs valid WITHOUT `provenance_attested=True` -> `technical_inputs_valid=True`, `ok=False`!
+            rw_valid = _populate_valid_rimworld_5028_dir(base / "rw_valid")
+            res_unattested = verify_rimworld_installation(
+                rw_valid, good_harmony, repo_root=REPO_ROOT, provenance_attested=False
+            )
+            self.assertTrue(res_unattested["technical_inputs_valid"])
+            self.assertFalse(res_unattested["lawful_provenance_attested"])
+            self.assertFalse(res_unattested["ok"])
+            self.assertTrue(any("attest-lawful-local-install" in e for e in res_unattested["errors"]))
+
+            # With explicit owner provenance attestation -> `ok=True`
+            res_attested = verify_rimworld_installation(
+                rw_valid, good_harmony, repo_root=REPO_ROOT, provenance_attested=True
+            )
+            self.assertTrue(res_attested["technical_inputs_valid"])
+            self.assertTrue(res_attested["lawful_provenance_attested"])
+            self.assertTrue(res_attested["ok"], msg=f"Unexpected errors: {res_attested['errors']}")
+            self.assertEqual(len(res_attested["input_digests"]), 19)  # 18 RimWorld files + 0Harmony.dll
 
 
 if __name__ == "__main__":
