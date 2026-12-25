@@ -8,35 +8,35 @@ using ColonyAutonomy.Simulation2D;
 namespace ColonyAutonomy.AndroidDemo;
 
 /// <summary>
-/// Lightweight hardware-accelerated 2D Canvas settlement renderer with pre-allocated Paint/RectF/Path
-/// instances (zero per-frame Paint/Rect allocations in OnDraw), pinch-to-zoom, drag pan, and tap hit-testing.
+/// Redesigned illustrated top-down miniature settlement renderer backed by <see cref="SettlementArtAtlas"/>:
+/// draws the pre-baked organic world map (terrain, riverbanks, worn footpaths, wildflower details) in ONE
+/// DrawBitmap call, renders differentiated architecture and directional human sprites with tool/carry
+/// animations, subtle day/dusk lantern glow, optional dev-only grid overlay, smooth camera focus animation,
+/// and contextual selection halo/path preview.
 /// </summary>
 public sealed class ColonyCanvasView : View, ScaleGestureDetector.IOnScaleGestureListener
 {
-    private const float BaseTileSizePx = 56.0f;
+    private const float BaseTileSizePx = 64.0f;
     private const float MinZoom = 0.52f;
-    private const float MaxZoom = 2.60f;
-
-    private static readonly Color[] RoleTunicColors =
-    [
-        Color.Rgb(46, 178, 165),   // Medic teal
-        Color.Rgb(235, 164, 52),   // Cook amber
-        Color.Rgb(68, 146, 232),   // Builder cobalt
-        Color.Rgb(84, 189, 98),    // Grower emerald
-        Color.Rgb(166, 118, 224),  // Defender violet
-        Color.Rgb(218, 128, 86),   // Gatherer ochre
-    ];
+    private const float MaxZoom = 2.65f;
 
     private readonly StandaloneColonySession _session;
+    private readonly SettlementArtAtlas _atlas;
     private readonly ScaleGestureDetector _scaleDetector;
 
-    // Camera transform in tile coordinates
-    private float _cameraCenterTileX = 15.0f;
-    private float _cameraCenterTileY = 11.5f;
-    private float _zoom = 1.05f;
+    // Camera state (supports smooth pan-to-focus when tapping Chronicle items!)
+    private float _cameraCenterTileX = 14.8f;
+    private float _cameraCenterTileY = 11.4f;
+    private float _cameraTargetTileX = 14.8f;
+    private float _cameraTargetTileY = 11.4f;
+    private bool _hasCameraFocusTarget;
+    private float _zoom = 1.15f;
     private bool _cameraInitialized;
 
-    // Touch gesture tracking
+    // Optional developer grid overlay (OFF by default per owner redesign spec!)
+    public bool ShowTileGridOverlay { get; set; }
+
+    // Touch gesture state
     private float _touchDownX;
     private float _touchDownY;
     private float _lastTouchX;
@@ -44,72 +44,59 @@ public sealed class ColonyCanvasView : View, ScaleGestureDetector.IOnScaleGestur
     private bool _isDragging;
     private bool _wasScaling;
 
-    // Pre-allocated Paint / RectF / Path objects and cached static terrain bitmap to avoid OnDraw JNI/heap churn
-    private const int CachedTilePx = 32;
-    private Bitmap? _terrainCacheBitmap;
-    private int _terrainCacheSeed = int.MinValue;
-    private int _terrainCacheW;
-    private int _terrainCacheH;
-    private readonly Rect _terrainSrcRect = new();
-    private readonly RectF _terrainDstRect = new();
-    private readonly Paint _bitmapPaint = new(PaintFlags.FilterBitmap);
-    private readonly Paint _fillPaint = new(PaintFlags.AntiAlias) { Color = Color.White };
+    // Pre-allocated Paint / Rect / Path scratch instances (zero per-frame heap churn!)
+    private readonly Paint _bitmapPaint = new(PaintFlags.FilterBitmap | PaintFlags.AntiAlias);
+    private readonly Paint _fillPaint = new(PaintFlags.AntiAlias);
     private readonly Paint _strokePaint = new(PaintFlags.AntiAlias);
-    private readonly Paint _blueprintPaint = new(PaintFlags.AntiAlias);
     private readonly Paint _pathLinePaint = new(PaintFlags.AntiAlias);
-    private readonly Paint _textPaint = new(PaintFlags.AntiAlias) { TextAlign = Paint.Align.Center };
+    private readonly Paint _labelPaint = new(PaintFlags.AntiAlias) { TextAlign = Paint.Align.Center };
     private readonly Paint _cuePaint = new(PaintFlags.AntiAlias) { TextAlign = Paint.Align.Center };
-    private readonly RectF _rect = new();
-    private readonly Path _trianglePath = new();
+    private readonly Rect _srcRect = new();
+    private readonly RectF _dstRect = new();
+    private readonly Rect _worldSrcRect = new();
+    private readonly RectF _worldDstRect = new();
 
-    private readonly Color _bgDeep = Color.Rgb(17, 26, 22);
-    private readonly Color _meadowA = Color.Rgb(47, 79, 55);
-    private readonly Color _meadowB = Color.Rgb(43, 73, 51);
-    private readonly Color _fertileA = Color.Rgb(76, 61, 44);
-    private readonly Color _fertileB = Color.Rgb(70, 56, 40);
-    private readonly Color _creekA = Color.Rgb(34, 96, 134);
-    private readonly Color _creekB = Color.Rgb(41, 112, 152);
-    private readonly Color _stoneRidge = Color.Rgb(68, 74, 78);
-    private readonly Color _timberGlade = Color.Rgb(36, 63, 45);
-    private readonly Color _gridLine = Color.Argb(28, 255, 255, 255);
-    private readonly Color _shadowColor = Color.Argb(95, 0, 0, 0);
-    private readonly Color _blueprintCyan = Color.Rgb(79, 212, 245);
+    private readonly Color _bgBackdrop = Color.Rgb(34, 44, 34);
+    private readonly Color _selectionGold = Color.Rgb(242, 206, 118);
+    private readonly Color _gridSubtle = Color.Argb(34, 240, 234, 212);
 
     public event Action<float, float>? WorldTileTapped;
 
     public ColonyCanvasView(Context context, StandaloneColonySession session) : base(context)
     {
         _session = session;
+        _atlas = new SettlementArtAtlas();
         _scaleDetector = new ScaleGestureDetector(context, this);
 
         _fillPaint.SetStyle(Paint.Style.Fill);
         _strokePaint.SetStyle(Paint.Style.Stroke);
-        _strokePaint.StrokeWidth = 2.0f;
-
-        _blueprintPaint.SetStyle(Paint.Style.Stroke);
-        _blueprintPaint.StrokeWidth = 3.0f;
-        _blueprintPaint.Color = _blueprintCyan;
-        _blueprintPaint.SetPathEffect(new DashPathEffect([10f, 6f], 0f));
 
         _pathLinePaint.SetStyle(Paint.Style.Stroke);
-        _pathLinePaint.StrokeWidth = 2.5f;
-        _pathLinePaint.Color = Color.Argb(180, 79, 212, 245);
-        _pathLinePaint.SetPathEffect(new DashPathEffect([8f, 6f], 0f));
+        _pathLinePaint.StrokeWidth = 3.0f;
+        _pathLinePaint.Color = Color.Argb(205, 242, 206, 118);
+        _pathLinePaint.SetPathEffect(new DashPathEffect([10f, 7f], 0f));
 
-        _textPaint.Color = Color.Rgb(242, 246, 240);
-        _textPaint.FakeBoldText = true;
+        _labelPaint.Color = Color.Rgb(250, 244, 226);
+        _labelPaint.FakeBoldText = true;
         _cuePaint.FakeBoldText = true;
     }
 
     public void CenterOnSettlement()
     {
-        _cameraCenterTileX = 14.8f;
+        _hasCameraFocusTarget = false;
+        _cameraCenterTileX = 14.5f;
         _cameraCenterTileY = 11.4f;
+        _cameraTargetTileX = _cameraCenterTileX;
+        _cameraTargetTileY = _cameraCenterTileY;
+
         if (Width > 0 && Height > 0)
         {
-            float fitZoomX = Width / (16.5f * BaseTileSizePx);
-            float fitZoomY = Height / (18.5f * BaseTileSizePx);
-            _zoom = Math.Clamp(Math.Min(fitZoomX, fitZoomY), 0.85f, 1.55f);
+            // Responsive intuitive framing for both landscape & portrait screens!
+            bool landscape = Width > Height;
+            float visibleTilesX = landscape ? 18.0f : 12.2f;
+            float visibleTilesY = landscape ? 11.5f : 17.5f;
+            float fitZoom = Math.Min(Width / (visibleTilesX * BaseTileSizePx), Height / (visibleTilesY * BaseTileSizePx));
+            _zoom = Math.Clamp(fitZoom, 0.85f, 1.65f);
         }
         else
         {
@@ -119,14 +106,24 @@ public sealed class ColonyCanvasView : View, ScaleGestureDetector.IOnScaleGestur
         Invalidate();
     }
 
-    public bool OnScale(ScaleGestureDetector? detector)
+    public void FocusOnWorldTile(float worldTileX, float worldTileY, bool zoomInSlightly = true)
     {
-        if (detector is null)
+        _cameraTargetTileX = Math.Clamp(worldTileX, 2.5f, _session.World.MapWidth - 2.5f);
+        _cameraTargetTileY = Math.Clamp(worldTileY, 2.5f, _session.World.MapHeight - 2.5f);
+        _hasCameraFocusTarget = true;
+        if (zoomInSlightly && _zoom < 1.25f)
         {
-            return false;
+            _zoom = 1.32f;
         }
 
+        Invalidate();
+    }
+
+    public bool OnScale(ScaleGestureDetector? detector)
+    {
+        if (detector is null) return false;
         _wasScaling = true;
+        _hasCameraFocusTarget = false;
         _zoom = Math.Clamp(_zoom * detector.ScaleFactor, MinZoom, MaxZoom);
         Invalidate();
         return true;
@@ -144,11 +141,7 @@ public sealed class ColonyCanvasView : View, ScaleGestureDetector.IOnScaleGestur
 
     public override bool OnTouchEvent(MotionEvent? e)
     {
-        if (e is null)
-        {
-            return false;
-        }
-
+        if (e is null) return false;
         _scaleDetector.OnTouchEvent(e);
 
         switch (e.ActionMasked)
@@ -172,6 +165,7 @@ public sealed class ColonyCanvasView : View, ScaleGestureDetector.IOnScaleGestur
                     if ((totalDx * totalDx) + (totalDy * totalDy) > 256.0f)
                     {
                         _isDragging = true;
+                        _hasCameraFocusTarget = false;
                     }
 
                     if (_isDragging)
@@ -210,12 +204,17 @@ public sealed class ColonyCanvasView : View, ScaleGestureDetector.IOnScaleGestur
             _cameraInitialized = true;
             CenterOnSettlement();
         }
+        else if (w > 0 && h > 0 && oldw > 0 && oldh > 0 && ((w > h) != (oldw > oldh)))
+        {
+            // Re-frame cleanly on portrait <-> landscape orientation change
+            CenterOnSettlement();
+        }
     }
 
     protected override void OnDraw(Canvas canvas)
     {
         base.OnDraw(canvas);
-        canvas.DrawColor(_bgDeep);
+        canvas.DrawColor(_bgBackdrop);
 
         int viewW = Width;
         int viewH = Height;
@@ -224,195 +223,162 @@ public sealed class ColonyCanvasView : View, ScaleGestureDetector.IOnScaleGestur
             return;
         }
 
+        // Smooth camera easing toward Chronicle / Inspector focus target
+        if (_hasCameraFocusTarget)
+        {
+            float dx = _cameraTargetTileX - _cameraCenterTileX;
+            float dy = _cameraTargetTileY - _cameraCenterTileY;
+            if ((dx * dx) + (dy * dy) < 0.015f)
+            {
+                _cameraCenterTileX = _cameraTargetTileX;
+                _cameraCenterTileY = _cameraTargetTileY;
+                _hasCameraFocusTarget = false;
+            }
+            else
+            {
+                _cameraCenterTileX += dx * 0.22f;
+                _cameraCenterTileY += dy * 0.22f;
+            }
+        }
+
         ColonySettlement2D world = _session.World;
         float tilePx = BaseTileSizePx * _zoom;
         float originX = (viewW * 0.5f) - (_cameraCenterTileX * tilePx);
         float originY = (viewH * 0.5f) - (_cameraCenterTileY * tilePx);
 
         long tick = world.GameTick;
-        float pulse = 0.5f + (0.5f * MathF.Sin(tick * 0.18f));
+        float pulse = 0.5f + (0.5f * MathF.Sin(tick * 0.16f));
+        (_, _, _, float twilight) = ColonyChronicle.ComputeCalendar(tick);
 
-        // 1. Pre-cached static terrain + subtle grid drawn in ONE JNI DrawBitmap call (eliminates ~825 JNI calls/frame)
-        DrawCachedTerrain(canvas, world, originX, originY, tilePx, tick);
+        // 1. Pre-baked illustrated organic terrain + creek + footpaths drawn in ONE fast Bitmap call
+        Bitmap worldMap = _atlas.EnsureWorldMapBitmap(world);
+        _worldSrcRect.Set(0, 0, worldMap.Width, worldMap.Height);
+        _worldDstRect.Set(originX, originY, originX + (world.MapWidth * tilePx), originY + (world.MapHeight * tilePx));
+        canvas.DrawBitmap(worldMap, _worldSrcRect, _worldDstRect, _bitmapPaint);
 
-        // 2. Resource nodes (timber trees, boulders, wild berry bushes)
+        // Gentle animated creek ripples (only 8 subtle highlights)
+        DrawWaterRipples(canvas, world, originX, originY, tilePx, tick);
+
+        // Optional developer tile grid (OFF by default!)
+        if (ShowTileGridOverlay)
+        {
+            DrawOptionalGrid(canvas, world, originX, originY, tilePx, viewW, viewH);
+        }
+
+        // 2. Ground-level crop plots first
+        DrawCropPlots(canvas, world, originX, originY, tilePx, viewW, viewH);
+
+        // 3. Natural resource nodes (pine/oak trees, limestone boulders, berry thickets)
         DrawResourceNodes(canvas, world, originX, originY, tilePx, viewW, viewH);
 
-        // 3. Settlement structures & cyan blueprints
-        DrawStructures(canvas, world, originX, originY, tilePx, viewW, viewH, pulse);
+        // 4. Differentiated buildings & timber scaffolding blueprints + chimney smoke & hearth flame
+        DrawBuildings(canvas, world, originX, originY, tilePx, viewW, viewH, tick, pulse, twilight);
 
-        // 4. Active fires
+        // 5. Active fires
         DrawFires(canvas, world, originX, originY, tilePx, pulse);
 
-        // 5. Perimeter raiders
+        // 6. Directional human villagers (miniature sprites + tools + physical cargo + urgent glyphs)
+        DrawVillagers(canvas, world, originX, originY, tilePx, viewW, viewH, tick, pulse);
+
+        // 7. Perimeter raiders (directional sprites + health bar)
         DrawRaiders(canvas, world, originX, originY, tilePx, pulse);
 
-        // 6. Living moving inhabitants
-        DrawInhabitants(canvas, world, originX, originY, tilePx, viewW, viewH, tick, pulse);
+        // 8. Subtle atmospheric dusk/twilight lighting tint & warm lantern halos (always crisp & legible)
+        if (twilight > 0.02f)
+        {
+            DrawAtmosphericLighting(canvas, world, originX, originY, tilePx, viewW, viewH, twilight, pulse);
+        }
 
-        // 7. Selection highlight overlay
-        DrawInspectionOverlay(canvas, world, originX, originY, tilePx, pulse);
+        // 9. Contextual selection highlight & walking path preview (ONLY for the selected entity!)
+        DrawInspectionHighlight(canvas, world, originX, originY, tilePx, pulse);
 
-        // 8. Floating harvest / construction / crisis cues
+        // 10. Subtle warm floating cues (+Wood, +Meals, Built!, Fire Out!)
         DrawFloatingCues(canvas, world, originX, originY, tilePx);
     }
 
-    private void EnsureTerrainCache(ColonySettlement2D world)
+    private void DrawWaterRipples(Canvas canvas, ColonySettlement2D world, float originX, float originY, float tilePx, long tick)
     {
-        if (_terrainCacheBitmap is not null &&
-            !_terrainCacheBitmap.IsRecycled &&
-            _terrainCacheSeed == world.Seed &&
-            _terrainCacheW == world.MapWidth &&
-            _terrainCacheH == world.MapHeight)
+        _strokePaint.Color = Color.Argb(75, 224, 242, 246);
+        _strokePaint.StrokeWidth = Math.Max(1.6f, tilePx * 0.04f);
+        float drift = ((tick % 36L) / 36.0f) * tilePx;
+        for (int ty = 1; ty < world.MapHeight; ty += 3)
         {
-            return;
+            float cx = originX + ((27.5f + (MathF.Sin(ty * 0.35f) * 1.4f)) * tilePx);
+            float cy = originY + (ty * tilePx) + drift;
+            canvas.DrawLine(cx - (tilePx * 0.25f), cy, cx + (tilePx * 0.18f), cy, _strokePaint);
         }
+    }
 
-        _terrainCacheBitmap?.Recycle();
-        _terrainCacheBitmap?.Dispose();
+    private void DrawOptionalGrid(Canvas canvas, ColonySettlement2D world, float originX, float originY, float tilePx, int viewW, int viewH)
+    {
+        int minTx = Math.Max(0, (int)MathF.Floor(-originX / tilePx));
+        int maxTx = Math.Min(world.MapWidth, (int)MathF.Ceiling((viewW - originX) / tilePx));
+        int minTy = Math.Max(0, (int)MathF.Floor(-originY / tilePx));
+        int maxTy = Math.Min(world.MapHeight, (int)MathF.Ceiling((viewH - originY) / tilePx));
 
-        int bmpW = world.MapWidth * CachedTilePx;
-        int bmpH = world.MapHeight * CachedTilePx;
-        _terrainCacheBitmap = Bitmap.CreateBitmap(bmpW, bmpH, Bitmap.Config.Rgb565!);
-        _terrainCacheSeed = world.Seed;
-        _terrainCacheW = world.MapWidth;
-        _terrainCacheH = world.MapHeight;
-        _terrainSrcRect.Set(0, 0, bmpW, bmpH);
-
-        using var c = new Canvas(_terrainCacheBitmap);
-        for (int ty = 0; ty < world.MapHeight; ty++)
-        {
-            float py = ty * CachedTilePx;
-            for (int tx = 0; tx < world.MapWidth; tx++)
-            {
-                float px = tx * CachedTilePx;
-                TerrainKind terrain = world.GetTerrain(tx, ty);
-                bool alt = ((tx + ty) & 1) == 0;
-                _fillPaint.Color = terrain switch
-                {
-                    TerrainKind.FertileSoil => alt ? _fertileA : _fertileB,
-                    TerrainKind.WaterCreek => alt ? _creekA : _creekB,
-                    TerrainKind.StoneRidge => _stoneRidge,
-                    TerrainKind.TimberGlade => _timberGlade,
-                    _ => alt ? _meadowA : _meadowB,
-                };
-                c.DrawRect(px, py, px + CachedTilePx + 0.5f, py + CachedTilePx + 0.5f, _fillPaint);
-            }
-        }
-
-        _strokePaint.Color = _gridLine;
+        _strokePaint.Color = _gridSubtle;
         _strokePaint.StrokeWidth = 1.0f;
-        for (int tx = 0; tx <= world.MapWidth; tx++)
+        for (int tx = minTx; tx <= maxTx; tx++)
         {
-            float x = tx * CachedTilePx;
-            c.DrawLine(x, 0f, x, bmpH, _strokePaint);
+            float x = originX + (tx * tilePx);
+            canvas.DrawLine(x, originY + (minTy * tilePx), x, originY + (maxTy * tilePx), _strokePaint);
         }
 
-        for (int ty = 0; ty <= world.MapHeight; ty++)
+        for (int ty = minTy; ty <= maxTy; ty++)
         {
-            float y = ty * CachedTilePx;
-            c.DrawLine(0f, y, bmpW, y, _strokePaint);
+            float y = originY + (ty * tilePx);
+            canvas.DrawLine(originX + (minTx * tilePx), y, originX + (maxTx * tilePx), y, _strokePaint);
         }
     }
 
-    private void DrawCachedTerrain(
-        Canvas canvas,
-        ColonySettlement2D world,
-        float originX,
-        float originY,
-        float tilePx,
-        long tick)
+    private void DrawCropPlots(Canvas canvas, ColonySettlement2D world, float originX, float originY, float tilePx, int viewW, int viewH)
     {
-        EnsureTerrainCache(world);
-        if (_terrainCacheBitmap is null)
+        IReadOnlyList<Structure2D> list = world.Structures;
+        _srcRect.Set(0, 0, SettlementArtAtlas.CropSpritePx, SettlementArtAtlas.CropSpritePx);
+        for (int i = 0; i < list.Count; i++)
         {
-            return;
-        }
+            Structure2D s = list[i];
+            if (s.Kind != StructureKind.CropPlot) continue;
 
-        _terrainDstRect.Set(
-            originX,
-            originY,
-            originX + (world.MapWidth * tilePx),
-            originY + (world.MapHeight * tilePx));
-        canvas.DrawBitmap(_terrainCacheBitmap, _terrainSrcRect, _terrainDstRect, _bitmapPaint);
+            float px = originX + (s.TileX * tilePx);
+            float py = originY + (s.TileY * tilePx);
+            if (px < -tilePx || px > viewW + tilePx || py < -tilePx || py > viewH + tilePx) continue;
 
-        // Lightweight animated water shimmer (only 8 dashes total)
-        _fillPaint.Color = Color.Argb(60, 185, 236, 255);
-        int phase = (int)((tick / 12L) % 3L);
-        for (int ty = phase; ty < world.MapHeight; ty += 3)
-        {
-            int creekX = 27 + (int)MathF.Round(MathF.Sin(ty * 0.35f) * 1.4f);
-            float px = originX + (creekX * tilePx);
-            float py = originY + (ty * tilePx);
-            canvas.DrawRect(px + (tilePx * 0.15f), py + (tilePx * 0.44f), px + (tilePx * 0.85f), py + (tilePx * 0.56f), _fillPaint);
+            int stage = s.GrowthProgress < 0.25f ? 0 : (s.GrowthProgress < 0.58f ? 1 : (s.GrowthProgress < 0.90f ? 2 : 3));
+            _dstRect.Set(px, py, px + tilePx, py + tilePx);
+            canvas.DrawBitmap(_atlas.CropStages[stage], _srcRect, _dstRect, _bitmapPaint);
         }
     }
 
-    private void DrawResourceNodes(
-        Canvas canvas,
-        ColonySettlement2D world,
-        float originX,
-        float originY,
-        float tilePx,
-        int viewW,
-        int viewH)
+    private void DrawResourceNodes(Canvas canvas, ColonySettlement2D world, float originX, float originY, float tilePx, int viewW, int viewH)
     {
         IReadOnlyList<ResourceNode2D> nodes = world.ResourceNodes;
+        _srcRect.Set(0, 0, SettlementArtAtlas.StructureSpritePx, SettlementArtAtlas.StructureSpritePx);
         for (int i = 0; i < nodes.Count; i++)
         {
             ResourceNode2D n = nodes[i];
-            if (n.RemainingYield <= 0)
-            {
-                continue;
-            }
+            if (n.RemainingYield <= 0) continue;
 
             float cx = originX + ((n.TileX + 0.5f) * tilePx);
             float cy = originY + ((n.TileY + 0.5f) * tilePx);
-            if (cx < -tilePx || cx > viewW + tilePx || cy < -tilePx || cy > viewH + tilePx)
-            {
-                continue;
-            }
+            if (cx < -tilePx * 1.4f || cx > viewW + tilePx * 1.4f || cy < -tilePx * 1.4f || cy > viewH + tilePx * 1.4f) continue;
 
-            float r = tilePx * 0.36f;
-            if (n.Kind == ResourceNodeKind.TimberTree)
+            float scale = n.Kind == ResourceNodeKind.TimberTree ? 1.38f : 1.08f;
+            float half = (tilePx * scale) * 0.5f;
+            float yLift = n.Kind == ResourceNodeKind.TimberTree ? tilePx * 0.16f : 0f;
+            _dstRect.Set(cx - half, cy - half - yLift, cx + half, cy + half - yLift);
+
+            Bitmap sprite = n.Kind switch
             {
-                // Ground shadow
-                _fillPaint.Color = _shadowColor;
-                canvas.DrawCircle(cx + (r * 0.18f), cy + (r * 0.25f), r * 0.95f, _fillPaint);
-                // Trunk
-                _fillPaint.Color = Color.Rgb(108, 72, 44);
-                canvas.DrawRect(cx - (r * 0.22f), cy + (r * 0.1f), cx + (r * 0.22f), cy + (r * 0.85f), _fillPaint);
-                // Layered pine canopy
-                _fillPaint.Color = Color.Rgb(28, 96, 56);
-                canvas.DrawCircle(cx, cy - (r * 0.05f), r * 0.95f, _fillPaint);
-                _fillPaint.Color = Color.Rgb(46, 134, 74);
-                canvas.DrawCircle(cx - (r * 0.12f), cy - (r * 0.22f), r * 0.65f, _fillPaint);
-            }
-            else if (n.Kind == ResourceNodeKind.StoneBoulder)
-            {
-                _fillPaint.Color = _shadowColor;
-                canvas.DrawCircle(cx + (r * 0.15f), cy + (r * 0.22f), r * 0.85f, _fillPaint);
-                _fillPaint.Color = Color.Rgb(118, 126, 134);
-                _rect.Set(cx - (r * 0.9f), cy - (r * 0.65f), cx + (r * 0.85f), cy + (r * 0.7f));
-                canvas.DrawRoundRect(_rect, r * 0.35f, r * 0.35f, _fillPaint);
-                _fillPaint.Color = Color.Rgb(156, 165, 173);
-                _rect.Set(cx - (r * 0.65f), cy - (r * 0.50f), cx + (r * 0.30f), cy + (r * 0.10f));
-                canvas.DrawRoundRect(_rect, r * 0.25f, r * 0.25f, _fillPaint);
-            }
-            else
-            {
-                // Wild berry bush
-                _fillPaint.Color = Color.Rgb(42, 118, 62);
-                canvas.DrawCircle(cx, cy, r * 0.78f, _fillPaint);
-                _fillPaint.Color = Color.Rgb(220, 66, 94);
-                canvas.DrawCircle(cx - (r * 0.32f), cy - (r * 0.18f), r * 0.20f, _fillPaint);
-                canvas.DrawCircle(cx + (r * 0.28f), cy - (r * 0.10f), r * 0.20f, _fillPaint);
-                canvas.DrawCircle(cx, cy + (r * 0.28f), r * 0.20f, _fillPaint);
-            }
+                ResourceNodeKind.TimberTree => (n.Id & 1) == 0 ? _atlas.PineTreeSprite : _atlas.OakTreeSprite,
+                ResourceNodeKind.StoneBoulder => (n.Id & 1) == 0 ? _atlas.BoulderSpriteA : _atlas.BoulderSpriteB,
+                _ => _atlas.BerryBushSprite,
+            };
+            canvas.DrawBitmap(sprite, _srcRect, _dstRect, _bitmapPaint);
         }
     }
 
-    private void DrawStructures(
+    private void DrawBuildings(
         Canvas canvas,
         ColonySettlement2D world,
         float originX,
@@ -420,136 +386,79 @@ public sealed class ColonyCanvasView : View, ScaleGestureDetector.IOnScaleGestur
         float tilePx,
         int viewW,
         int viewH,
-        float pulse)
+        long tick,
+        float pulse,
+        float twilight)
     {
         IReadOnlyList<Structure2D> list = world.Structures;
+        _srcRect.Set(0, 0, SettlementArtAtlas.StructureSpritePx, SettlementArtAtlas.StructureSpritePx);
+
         for (int i = 0; i < list.Count; i++)
         {
             Structure2D s = list[i];
-            float px = originX + (s.TileX * tilePx);
-            float py = originY + (s.TileY * tilePx);
-            if (px < -tilePx || px > viewW + tilePx || py < -tilePx || py > viewH + tilePx)
-            {
-                continue;
-            }
+            if (s.Kind == StructureKind.CropPlot) continue;
 
-            float pad = tilePx * 0.08f;
-            float cx = px + (tilePx * 0.5f);
-            float cy = py + (tilePx * 0.5f);
+            float cx = originX + ((s.TileX + 0.5f) * tilePx);
+            float cy = originY + ((s.TileY + 0.5f) * tilePx);
+            if (cx < -tilePx * 1.5f || cx > viewW + tilePx * 1.5f || cy < -tilePx * 1.5f || cy > viewH + tilePx * 1.5f) continue;
+
+            float scale = s.Kind == StructureKind.Watchtower ? 1.32f : 1.24f;
+            float half = (tilePx * scale) * 0.5f;
+            float yLift = tilePx * 0.10f;
+            _dstRect.Set(cx - half, cy - half - yLift, cx + half, cy + half - yLift);
 
             if (s.IsBlueprint)
             {
-                _fillPaint.Color = Color.Argb(48, 79, 212, 245);
-                _rect.Set(px + pad, py + pad, px + tilePx - pad, py + tilePx - pad);
-                canvas.DrawRoundRect(_rect, 6f, 6f, _fillPaint);
-                canvas.DrawRoundRect(_rect, 6f, 6f, _blueprintPaint);
+                int stage = s.BuildProgress < 0.34f ? 0 : (s.BuildProgress < 0.68f ? 1 : 2);
+                canvas.DrawBitmap(_atlas.BlueprintStages[stage], _srcRect, _dstRect, _bitmapPaint);
 
-                // Construction progress bar
-                float barW = tilePx - (pad * 3.0f);
-                float barY = py + tilePx - (pad * 2.4f);
-                _fillPaint.Color = Color.Argb(180, 14, 24, 28);
-                canvas.DrawRect(px + (pad * 1.5f), barY, px + (pad * 1.5f) + barW, barY + Math.Max(4f, tilePx * 0.12f), _fillPaint);
-                _fillPaint.Color = Color.Rgb(79, 212, 245);
-                canvas.DrawRect(px + (pad * 1.5f), barY, px + (pad * 1.5f) + (barW * Math.Clamp(s.BuildProgress, 0f, 1f)), barY + Math.Max(4f, tilePx * 0.12f), _fillPaint);
+                // Subtle warm cream construction progress bar tucked cleanly below foundation
+                float barW = tilePx * 0.86f;
+                float barH = Math.Max(4.5f, tilePx * 0.09f);
+                float barY = cy + (tilePx * 0.44f);
+                _fillPaint.Color = Color.Argb(185, 28, 24, 20);
+                canvas.DrawRoundRect(new RectF(cx - (barW * 0.5f), barY, cx + (barW * 0.5f), barY + barH), 3f, 3f, _fillPaint);
+                _fillPaint.Color = _selectionGold;
+                canvas.DrawRoundRect(new RectF(cx - (barW * 0.5f), barY, cx - (barW * 0.5f) + (barW * Math.Clamp(s.BuildProgress, 0.04f, 1f)), barY + barH), 3f, 3f, _fillPaint);
                 continue;
             }
 
-            switch (s.Kind)
+            Bitmap sprite = s.Kind switch
             {
-                case StructureKind.StockpileDepot:
-                    _fillPaint.Color = Color.Rgb(118, 92, 64);
-                    _rect.Set(px + pad, py + pad, px + tilePx - pad, py + tilePx - pad);
-                    canvas.DrawRoundRect(_rect, 6f, 6f, _fillPaint);
-                    _strokePaint.Color = Color.Rgb(196, 162, 118);
-                    _strokePaint.StrokeWidth = 2.0f;
-                    canvas.DrawRoundRect(_rect, 6f, 6f, _strokePaint);
-                    // Mini crates & stacked logs
-                    _fillPaint.Color = Color.Rgb(166, 116, 68);
-                    canvas.DrawRect(px + (tilePx * 0.18f), py + (tilePx * 0.22f), px + (tilePx * 0.48f), py + (tilePx * 0.48f), _fillPaint);
-                    _fillPaint.Color = Color.Rgb(148, 160, 170);
-                    canvas.DrawRect(px + (tilePx * 0.54f), py + (tilePx * 0.22f), px + (tilePx * 0.82f), py + (tilePx * 0.48f), _fillPaint);
-                    _fillPaint.Color = Color.Rgb(236, 184, 72);
-                    canvas.DrawRect(px + (tilePx * 0.26f), py + (tilePx * 0.56f), px + (tilePx * 0.74f), py + (tilePx * 0.80f), _fillPaint);
-                    break;
+                StructureKind.StockpileDepot => _atlas.StockpileSprite,
+                StructureKind.HearthKitchen => _atlas.HearthSprite,
+                StructureKind.ShelterCabin => _atlas.CabinSprite,
+                StructureKind.MedicalTent => _atlas.MedicalTentSprite,
+                _ => _atlas.WatchtowerSprite,
+            };
+            canvas.DrawBitmap(sprite, _srcRect, _dstRect, _bitmapPaint);
 
-                case StructureKind.HearthKitchen:
-                    // Warm radial glow
-                    _fillPaint.Color = Color.Argb((int)(45 + (35 * pulse)), 255, 152, 48);
-                    canvas.DrawCircle(cx, cy, tilePx * (0.55f + (0.08f * pulse)), _fillPaint);
-                    // Stone ring
-                    _fillPaint.Color = Color.Rgb(108, 112, 116);
-                    canvas.DrawCircle(cx, cy, tilePx * 0.36f, _fillPaint);
-                    // Animated flame core
-                    _fillPaint.Color = Color.Rgb(245, 118, 32);
-                    canvas.DrawCircle(cx, cy, tilePx * (0.22f + (0.04f * pulse)), _fillPaint);
-                    _fillPaint.Color = Color.Rgb(255, 224, 102);
-                    canvas.DrawCircle(cx, cy - (tilePx * 0.03f), tilePx * (0.12f + (0.03f * pulse)), _fillPaint);
-                    break;
-
-                case StructureKind.CropPlot:
-                    _fillPaint.Color = Color.Rgb(84, 62, 42);
-                    _rect.Set(px + (pad * 0.6f), py + (pad * 0.6f), px + tilePx - (pad * 0.6f), py + tilePx - (pad * 0.6f));
-                    canvas.DrawRoundRect(_rect, 4f, 4f, _fillPaint);
-                    // Crop rows growing from seedlings to golden-green harvestable stalks
-                    int gR = (int)(74 + (148 * s.GrowthProgress));
-                    int gG = (int)(142 + (68 * s.GrowthProgress));
-                    int gB = (int)(54 + (12 * (1f - s.GrowthProgress)));
-                    _fillPaint.Color = Color.Rgb(Math.Clamp(gR, 0, 255), Math.Clamp(gG, 0, 255), Math.Clamp(gB, 0, 255));
-                    float stalkH = tilePx * (0.14f + (0.18f * s.GrowthProgress));
-                    for (int row = 0; row < 3; row++)
-                    {
-                        float ry = py + (tilePx * (0.24f + (row * 0.25f)));
-                        canvas.DrawRect(px + (tilePx * 0.16f), ry - (stalkH * 0.35f), px + (tilePx * 0.84f), ry + (stalkH * 0.35f), _fillPaint);
-                    }
-                    break;
-
-                case StructureKind.ShelterCabin:
-                    // Shadow
-                    _fillPaint.Color = _shadowColor;
-                    _rect.Set(px + pad + 3f, py + pad + 4f, px + tilePx - pad + 3f, py + tilePx - pad + 4f);
-                    canvas.DrawRoundRect(_rect, 6f, 6f, _fillPaint);
-                    // Timber body
-                    _fillPaint.Color = Color.Rgb(138, 92, 58);
-                    _rect.Set(px + pad, py + (tilePx * 0.32f), px + tilePx - pad, py + tilePx - pad);
-                    canvas.DrawRoundRect(_rect, 4f, 4f, _fillPaint);
-                    // Pitched terracotta roof
-                    _trianglePath.Reset();
-                    _trianglePath.MoveTo(cx, py + (tilePx * 0.06f));
-                    _trianglePath.LineTo(px + tilePx - (pad * 0.5f), py + (tilePx * 0.44f));
-                    _trianglePath.LineTo(px + (pad * 0.5f), py + (tilePx * 0.44f));
-                    _trianglePath.Close();
-                    _fillPaint.Color = Color.Rgb(186, 86, 56);
-                    canvas.DrawPath(_trianglePath, _fillPaint);
-                    // Warm lit window + door
-                    _fillPaint.Color = Color.Rgb(255, 214, 112);
-                    canvas.DrawRect(px + (tilePx * 0.22f), py + (tilePx * 0.52f), px + (tilePx * 0.42f), py + (tilePx * 0.72f), _fillPaint);
-                    _fillPaint.Color = Color.Rgb(82, 52, 32);
-                    canvas.DrawRect(px + (tilePx * 0.54f), py + (tilePx * 0.54f), px + (tilePx * 0.76f), py + tilePx - pad, _fillPaint);
-                    break;
-
-                case StructureKind.MedicalTent:
-                    _fillPaint.Color = Color.Rgb(226, 232, 228);
-                    _rect.Set(px + pad, py + pad, px + tilePx - pad, py + tilePx - pad);
-                    canvas.DrawRoundRect(_rect, 8f, 8f, _fillPaint);
-                    _fillPaint.Color = Color.Rgb(218, 56, 68);
-                    canvas.DrawRect(cx - (tilePx * 0.08f), cy - (tilePx * 0.26f), cx + (tilePx * 0.08f), cy + (tilePx * 0.26f), _fillPaint);
-                    canvas.DrawRect(cx - (tilePx * 0.26f), cy - (tilePx * 0.08f), cx + (tilePx * 0.26f), cy + (tilePx * 0.08f), _fillPaint);
-                    break;
-
-                case StructureKind.Watchtower:
-                    // Fortified stone square with corner merlons
-                    _fillPaint.Color = Color.Rgb(114, 124, 138);
-                    _rect.Set(px + pad, py + pad, px + tilePx - pad, py + tilePx - pad);
-                    canvas.DrawRoundRect(_rect, 4f, 4f, _fillPaint);
-                    _strokePaint.Color = Color.Rgb(198, 210, 224);
-                    _strokePaint.StrokeWidth = 2.5f;
-                    canvas.DrawRoundRect(_rect, 4f, 4f, _strokePaint);
-                    _fillPaint.Color = Color.Rgb(72, 82, 96);
-                    canvas.DrawCircle(cx, cy, tilePx * 0.20f, _fillPaint);
-                    _fillPaint.Color = Color.Rgb(255, 202, 74);
-                    canvas.DrawCircle(cx, cy, tilePx * 0.08f, _fillPaint);
-                    break;
+            // Animated warm hearth flame & rising gentle woodsmoke wisps
+            if (s.Kind == StructureKind.HearthKitchen)
+            {
+                _fillPaint.Color = Color.Argb((int)(42 + (32 * pulse) + (twilight * 75)), 255, 168, 66);
+                canvas.DrawCircle(cx, cy - (tilePx * 0.06f), tilePx * (0.68f + (0.08f * pulse)), _fillPaint);
+                _fillPaint.Color = Color.Rgb(250, 146, 48);
+                canvas.DrawCircle(cx, cy - (tilePx * 0.04f), tilePx * (0.14f + (0.04f * pulse)), _fillPaint);
+                DrawSmokePuffs(canvas, cx, cy - (tilePx * 0.22f), tilePx, tick, seedOffset: 0);
             }
+            else if (s.Kind == StructureKind.ShelterCabin)
+            {
+                DrawSmokePuffs(canvas, cx + (tilePx * 0.24f), cy - (tilePx * 0.46f), tilePx * 0.72f, tick, seedOffset: s.Id * 17);
+            }
+        }
+    }
+
+    private void DrawSmokePuffs(Canvas canvas, float baseX, float baseY, float tilePx, long tick, int seedOffset)
+    {
+        for (int p = 0; p < 2; p++)
+        {
+            float phase = (((tick + seedOffset + (p * 30L)) % 60L) / 60.0f);
+            float sx = baseX + (MathF.Sin((phase * 4.5f) + p) * tilePx * 0.08f);
+            float sy = baseY - (phase * tilePx * 0.58f);
+            int alpha = (int)((1.0f - phase) * 82.0f);
+            _fillPaint.Color = Color.Argb(alpha, 232, 228, 218);
+            canvas.DrawCircle(sx, sy, tilePx * (0.06f + (phase * 0.10f)), _fillPaint);
         }
     }
 
@@ -561,55 +470,18 @@ public sealed class ColonyCanvasView : View, ScaleGestureDetector.IOnScaleGestur
             FireHazard2D f = fires[i];
             float cx = originX + ((f.TileX + 0.5f) * tilePx);
             float cy = originY + ((f.TileY + 0.5f) * tilePx);
-            float r = tilePx * (0.34f + (0.10f * pulse)) * Math.Clamp(f.Intensity, 0.5f, 1.3f);
+            float r = tilePx * (0.34f + (0.09f * pulse)) * Math.Clamp(f.Intensity, 0.5f, 1.3f);
 
-            _fillPaint.Color = Color.Argb(95, 255, 87, 34);
-            canvas.DrawCircle(cx, cy, r * 1.45f, _fillPaint);
-            _fillPaint.Color = Color.Rgb(255, 112, 32);
+            _fillPaint.Color = Color.Argb(85, 238, 92, 34);
+            canvas.DrawCircle(cx, cy, r * 1.55f, _fillPaint);
+            _fillPaint.Color = Color.Rgb(234, 102, 34);
             canvas.DrawCircle(cx, cy, r, _fillPaint);
-            _fillPaint.Color = Color.Rgb(255, 238, 88);
-            canvas.DrawCircle(cx, cy - (r * 0.12f), r * 0.52f, _fillPaint);
+            _fillPaint.Color = Color.Rgb(255, 224, 96);
+            canvas.DrawCircle(cx, cy - (r * 0.14f), r * 0.50f, _fillPaint);
         }
     }
 
-    private void DrawRaiders(Canvas canvas, ColonySettlement2D world, float originX, float originY, float tilePx, float pulse)
-    {
-        IReadOnlyList<Raider2D> raiders = world.Raiders;
-        for (int i = 0; i < raiders.Count; i++)
-        {
-            Raider2D r = raiders[i];
-            float cx = originX + (r.X * tilePx);
-            float cy = originY + (r.Y * tilePx);
-            float rad = tilePx * 0.30f;
-
-            // Danger pulse aura
-            _fillPaint.Color = Color.Argb((int)(65 + (55 * pulse)), 239, 68, 68);
-            canvas.DrawCircle(cx, cy, rad * 1.65f, _fillPaint);
-
-            // Diamond hostile icon
-            _trianglePath.Reset();
-            _trianglePath.MoveTo(cx, cy - rad);
-            _trianglePath.LineTo(cx + rad, cy);
-            _trianglePath.LineTo(cx, cy + rad);
-            _trianglePath.LineTo(cx - rad, cy);
-            _trianglePath.Close();
-            _fillPaint.Color = Color.Rgb(220, 38, 38);
-            canvas.DrawPath(_trianglePath, _fillPaint);
-
-            _strokePaint.Color = Color.Rgb(255, 200, 200);
-            _strokePaint.StrokeWidth = 2.0f;
-            canvas.DrawPath(_trianglePath, _strokePaint);
-
-            // Health bar
-            float barW = tilePx * 0.6f;
-            _fillPaint.Color = Color.Argb(200, 20, 20, 20);
-            canvas.DrawRect(cx - (barW * 0.5f), cy - rad - 8f, cx + (barW * 0.5f), cy - rad - 3f, _fillPaint);
-            _fillPaint.Color = Color.Rgb(239, 68, 68);
-            canvas.DrawRect(cx - (barW * 0.5f), cy - rad - 8f, cx - (barW * 0.5f) + (barW * Math.Clamp(r.Health, 0f, 1f)), cy - rad - 3f, _fillPaint);
-        }
-    }
-
-    private void DrawInhabitants(
+    private void DrawVillagers(
         Canvas canvas,
         ColonySettlement2D world,
         float originX,
@@ -621,170 +493,238 @@ public sealed class ColonyCanvasView : View, ScaleGestureDetector.IOnScaleGestur
         float pulse)
     {
         IReadOnlyList<Inhabitant2D> pawns = world.Inhabitants;
-        bool showNames = _zoom >= 0.90f && pawns.Count <= 20;
-        string lang = _session.Localization.CurrentLanguageCode;
-        _textPaint.TextSize = Math.Clamp(tilePx * 0.24f, 11f, 18f);
+        _srcRect.Set(0, 0, SettlementArtAtlas.VillagerSpritePx, SettlementArtAtlas.VillagerSpritePx);
 
         for (int i = 0; i < pawns.Count; i++)
         {
             Inhabitant2D p = pawns[i];
-            if (!p.IsLiving)
-            {
-                continue;
-            }
+            if (!p.IsLiving) continue;
 
             float cx = originX + (p.X * tilePx);
             float cy = originY + (p.Y * tilePx);
-            if (cx < -tilePx || cx > viewW + tilePx || cy < -tilePx || cy > viewH + tilePx)
-            {
-                continue;
-            }
+            if (cx < -tilePx || cx > viewW + tilePx || cy < -tilePx || cy > viewH + tilePx) continue;
 
-            float bob = (p.Activity != InhabitantActivity.Idle && p.Activity != InhabitantActivity.Resting)
-                ? MathF.Sin((tick * 0.35f) + p.PawnId) * (tilePx * 0.05f)
-                : 0.0f;
-            float r = tilePx * 0.26f;
+            bool facingLeft = p.FacingX < -0.05f;
+            bool isMovingOrWorking = p.Activity != InhabitantActivity.Idle && p.Activity != InhabitantActivity.Resting;
+            int animFrame = !isMovingOrWorking ? 0 : (((int)((tick / 7L) + p.PawnId) % 2) + 1);
 
-            // Shadow
-            _fillPaint.Color = _shadowColor;
-            _rect.Set(cx - r, cy + (r * 0.45f), cx + r, cy + (r * 1.15f));
-            canvas.DrawOval(_rect, _fillPaint);
+            float size = tilePx * 0.92f;
+            float half = size * 0.5f;
+            _dstRect.Set(cx - half, cy - (size * 0.66f), cx + half, cy + (size * 0.34f));
 
-            // Bleeding danger pulse
+            // Urgent bleeding pulse ring (only when critically wounded!)
             if (p.IsBleedingCritically)
             {
-                _strokePaint.Color = Color.Argb((int)(140 + (115 * pulse)), 255, 56, 56);
-                _strokePaint.StrokeWidth = 3.5f;
-                canvas.DrawCircle(cx, cy + bob, r * 1.55f, _strokePaint);
+                _strokePaint.Color = Color.Argb((int)(150 + (100 * pulse)), 222, 62, 58);
+                _strokePaint.StrokeWidth = 3.2f;
+                canvas.DrawCircle(cx, cy - (size * 0.10f), size * 0.44f, _strokePaint);
             }
 
-            // Body tunic
-            _fillPaint.Color = RoleTunicColors[p.RoleColorIndex % RoleTunicColors.Length];
-            canvas.DrawCircle(cx, cy + (r * 0.20f) + bob, r * 0.92f, _fillPaint);
-            _strokePaint.Color = Color.Rgb(20, 28, 24);
-            _strokePaint.StrokeWidth = 1.8f;
-            canvas.DrawCircle(cx, cy + (r * 0.20f) + bob, r * 0.92f, _strokePaint);
+            Bitmap sprite = _atlas.GetVillagerSprite(p.RoleColorIndex, facingLeft, animFrame);
+            canvas.DrawBitmap(sprite, _srcRect, _dstRect, _bitmapPaint);
 
-            // Head
-            _fillPaint.Color = Color.Rgb(246, 218, 188);
-            canvas.DrawCircle(cx, cy - (r * 0.42f) + bob, r * 0.58f, _fillPaint);
-
-            // Visible carried cargo dot on shoulder
+            // Visible carried physical cargo (wood bundle / stone block / food basket)
+            float dirSign = facingLeft ? -1.0f : 1.0f;
             if (p.CarriedCargo != CargoKind.None && p.CarriedAmount > 0)
             {
-                _fillPaint.Color = p.CarriedCargo switch
+                float hx = cx + (dirSign * size * 0.24f);
+                float hy = cy - (size * 0.14f);
+                if (p.CarriedCargo == CargoKind.Wood)
                 {
-                    CargoKind.Wood => Color.Rgb(166, 114, 62),
-                    CargoKind.Stone => Color.Rgb(176, 190, 197),
-                    CargoKind.RawFood => Color.Rgb(129, 212, 116),
-                    _ => Color.Rgb(255, 202, 40),
-                };
-                canvas.DrawCircle(cx + (r * 0.88f), cy + bob, r * 0.42f, _fillPaint);
+                    _fillPaint.Color = Color.Rgb(142, 92, 52);
+                    canvas.DrawRoundRect(new RectF(hx - (size * 0.14f), hy - (size * 0.08f), hx + (size * 0.14f), hy + (size * 0.08f)), 2f, 2f, _fillPaint);
+                }
+                else if (p.CarriedCargo == CargoKind.Stone)
+                {
+                    _fillPaint.Color = Color.Rgb(186, 192, 188);
+                    canvas.DrawRoundRect(new RectF(hx - (size * 0.11f), hy - (size * 0.10f), hx + (size * 0.11f), hy + (size * 0.08f)), 2f, 2f, _fillPaint);
+                }
+                else
+                {
+                    _fillPaint.Color = Color.Rgb(218, 174, 86);
+                    canvas.DrawCircle(hx, hy, size * 0.10f, _fillPaint);
+                }
             }
-
-            // Miniature task progress bar while working
-            if (p.TaskProgress > 0.02f && p.TaskProgress < 0.99f)
+            else if (isMovingOrWorking)
             {
-                float barW = tilePx * 0.56f;
-                float barY = cy - (r * 1.55f);
-                _fillPaint.Color = Color.Argb(190, 15, 20, 22);
-                canvas.DrawRect(cx - (barW * 0.5f), barY, cx + (barW * 0.5f), barY + 4.5f, _fillPaint);
-                _fillPaint.Color = Color.Rgb(126, 232, 168);
-                canvas.DrawRect(cx - (barW * 0.5f), barY, cx - (barW * 0.5f) + (barW * p.TaskProgress), barY + 4.5f, _fillPaint);
+                // Animated miniature work tool swing when actively chopping / mining / building / extinguishing
+                DrawWorkToolEffect(canvas, p, cx, cy, size, dirSign, animFrame);
             }
 
-            // Crisp name tag when zoomed in or selected
+            // Show name tag ONLY for selected villager (keeps the settlement clean & readable!)
             bool isSelected = _session.ActiveInspection.Kind == InspectionTargetKind.Inhabitant &&
                               _session.ActiveInspection.EntityId == p.PawnId;
-            if (showNames || isSelected)
+            if (isSelected)
             {
-                _textPaint.Color = isSelected ? Color.Rgb(130, 238, 255) : Color.Rgb(236, 244, 238);
-                canvas.DrawText(p.GetLocalizedName(lang), cx, cy + (r * 2.15f), _textPaint);
+                _labelPaint.TextSize = Math.Clamp(tilePx * 0.26f, 13f, 20f);
+                string name = p.GetLocalizedName(_session.Localization.CurrentLanguageCode);
+                float padX = _labelPaint.MeasureText(name) * 0.5f + 10f;
+                float ly = cy + (size * 0.46f);
+                _fillPaint.Color = Color.Argb(195, 24, 30, 24);
+                canvas.DrawRoundRect(new RectF(cx - padX, ly - _labelPaint.TextSize - 2f, cx + padX, ly + 6f), 6f, 6f, _fillPaint);
+                canvas.DrawText(name, cx, ly, _labelPaint);
             }
         }
     }
 
-    private void DrawInspectionOverlay(
+    private void DrawWorkToolEffect(Canvas canvas, Inhabitant2D p, float cx, float cy, float size, float dirSign, int animFrame)
+    {
+        float swing = animFrame == 1 ? -0.14f : 0.12f;
+        float tx = cx + (dirSign * size * 0.28f);
+        float ty = cy - (size * (0.18f + swing));
+
+        if (p.Activity is InhabitantActivity.ChoppingWood or InhabitantActivity.MiningStone or InhabitantActivity.Building)
+        {
+            _strokePaint.Color = Color.Rgb(126, 86, 52);
+            _strokePaint.StrokeWidth = Math.Max(2.2f, size * 0.045f);
+            canvas.DrawLine(cx + (dirSign * size * 0.10f), cy - (size * 0.12f), tx, ty, _strokePaint);
+            _fillPaint.Color = p.Activity == InhabitantActivity.Building ? Color.Rgb(166, 124, 72) : Color.Rgb(196, 202, 208);
+            canvas.DrawCircle(tx, ty, size * 0.065f, _fillPaint);
+        }
+        else if (p.Activity == InhabitantActivity.ExtinguishingFire)
+        {
+            _fillPaint.Color = Color.Argb(195, 118, 208, 238);
+            canvas.DrawCircle(tx, ty, size * 0.07f, _fillPaint);
+            canvas.DrawCircle(tx + (dirSign * size * 0.08f), ty + (size * 0.05f), size * 0.045f, _fillPaint);
+        }
+        else if (p.Activity == InhabitantActivity.TendingWounded)
+        {
+            _fillPaint.Color = Color.Rgb(124, 198, 128);
+            canvas.DrawCircle(cx, cy - (size * 0.68f), size * 0.08f, _fillPaint);
+        }
+    }
+
+    private void DrawRaiders(Canvas canvas, ColonySettlement2D world, float originX, float originY, float tilePx, float pulse)
+    {
+        IReadOnlyList<Raider2D> raiders = world.Raiders;
+        _srcRect.Set(0, 0, SettlementArtAtlas.VillagerSpritePx, SettlementArtAtlas.VillagerSpritePx);
+        for (int i = 0; i < raiders.Count; i++)
+        {
+            Raider2D r = raiders[i];
+            float cx = originX + (r.X * tilePx);
+            float cy = originY + (r.Y * tilePx);
+            float size = tilePx * 0.96f;
+            float half = size * 0.5f;
+
+            // Subtle hostile warning ring
+            _strokePaint.Color = Color.Argb((int)(120 + (85 * pulse)), 214, 62, 58);
+            _strokePaint.StrokeWidth = 2.6f;
+            canvas.DrawCircle(cx, cy - (size * 0.08f), size * 0.44f, _strokePaint);
+
+            bool facingLeft = r.TargetX < r.X;
+            int frame = (int)((world.GameTick / 8L) + r.Id) & 1;
+            _dstRect.Set(cx - half, cy - (size * 0.66f), cx + half, cy + (size * 0.34f));
+            canvas.DrawBitmap(_atlas.GetRaiderSprite(facingLeft, frame), _srcRect, _dstRect, _bitmapPaint);
+
+            // Compact health bar
+            float barW = tilePx * 0.64f;
+            float barY = cy - (size * 0.72f);
+            _fillPaint.Color = Color.Argb(190, 26, 20, 20);
+            canvas.DrawRect(cx - (barW * 0.5f), barY, cx + (barW * 0.5f), barY + 5f, _fillPaint);
+            _fillPaint.Color = Color.Rgb(218, 66, 62);
+            canvas.DrawRect(cx - (barW * 0.5f), barY, cx - (barW * 0.5f) + (barW * Math.Clamp(r.Health, 0f, 1f)), barY + 5f, _fillPaint);
+        }
+    }
+
+    private void DrawAtmosphericLighting(
         Canvas canvas,
         ColonySettlement2D world,
         float originX,
         float originY,
         float tilePx,
+        int viewW,
+        int viewH,
+        float twilight,
         float pulse)
     {
-        SettlementInspectionTarget target = _session.ActiveInspection;
-        if (target.Kind == InspectionTargetKind.None)
+        // Gentle cool evening/twilight tint (capped softly so map always stays vivid & readable)
+        int tintAlpha = Math.Clamp((int)(twilight * 115f), 0, 48);
+        _fillPaint.Color = Color.Argb(tintAlpha, 22, 32, 54);
+        canvas.DrawRect(0f, 0f, viewW, viewH, _fillPaint);
+
+        // Warm golden lantern glow halos around built hearth, cabins & watchtowers
+        IReadOnlyList<Structure2D> list = world.Structures;
+        for (int i = 0; i < list.Count; i++)
         {
-            return;
+            Structure2D s = list[i];
+            if (s.IsBlueprint || s.Kind is StructureKind.CropPlot or StructureKind.StockpileDepot) continue;
+
+            float cx = originX + ((s.TileX + 0.5f) * tilePx);
+            float cy = originY + ((s.TileY + 0.5f) * tilePx);
+            float r = tilePx * (s.Kind == StructureKind.HearthKitchen ? 1.45f : 0.92f) * (0.96f + (0.06f * pulse));
+            _fillPaint.Color = Color.Argb((int)(twilight * 85f), 255, 198, 102);
+            canvas.DrawCircle(cx, cy, r, _fillPaint);
         }
+    }
+
+    private void DrawInspectionHighlight(Canvas canvas, ColonySettlement2D world, float originX, float originY, float tilePx, float pulse)
+    {
+        SettlementInspectionTarget target = _session.ActiveInspection;
+        if (target.Kind == InspectionTargetKind.None) return;
 
         float cx = target.WorldX;
         float cy = target.WorldY;
-        float? targetLineX = null;
-        float? targetLineY = null;
+        float? pathToX = null;
+        float? pathToY = null;
 
         if (target.Kind == InspectionTargetKind.Inhabitant)
         {
             Inhabitant2D? pawn = world.FindInhabitantById(target.EntityId);
-            if (pawn is null)
-            {
-                return;
-            }
-
+            if (pawn is null) return;
             cx = pawn.X;
             cy = pawn.Y;
-            targetLineX = pawn.TargetX;
-            targetLineY = pawn.TargetY;
+            pathToX = pawn.TargetX;
+            pathToY = pawn.TargetY;
         }
         else if (target.Kind == InspectionTargetKind.Raider)
         {
             Raider2D? raider = world.FindRaiderById(target.EntityId);
-            if (raider is null)
-            {
-                return;
-            }
-
+            if (raider is null) return;
             cx = raider.X;
             cy = raider.Y;
+            pathToX = raider.TargetX;
+            pathToY = raider.TargetY;
         }
 
         float sx = originX + (cx * tilePx);
         float sy = originY + (cy * tilePx);
 
-        if (targetLineX.HasValue && targetLineY.HasValue)
+        if (pathToX.HasValue && pathToY.HasValue)
         {
-            float tx = originX + (targetLineX.Value * tilePx);
-            float ty = originY + (targetLineY.Value * tilePx);
+            float tx = originX + (pathToX.Value * tilePx);
+            float ty = originY + (pathToY.Value * tilePx);
             canvas.DrawLine(sx, sy, tx, ty, _pathLinePaint);
-            _fillPaint.Color = Color.Argb(180, 79, 212, 245);
-            canvas.DrawCircle(tx, ty, 5.0f, _fillPaint);
+            _fillPaint.Color = _selectionGold;
+            canvas.DrawCircle(tx, ty, 5.5f, _fillPaint);
         }
 
-        _strokePaint.Color = Color.Rgb(79, 224, 255);
+        _strokePaint.Color = _selectionGold;
         _strokePaint.StrokeWidth = 3.5f;
-        canvas.DrawCircle(sx, sy, tilePx * (0.48f + (0.06f * pulse)), _strokePaint);
+        canvas.DrawCircle(sx, sy, tilePx * (0.50f + (0.06f * pulse)), _strokePaint);
     }
 
     private void DrawFloatingCues(Canvas canvas, ColonySettlement2D world, float originX, float originY, float tilePx)
     {
         ReadOnlySpan<FloatingCue2D> cues = world.FloatingCues;
-        _cuePaint.TextSize = Math.Clamp(tilePx * 0.28f, 13f, 20f);
+        _cuePaint.TextSize = Math.Clamp(tilePx * 0.25f, 13f, 19f);
         for (int i = 0; i < cues.Length; i++)
         {
             ref readonly FloatingCue2D cue = ref cues[i];
-            if (!cue.Active || string.IsNullOrEmpty(cue.LabelKey))
-            {
-                continue;
-            }
+            if (!cue.Active || string.IsNullOrEmpty(cue.LabelKey)) continue;
 
             float sx = originX + (cue.WorldX * tilePx);
-            float sy = originY + (cue.WorldY * tilePx);
-            int alpha = Math.Clamp(cue.RemainingTicks * 7, 0, 255);
-            int rgb = unchecked((int)(cue.ColorArgb & 0x00FFFFFFU));
-            _cuePaint.Color = Color.Argb(alpha, (rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF);
+            float sy = originY + (cue.WorldY * tilePx) - (tilePx * 0.35f);
+            int alpha = Math.Clamp(cue.RemainingTicks * 7, 0, 235);
             string text = cue.NumericAmount > 1
                 ? $"{_session.Localization.T(cue.LabelKey)} ({cue.NumericAmount})"
                 : _session.Localization.T(cue.LabelKey);
+
+            // Soft shadow behind cue for legibility on sunlit grass
+            _cuePaint.Color = Color.Argb((int)(alpha * 0.72f), 20, 24, 18);
+            canvas.DrawText(text, sx + 1.5f, sy + 1.5f, _cuePaint);
+
+            int rgb = unchecked((int)(cue.ColorArgb & 0x00FFFFFFU));
+            _cuePaint.Color = Color.Argb(alpha, (rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF);
             canvas.DrawText(text, sx, sy, _cuePaint);
         }
     }
@@ -796,5 +736,15 @@ public sealed class ColonyCanvasView : View, ScaleGestureDetector.IOnScaleGestur
         float originY = (Height * 0.5f) - (_cameraCenterTileY * tilePx);
         tileX = (screenX - originX) / tilePx;
         tileY = (screenY - originY) / tilePx;
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _atlas.Dispose();
+        }
+
+        base.Dispose(disposing);
     }
 }

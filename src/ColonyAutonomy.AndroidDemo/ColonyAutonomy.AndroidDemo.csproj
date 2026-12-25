@@ -6,11 +6,11 @@
     <RootNamespace>ColonyAutonomy.AndroidDemo</RootNamespace>
     <ApplicationId>org.colonyautonomy.standalone.demo</ApplicationId>
     <ApplicationTitle>Colony Autonomy 2D</ApplicationTitle>
-    <ApplicationVersion>1</ApplicationVersion>
-    <ApplicationDisplayVersion>0.1.0-prototype</ApplicationDisplayVersion>
+    <ApplicationVersion>2</ApplicationVersion>
+    <ApplicationDisplayVersion>0.2.0-visual-slice</ApplicationDisplayVersion>
     <SupportedOSPlatformVersion>26.0</SupportedOSPlatformVersion>
     <AndroidPackageFormat>apk</AndroidPackageFormat>
-    <RuntimeIdentifiers>android-x64;android-arm64</RuntimeIdentifiers>
+    <RuntimeIdentifiers Condition="'$(RuntimeIdentifier)' == ''">android-arm64;android-x64</RuntimeIdentifiers>
     <!-- Embed assemblies directly in Debug APKs so the produced APK is 100% standalone and installable via adb install. -->
     <EmbedAssembliesIntoApk>true</EmbedAssembliesIntoApk>
     <AndroidUseFastDeployment>false</AndroidUseFastDeployment>
