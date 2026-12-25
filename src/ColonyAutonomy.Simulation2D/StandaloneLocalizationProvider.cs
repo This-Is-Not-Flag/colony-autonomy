@@ -1012,7 +1012,7 @@ public sealed class StandaloneLocalizationProvider
         ["CA.Chron.FireOut"] = "Пожар успешно потушен (всего потушено: {0})",
         ["CA.Chron.RaidStart"] = "Налёт на периметр (врагов: {0})! Подняты оборона и медики",
         ["CA.Chron.RaidRepelled"] = "Налёт отбит (отражено врагов: {0})",
-        ["CA.Chron.Tended"] = "Раны жителя {name} перевязаны (вылечено: {0})",
+        ["CA.Chron.Tended"] = "Раны перевязаны: {name} (вылечено: {0})",
         ["CA.Chron.GoalSurvival"] = "Стратегическая цель: Выживание",
         ["CA.Chron.GoalMilitary"] = "Стратегическая цель: Военная мощь",
         ["CA.Chron.ModeChanged"] = "Режим автономии переключён",

@@ -344,7 +344,13 @@ public sealed class InventoryLedger
         var staged = new ResourceBucketState[ResourceCount];
         for (int i = 0; i < saved.Count; i++)
         {
-            ResourceBucketState s = saved[i];
+            ResourceBucketState? s = saved[i];
+            if (s is null)
+            {
+                errorDetail = $"Null ResourceBucketState at index {i} in saved InventoryLedger.";
+                return false;
+            }
+
             int idx = (int)s.Kind;
             if ((uint)idx >= ResourceCount || seen[idx])
             {

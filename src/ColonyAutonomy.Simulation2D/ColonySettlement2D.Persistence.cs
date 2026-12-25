@@ -185,7 +185,8 @@ public sealed partial class ColonySettlement2D
                 !float.IsFinite(p.Energy) || !float.IsFinite(p.Mood) || !float.IsFinite(p.Social) ||
                 p.X < 0f || p.Y < 0f || p.X > doc.MapWidth || p.Y > doc.MapHeight ||
                 p.Health < 0f || p.Hunger < 0f || p.Energy < 0f || p.Mood < 0f || p.Social < 0f ||
-                p.TicksWithoutFood < 0 || p.PathCursor < 0 || p.CarriedAmount < 0)
+                p.TicksWithoutFood < 0 || p.PathCursor < 0 || p.CarriedAmount < 0 ||
+                (p.CarriedCargo == CargoKind.None && p.CarriedAmount > 0))
             {
                 errorDetail = $"Corrupted coordinates or metrics for PawnId {p.PawnId}.";
                 return false;
@@ -629,7 +630,9 @@ public sealed partial class ColonySettlement2D
 
         if (isLegacyV1)
         {
-            p.IsFemale = arch.IsFemale;
+            p.IsFemale = index < SimulationCatalog.StarterSixArchetypes.Length
+                ? arch.IsFemale
+                : SimulationCatalog.ExtendedPioneerNames[(index - SimulationCatalog.StarterSixArchetypes.Length) % SimulationCatalog.ExtendedPioneerNames.Length].IsFemale;
         }
 
         if (p.TraitPrimary == PioneerTrait.None)

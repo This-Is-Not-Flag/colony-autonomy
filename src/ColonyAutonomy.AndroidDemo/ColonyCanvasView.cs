@@ -449,20 +449,22 @@ public sealed class ColonyCanvasView : View, ScaleGestureDetector.IOnScaleGestur
             ? $"{_session.Localization.T("CA.Demo.Hud.OffscreenCrisis")}{arrow}"
             : $"{arrow}{_session.Localization.T("CA.Demo.Hud.OffscreenCrisis")}";
 
-        _cuePaint.TextSize = 26f;
-        float pillW = _cuePaint.MeasureText(label) + 34f;
-        float pillH = 54f;
+        float density = Resources?.DisplayMetrics?.Density ?? 2.5f;
+        _cuePaint.TextSize = Math.Max(26f, 12.5f * density);
+        float pillW = _cuePaint.MeasureText(label) + (28f * density);
+        float pillH = Math.Max(54f, 48f * density);
         float px = Math.Clamp(tx - (pillW * 0.5f), minVisX, Math.Max(minVisX, maxVisX - pillW));
         float py = Math.Clamp(ty - (pillH * 0.5f), minVisY, Math.Max(minVisY, maxVisY - pillH));
         _offscreenPillRect.Set(px, py, px + pillW, py + pillH);
 
+        float cornerR = pillH * 0.42f;
         _fillPaint.Color = Color.Argb((int)(215 + (35 * pulse)), 176, 42, 38);
-        canvas.DrawRoundRect(_offscreenPillRect, 22f, 22f, _fillPaint);
+        canvas.DrawRoundRect(_offscreenPillRect, cornerR, cornerR, _fillPaint);
         _strokePaint.Color = Color.Rgb(252, 220, 146);
-        _strokePaint.StrokeWidth = 2.6f;
-        canvas.DrawRoundRect(_offscreenPillRect, 22f, 22f, _strokePaint);
+        _strokePaint.StrokeWidth = Math.Max(2.6f, 1.4f * density);
+        canvas.DrawRoundRect(_offscreenPillRect, cornerR, cornerR, _strokePaint);
         _cuePaint.Color = Color.Rgb(255, 250, 240);
-        canvas.DrawText(label, _offscreenPillRect.CenterX(), _offscreenPillRect.CenterY() + 9f, _cuePaint);
+        canvas.DrawText(label, _offscreenPillRect.CenterX(), _offscreenPillRect.CenterY() + (_cuePaint.TextSize * 0.35f), _cuePaint);
     }
 
     private void DrawWaterRipples(Canvas canvas, ColonySettlement2D world, float originX, float originY, float tilePx, long tick)

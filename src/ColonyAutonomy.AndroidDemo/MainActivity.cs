@@ -48,12 +48,14 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
     private static readonly Color SurfaceControlMuted = Color.Rgb(34, 41, 36);
     private static readonly Color BorderSubtle = Color.Rgb(74, 88, 76);
     private static readonly Color AccentGold = Color.Rgb(216, 166, 90);
-    private static readonly Color AccentMoss = Color.Rgb(76, 130, 92);
+    private static readonly Color AccentMoss = Color.Rgb(52, 106, 70);
     private static readonly Color AccentCrisis = Color.Rgb(186, 70, 60);
     private static readonly Color TextPrimary = Color.Rgb(244, 240, 228);
     private static readonly Color TextDarkInk = Color.Rgb(22, 26, 20);
     private static readonly Color TextSecondary = Color.Rgb(192, 198, 184);
     private static readonly Color TextAccentWarm = Color.Rgb(242, 208, 136);
+    private static readonly Color TextCrisisLight = Color.Rgb(255, 168, 158);
+    private static readonly Color TextPositiveLight = Color.Rgb(154, 228, 174);
 
     private readonly Dictionary<Button, (int Argb, bool Selected)> _buttonStyleCache = [];
     private int _lastBannerBgArgb = int.MinValue;
@@ -135,6 +137,7 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
 
     // Goals sheet
     private TextView _goalsActiveProjectText = null!;
+    private TextView _goalsDescText = null!;
     private Button _btnGoalSurvival = null!;
     private Button _btnGoalMilitary = null!;
     private Button _btnModeObserver = null!;
@@ -177,7 +180,7 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
     private LinearLayout _inspectActionsRow = null!;
     private Button _btnInspectFollow = null!;
     private Button _btnInspectCancelBuild = null!;
-    private HorizontalScrollView _inspectOrderScroll = null!;
+    private LinearLayout _inspectOrderBox = null!;
     private Button _btnOrderAuto = null!;
     private Button _btnOrderGather = null!;
     private Button _btnOrderBuild = null!;
@@ -465,7 +468,7 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
             Gravity = GravityFlags.CenterVertical,
             LayoutParameters = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WrapContent, ViewGroup.LayoutParams.WrapContent),
         };
-        _calendarAndGoalText.SetMinHeight(Dp(40));
+        _calendarAndGoalText.SetMinHeight(Dp(48));
         _calendarAndGoalText.SetTextColor(TextAccentWarm);
         _calendarAndGoalText.SetTypeface(Typeface.DefaultBold, TypefaceStyle.Bold);
         _calendarAndGoalText.SetPadding(0, Dp(2), Dp(8), Dp(2));
@@ -478,7 +481,7 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
             Gravity = GravityFlags.End | GravityFlags.CenterVertical,
             LayoutParameters = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1.0f),
         };
-        _coreResourcesText.SetMinHeight(Dp(40));
+        _coreResourcesText.SetMinHeight(Dp(48));
         _coreResourcesText.SetTextColor(TextPrimary);
         _coreResourcesText.SetPadding(Dp(4), Dp(2), 0, Dp(2));
         _coreResourcesText.Click += (_, _) => OpenSheet(ActiveSheet.Overview);
@@ -860,15 +863,15 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
         goalRow.AddView(_btnGoalMilitary);
         panel.AddView(goalRow);
 
-        var goalDesc = new TextView(this) { TextSize = 12.0f };
-        goalDesc.SetTextColor(TextSecondary);
-        goalDesc.SetPadding(0, Dp(4), 0, Dp(8));
+        _goalsDescText = new TextView(this) { TextSize = 12.0f };
+        _goalsDescText.SetTextColor(TextSecondary);
+        _goalsDescText.SetPadding(0, Dp(4), 0, Dp(8));
         _localizedRefreshCallbacks.Add(() =>
         {
             bool isMil = _session.Planner.Policy.PrimaryProfile == ProfileId.MilitaryPower;
-            goalDesc.Text = _session.Localization.T(isMil ? "CA.Demo.Goal.MilitaryDesc" : "CA.Demo.Goal.SurvivalDesc");
+            _goalsDescText.Text = _session.Localization.T(isMil ? "CA.Demo.Goal.MilitaryDesc" : "CA.Demo.Goal.SurvivalDesc");
         });
-        panel.AddView(goalDesc);
+        panel.AddView(_goalsDescText);
 
         panel.AddView(MakeSectionLabel("CA.Demo.Section.Mode"));
         AddChipGrid(
@@ -1210,22 +1213,17 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
         _inspectActionsRow.AddView(_btnInspectCancelBuild);
         card.AddView(_inspectActionsRow);
 
-        _inspectOrderScroll = new HorizontalScrollView(this)
+        _inspectOrderBox = new LinearLayout(this)
         {
-            HorizontalScrollBarEnabled = false,
+            Orientation = Orientation.Vertical,
             LayoutParameters = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent),
         };
-        var orderRow = MakeHorizontalRow();
-        _btnOrderAuto = MakeActionChip("CA.Demo.Order.Autonomous", SurfaceControl, () => ApplyInhabitantOrder(InhabitantManualOrder.Autonomous));
-        _btnOrderGather = MakeActionChip("CA.Demo.Order.FocusGather", SurfaceControl, () => ApplyInhabitantOrder(InhabitantManualOrder.FocusGather));
-        _btnOrderBuild = MakeActionChip("CA.Demo.Order.FocusBuild", SurfaceControl, () => ApplyInhabitantOrder(InhabitantManualOrder.FocusBuild));
-        _btnOrderRest = MakeActionChip("CA.Demo.Order.RestAndHeal", SurfaceControl, () => ApplyInhabitantOrder(InhabitantManualOrder.RestAndHeal));
-        orderRow.AddView(_btnOrderAuto);
-        orderRow.AddView(_btnOrderGather);
-        orderRow.AddView(_btnOrderBuild);
-        orderRow.AddView(_btnOrderRest);
-        _inspectOrderScroll.AddView(orderRow);
-        card.AddView(_inspectOrderScroll);
+        _btnOrderAuto = MakeActionChip("CA.Demo.Order.Autonomous", SurfaceControl, () => ApplyInhabitantOrder(InhabitantManualOrder.Autonomous), 1f);
+        _btnOrderGather = MakeActionChip("CA.Demo.Order.FocusGather", SurfaceControl, () => ApplyInhabitantOrder(InhabitantManualOrder.FocusGather), 1f);
+        _btnOrderBuild = MakeActionChip("CA.Demo.Order.FocusBuild", SurfaceControl, () => ApplyInhabitantOrder(InhabitantManualOrder.FocusBuild), 1f);
+        _btnOrderRest = MakeActionChip("CA.Demo.Order.RestAndHeal", SurfaceControl, () => ApplyInhabitantOrder(InhabitantManualOrder.RestAndHeal), 1f);
+        AddChipGrid(_inspectOrderBox, columns: 2, _btnOrderAuto, _btnOrderGather, _btnOrderBuild, _btnOrderRest);
+        card.AddView(_inspectOrderBox);
 
         _inspectHistoryText = new TextView(this) { TextSize = 11.5f };
         _inspectHistoryText.SetTextColor(TextSecondary);
@@ -1613,6 +1611,7 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
         _goalsActiveProjectText.Text = $"{tryText} — {whyText}\n{stateText}";
 
         bool isMil = _session.Planner.Policy.PrimaryProfile == ProfileId.MilitaryPower;
+        _goalsDescText.Text = loc.T(isMil ? "CA.Demo.Goal.MilitaryDesc" : "CA.Demo.Goal.SurvivalDesc");
         StyleButton(_btnGoalSurvival, !isMil ? AccentMoss : SurfaceControl, !isMil);
         StyleButton(_btnGoalMilitary, isMil ? AccentGold : SurfaceControl, isMil);
 
@@ -1668,7 +1667,7 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
                 Text = $"{p.GetLocalizedName(loc.CurrentLanguageCode)} · {loc.T(p.RoleTitleKey)} ({traits}){alertBadge}",
                 TextSize = 13.5f,
             };
-            head.SetTextColor(p.IsBleedingCritically ? AccentCrisis : TextAccentWarm);
+            head.SetTextColor(p.IsBleedingCritically ? TextCrisisLight : TextAccentWarm);
             head.SetTypeface(Typeface.DefaultBold, TypefaceStyle.Bold);
             row.AddView(head);
 
@@ -1711,7 +1710,7 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
         if (anyDead)
         {
             var fallenHdr = new TextView(this) { Text = loc.T("CA.Demo.People.FallenHeader"), TextSize = 12.5f };
-            fallenHdr.SetTextColor(AccentCrisis);
+            fallenHdr.SetTextColor(TextCrisisLight);
             fallenHdr.SetTypeface(Typeface.DefaultBold, TypefaceStyle.Bold);
             fallenHdr.SetPadding(0, Dp(8), 0, Dp(4));
             _peopleListContainer.AddView(fallenHdr);
@@ -1795,8 +1794,15 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
 
             string ts = ColonyChronicle.FormatTimestamp(entry.GameTick, _session.Localization);
             string body = ColonyChronicle.FormatEntryText(entry, _session.Localization);
+            Color timestampColor = entry.Priority switch
+            {
+                ChroniclePriority.Critical => TextCrisisLight,
+                ChroniclePriority.Milestone => TextAccentWarm,
+                ChroniclePriority.Action => TextPositiveLight,
+                _ => TextSecondary,
+            };
             var timeTv = new TextView(this) { Text = $"{badge}{ts}", TextSize = 11.0f };
-            timeTv.SetTextColor(accent == BorderSubtle ? TextSecondary : accent);
+            timeTv.SetTextColor(timestampColor);
             timeTv.SetTypeface(Typeface.DefaultBold, TypefaceStyle.Bold);
             row.AddView(timeTv);
 
@@ -1836,7 +1842,7 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
         if (string.IsNullOrEmpty(autoPath))
         {
             var errTv = new TextView(this) { Text = loc.T("CA.Demo.Status.StorageUnavailable"), TextSize = 13.0f };
-            errTv.SetTextColor(AccentCrisis);
+            errTv.SetTextColor(TextCrisisLight);
             _savesListContainer.AddView(errTv);
             return;
         }
@@ -1873,14 +1879,14 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
             ? loc.T("CA.Demo.Menu.EmptySlot")
             : (summary.IsCorrupted ? $"[!] {loc.T("CA.Demo.Menu.CorruptedSlot")}" : FormatSlotMeta(summary));
         var metaTv = new TextView(this) { Text = meta, TextSize = 12.0f };
-        metaTv.SetTextColor(summary.IsCorrupted ? AccentCrisis : TextSecondary);
+        metaTv.SetTextColor(summary.IsCorrupted ? TextCrisisLight : TextSecondary);
         metaTv.SetPadding(0, Dp(2), 0, Dp(8));
         card.AddView(metaTv);
 
         var row = MakeHorizontalRow();
         if (allowSaveInto)
         {
-            var btnSave = MakeActionChip("CA.Demo.Btn.Save", AccentMoss, () =>
+            var btnSave = MakeLiteralButton(loc.T("CA.Demo.Btn.Save"), AccentMoss, () =>
             {
                 if (summary.Exists)
                 {
@@ -1899,7 +1905,7 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
 
         if (summary.Exists && !summary.IsCorrupted)
         {
-            var btnLoad = MakeActionChip("CA.Demo.Btn.Load", SurfaceControl, () =>
+            var btnLoad = MakeLiteralButton(loc.T("CA.Demo.Btn.Load"), SurfaceControl, () =>
             {
                 if (_session.TryLoadFromFileWithBackupFallback(summary.FilePath, out bool fromBak))
                 {
@@ -2057,7 +2063,7 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
         _inspectActionsRow.Visibility = ViewStates.Gone;
         _btnInspectFollow.Visibility = ViewStates.Gone;
         _btnInspectCancelBuild.Visibility = ViewStates.Gone;
-        _inspectOrderScroll.Visibility = ViewStates.Gone;
+        _inspectOrderBox.Visibility = ViewStates.Gone;
         _inspectHistoryText.Visibility = ViewStates.Gone;
 
         switch (target.Kind)
@@ -2104,7 +2110,7 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
                     StyleButton(_btnOrderGather, p.ManualOrder == InhabitantManualOrder.FocusGather ? AccentGold : SurfaceControl, p.ManualOrder == InhabitantManualOrder.FocusGather);
                     StyleButton(_btnOrderBuild, p.ManualOrder == InhabitantManualOrder.FocusBuild ? AccentGold : SurfaceControl, p.ManualOrder == InhabitantManualOrder.FocusBuild);
                     StyleButton(_btnOrderRest, p.ManualOrder == InhabitantManualOrder.RestAndHeal ? AccentGold : SurfaceControl, p.ManualOrder == InhabitantManualOrder.RestAndHeal);
-                    _inspectOrderScroll.Visibility = ViewStates.Visible;
+                    _inspectOrderBox.Visibility = ViewStates.Visible;
                 }
 
                 if (p.PersonalHistory.Count > 0)
@@ -2520,13 +2526,15 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
             LayoutParameters = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent),
         };
 
-    /// <summary>Responsive wrapped button grid — eliminates hidden horizontal clipping across Goals &amp; Settings!</summary>
+    /// <summary>Responsive wrapped button grid — eliminates hidden horizontal clipping across Goals, Settings &amp; Inspect!</summary>
     private void AddChipGrid(LinearLayout parent, int columns, params View[] chips)
     {
         int cols = Math.Max(1, columns);
         for (int i = 0; i < chips.Length; i += cols)
         {
             var row = MakeHorizontalRow();
+            row.BaselineAligned = false;
+            row.SetGravity(GravityFlags.CenterVertical);
             for (int c = 0; c < cols; c++)
             {
                 int idx = i + c;
@@ -2576,9 +2584,8 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
         btn.Click += (_, _) => onClick();
         _localizedRefreshCallbacks.Add(() =>
         {
-            string txt = _session.Localization.T(localizationKey);
-            btn.Text = txt;
-            btn.ContentDescription = txt;
+            // Leave ContentDescription null so Android TalkBack always announces live dynamic btn.Text!
+            btn.Text = _session.Localization.T(localizationKey);
         });
         return btn;
     }
