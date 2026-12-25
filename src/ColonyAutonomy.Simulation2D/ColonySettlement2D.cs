@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using ColonyAutonomy.Adapter;
 using ColonyAutonomy.Core.Abstractions;
 using ColonyAutonomy.Core.Commands;
+using ColonyAutonomy.Core.Policy;
 using ColonyAutonomy.Core.Primitives;
 using ColonyAutonomy.Core.State;
 
@@ -11,55 +12,40 @@ namespace ColonyAutonomy.Simulation2D;
 /// <summary>
 /// Original clean-room 2D settlement simulation implementing Colony Autonomy's real
 /// <see cref="IGameWorldReader"/>, <see cref="IMainThreadActionSink"/>, <see cref="IPort17RuntimeBridge"/>,
-/// and <see cref="ISaveStatePersistenceBridge"/> ports so the standalone Android prototype runs directly on
-/// <see cref="ColonyAutonomy.Core"/>, <see cref="ColonyAutonomy.Adapter"/>, and <see cref="ColonyAutonomy.Observer"/>.
+/// and <see cref="ISaveStatePersistenceBridge"/> ports with obstacle-aware bounded A* pathfinding,
+/// conserved discrete-portion inventory accounting, typed job reservations, and honest mortality.
 /// </summary>
-public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink, IPort17RuntimeBridge, ISaveStatePersistenceBridge
+public sealed partial class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink, IPort17RuntimeBridge, ISaveStatePersistenceBridge
 {
-    public const int DefaultWidth = 32;
-    public const int DefaultHeight = 24;
+    public const int DefaultWidth = SimulationCatalog.DefaultMapWidth;
+    public const int DefaultHeight = SimulationCatalog.DefaultMapHeight;
     public const int ShelterCabinMaterialCost = 40;
     public const int WatchtowerMaterialCost = 45;
     public const int MaxActiveFires = 8;
     public const int MaxActiveRaiders = 6;
     public const int FloatingCueCapacity = 24;
 
-    private static readonly (string En, string Ru)[] PioneerNames =
-    [
-        ("Elena", "Елена"),
-        ("Tarek", "Тарек"),
-        ("Nora", "Нора"),
-        ("Bram", "Брам"),
-        ("Mila", "Мила"),
-        ("Soren", "Сорен"),
-        ("Anya", "Аня"),
-        ("Kael", "Каэль"),
-        ("Vera", "Вера"),
-        ("Orin", "Орин"),
-        ("Lina", "Лина"),
-        ("Dax", "Дакс"),
-        ("Iris", "Ирис"),
-        ("Marek", "Марек"),
-        ("Tessa", "Тесса"),
-        ("Lukas", "Лукас"),
-    ];
-
     private readonly IncrementalColonistObserver _observer = new();
     private readonly Dictionary<string, string> _modPersistence = new(StringComparer.Ordinal);
     private readonly List<Inhabitant2D> _inhabitants = new(64);
-    private readonly List<Structure2D> _structures = new(96);
-    private readonly List<ResourceNode2D> _resourceNodes = new(64);
+    private readonly List<Structure2D> _structures = new(128);
+    private readonly List<ResourceNode2D> _resourceNodes = new(96);
     private readonly List<FireHazard2D> _fires = new(MaxActiveFires);
     private readonly List<Raider2D> _raiders = new(MaxActiveRaiders);
     private readonly FloatingCue2D[] _floatingCues = new FloatingCue2D[FloatingCueCapacity];
     private readonly ColonyChronicle _chronicle = new();
+    private readonly WorldNavigation2D _navigation = new();
+    private readonly InventoryLedger _ledger = new();
+    private readonly JobCoordinator2D _jobs = new();
+    private readonly List<GridTile> _pathScratch = new(WorldNavigation2D.MaxPathWaypoints);
+
+    private bool _foodUrgencyActive;
     private bool _foodShortageActive;
 
     private byte[] _terrain = new byte[DefaultWidth * DefaultHeight];
     private PawnObservationSample[] _rosterScratch = [];
     private int _cueCursor;
     private int _nextEntityId = 1;
-    private int _regrowCounterTicks;
     private uint _rngState = 0x5EED1234U;
 
     private WorldId _worldId;
@@ -74,6 +60,10 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
     public SettlementPreset Preset { get; private set; }
     public int TerrainLayoutVersion { get; private set; }
     public ColonyChronicle Chronicle => _chronicle;
+    public WorldNavigation2D Navigation => _navigation;
+    public InventoryLedger Ledger => _ledger;
+    public JobCoordinator2D Jobs => _jobs;
+    public StartReachabilityReport LastStartReachability { get; private set; }
 
     public WorldId WorldId => _worldId;
     public MapId MapId => _mapId;
@@ -96,13 +86,75 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
         }
     }
 
-    public int CookedMeals { get; set; }
-    public float RawFoodNutrition { get; set; }
-    public int MedicineUnits { get; set; }
-    public int WoodStockpile { get; set; }
-    public int StoneStockpile { get; set; }
+    // Settlement geometry anchors (adapt automatically between 48x40 new worlds and 32x24 legacy saves)
+    public float SettlementCenterX => MapWidth <= 36 ? 15.0f : (MapWidth * 0.46f);
+    public float SettlementCenterY => MapHeight <= 28 ? 11.5f : (MapHeight * 0.48f);
+
+    public int GetCreekCenterTileX(int y)
+    {
+        if (MapWidth <= 36)
+        {
+            return 27 + (int)MathF.Round(MathF.Sin(y * 0.35f) * 1.4f);
+        }
+
+        float seedPhase = ((Seed & 31) * 0.14f);
+        int baseX = MapWidth - 10;
+        return Math.Clamp(baseX + (int)MathF.Round(MathF.Sin((y * 0.24f) + seedPhase) * 1.8f), MapWidth - 13, MapWidth - 6);
+    }
+
+    public (int MinX, int MinY, int MaxX, int MaxY) GetFertileZoneBounds()
+    {
+        if (MapWidth <= 36)
+        {
+            return (8, 13, 14, 18);
+        }
+
+        int cx = (int)MathF.Floor(SettlementCenterX);
+        int cy = (int)MathF.Floor(SettlementCenterY);
+        return (cx - 10, cy + 3, cx + 1, cy + 10);
+    }
+
+    // Conserved discrete inventory facades
+    public int CookedMeals
+    {
+        get => _ledger.GetAvailable(ResourceKind.CookedMeal);
+        set => _ledger.AdjustAvailableExplicit(ResourceKind.CookedMeal, value, _gameTick, "setter_cooked");
+    }
+
+    public int RawFoodPortions
+    {
+        get => _ledger.GetAvailable(ResourceKind.RawFood);
+        set => _ledger.AdjustAvailableExplicit(ResourceKind.RawFood, value, _gameTick, "setter_raw");
+    }
+
+    public float RawFoodNutrition
+    {
+        get => _ledger.GetAvailable(ResourceKind.RawFood);
+        set => _ledger.AdjustAvailableExplicit(ResourceKind.RawFood, Math.Max(0, (int)MathF.Round(value)), _gameTick, "setter_raw_compat");
+    }
+
+    public int MedicineUnits
+    {
+        get => _ledger.GetAvailable(ResourceKind.Medicine);
+        set => _ledger.AdjustAvailableExplicit(ResourceKind.Medicine, value, _gameTick, "setter_med");
+    }
+
+    public int WoodStockpile
+    {
+        get => _ledger.GetAvailable(ResourceKind.Wood);
+        set => _ledger.AdjustAvailableExplicit(ResourceKind.Wood, value, _gameTick, "setter_wood");
+    }
+
+    public int StoneStockpile
+    {
+        get => _ledger.GetAvailable(ResourceKind.Stone);
+        set => _ledger.AdjustAvailableExplicit(ResourceKind.Stone, value, _gameTick, "setter_stone");
+    }
+
     public int TotalBuildingMaterials => WoodStockpile + StoneStockpile;
     public int ActiveMealBills { get; set; }
+    public bool FoodUrgencyActive => _foodUrgencyActive;
+    public bool FoodShortageActive => _foodShortageActive;
 
     public bool CiviliansSheltered { get; private set; }
     public bool DefendersDrafted { get; private set; }
@@ -116,6 +168,7 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
     public int TotalStructuresBuilt { get; private set; }
     public int TotalRaidersRepelled { get; private set; }
     public int TotalResourcesGathered { get; private set; }
+    public int TotalColonistDeaths { get; private set; }
 
     // Bridge properties (used by PerformanceProfileCoordinator)
     public bool IsPort17RuntimePresent { get; set; } = true;
@@ -163,13 +216,13 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
                         ColonyCapabilityFlags.Trading |
                         ColonyCapabilityFlags.Diplomacy;
         _nextEntityId = 1;
-        _regrowCounterTicks = 0;
 
         _inhabitants.Clear();
         _structures.Clear();
         _resourceNodes.Clear();
         _fires.Clear();
         _raiders.Clear();
+        _jobs.Clear();
         Array.Clear(_floatingCues, 0, _floatingCues.Length);
         _modPersistence.Clear();
 
@@ -180,65 +233,108 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
         TotalStructuresBuilt = 0;
         TotalRaidersRepelled = 0;
         TotalResourcesGathered = 0;
+        TotalColonistDeaths = 0;
         CiviliansSheltered = false;
         DefendersDrafted = false;
         ActiveWorkFocus = WorkFocusTarget.None;
         ManualWorkDirective = WorkDirectiveOverride.Auto;
 
-        BuildTerrain();
+        BuildValleyTerrain();
+
         int popCount = GetColonistCountForPreset(preset);
+        int hubX = (int)MathF.Floor(SettlementCenterX);
+        int hubY = (int)MathF.Floor(SettlementCenterY);
 
-        // Core settlement hub structures
-        AddStructure(StructureKind.StockpileDepot, 15, 11, isBlueprint: false);
-        AddStructure(StructureKind.HearthKitchen, 13, 11, isBlueprint: false);
-        AddStructure(StructureKind.MedicalTent, 17, 11, isBlueprint: false);
+        // Core village hub structures with generous walking lanes between them
+        AddStructure(StructureKind.StockpileDepot, hubX, hubY, isBlueprint: false);
+        AddStructure(StructureKind.HearthKitchen, hubX - 3, hubY, isBlueprint: false);
+        AddStructure(StructureKind.MedicalTent, hubX + 3, hubY, isBlueprint: false);
 
-        // Initial fertile crop plots south-west of hearth
-        AddStructure(StructureKind.CropPlot, 10, 14, isBlueprint: false, initialGrowth: 0.45f);
-        AddStructure(StructureKind.CropPlot, 11, 14, isBlueprint: false, initialGrowth: 0.70f);
-        AddStructure(StructureKind.CropPlot, 12, 14, isBlueprint: false, initialGrowth: 0.25f);
-        if (popCount >= 15)
+        // Additional hearths for larger stress presets (1 hearth handles ~6-9 villagers cleanly)
+        int extraHearths = popCount <= 6 ? 0 : Math.Min(4, (popCount - 1) / 10);
+        for (int h = 0; h < extraHearths; h++)
         {
-            AddStructure(StructureKind.CropPlot, 10, 15, isBlueprint: false, initialGrowth: 0.55f);
-            AddStructure(StructureKind.CropPlot, 11, 15, isBlueprint: false, initialGrowth: 0.35f);
-            AddStructure(StructureKind.CropPlot, 12, 15, isBlueprint: false, initialGrowth: 0.60f);
+            int hx = hubX - 5 - (h * 2);
+            int hy = hubY - (h % 2 == 0 ? 0 : 2);
+            if (hx >= 5 && !IsTileOccupied(hx, hy))
+            {
+                AddStructure(StructureKind.HearthKitchen, hx, hy, isBlueprint: false);
+            }
         }
 
-        // Starter shelter cabins (deliberately below bed capacity so autonomous construction activates visibly!)
+        // Renewable fertile crop plots (8 staggered plots for Starter6; scaled for larger presets)
+        (int fMinX, int fMinY, int fMaxX, int fMaxY) = GetFertileZoneBounds();
+        int desiredPlots = popCount <= 6
+            ? SimulationCatalog.StarterCropPlotsFor6
+            : Math.Min((fMaxX - fMinX + 1) * (fMaxY - fMinY + 1), (int)MathF.Ceiling(popCount * 1.35f));
+
+        float[] starterStagger = [0.95f, 0.86f, 0.74f, 0.62f, 0.50f, 0.38f, 0.26f, 0.16f];
+        int placedPlots = 0;
+        for (int py = fMinY; py <= fMaxY && placedPlots < desiredPlots; py++)
+        {
+            for (int px = fMinX; px <= fMaxX && placedPlots < desiredPlots; px++)
+            {
+                if (IsTileOccupied(px, py) || GetTerrain(px, py) == TerrainKind.WaterCreek) continue;
+                float g = placedPlots < starterStagger.Length
+                    ? starterStagger[placedPlots]
+                    : 0.14f + ((placedPlots % 8) * 0.11f);
+                AddStructure(StructureKind.CropPlot, px, py, isBlueprint: false, initialGrowth: Math.Clamp(g, 0.12f, 0.96f), isSown: true);
+                placedPlots++;
+            }
+        }
+
+        // Starter shelter cabins (Starter6 starts with 1 cabin = 2/6 beds so shelter expansion starts immediately!)
         int starterCabins = popCount <= 6 ? 1 : Math.Max(2, (popCount / 3) - 1);
-        int[,] cabinSlots =
+        int[,] cabinOffsets =
         {
-            { 12, 8 }, { 15, 8 }, { 18, 8 }, { 12, 6 }, { 15, 6 }, { 18, 6 },
-            { 20, 8 }, { 20, 11 }, { 20, 14 }, { 9, 8 }, { 9, 11 }, { 14, 15 },
-            { 16, 15 }, { 18, 15 }, { 22, 8 }, { 22, 11 }, { 22, 14 }, { 7, 8 },
-            { 7, 11 }, { 7, 14 }, { 10, 6 }, { 20, 6 }, { 12, 17 }, { 15, 17 },
+            { -2, -4 }, { 2, -4 }, { 5, -4 }, { -5, -4 },
+            { -2, -7 }, { 2, -7 }, { 5, -7 }, { -5, -7 },
+            { 7, -1 }, { 7, 2 }, { 7, -4 }, { -7, -2 },
+            { -7, 1 }, { 4, 4 }, { 7, 5 }, { 10, -2 },
+            { 10, 1 }, { 10, 4 }, { -8, -6 }, { 8, -7 },
+            { 0, -9 }, { -4, -9 }, { 4, -9 }, { 8, -10 },
         };
-        int maxCabinsToPlace = Math.Min(starterCabins, cabinSlots.GetLength(0));
-        for (int i = 0; i < maxCabinsToPlace; i++)
+        int maxCabins = Math.Min(starterCabins, cabinOffsets.GetLength(0));
+        for (int i = 0; i < maxCabins; i++)
         {
-            AddStructure(StructureKind.ShelterCabin, cabinSlots[i, 0], cabinSlots[i, 1], isBlueprint: false);
+            int cx = hubX + cabinOffsets[i, 0];
+            int cy = hubY + cabinOffsets[i, 1];
+            if (cx >= 4 && cy >= 4 && cx < MapWidth - 12 && cy < MapHeight - 4 && !IsTileOccupied(cx, cy))
+            {
+                AddStructure(StructureKind.ShelterCabin, cx, cy, isBlueprint: false);
+            }
         }
 
-        // One initial perimeter watchtower on the north approach
-        AddStructure(StructureKind.Watchtower, 15, 4, isBlueprint: false);
+        // Initial north perimeter watchtower
+        AddStructure(StructureKind.Watchtower, hubX, Math.Max(5, hubY - 9), isBlueprint: false);
 
-        // Initial resource stockpiles (legitimate starting expedition supplies: ~7.5 days of rations so shelter construction leads)
-        WoodStockpile = Math.Max(60, popCount * 8);
-        StoneStockpile = Math.Max(30, popCount * 4);
-        CookedMeals = Math.Max(28, popCount * 6);
-        RawFoodNutrition = Math.Max(36.0f, popCount * 6.0f);
-        MedicineUnits = Math.Max(6, popCount);
+        // Paint worn footpaths connecting central courtyard to starter cabins, farm edge, watchtower & creek ford
+        PaintStarterPaths(hubX, hubY);
+
+        // Initial expedition inventory (~3 days of normal food consumption + starting building supplies)
+        int startWood = popCount <= 6 ? 48 : Math.Max(60, popCount * 9);
+        int startStone = popCount <= 6 ? 24 : Math.Max(30, popCount * 5);
+        int startCooked = popCount * SimulationCatalog.StarterCookedMealsPerColonist; // 24 for Starter6
+        int startRaw = popCount * SimulationCatalog.StarterRawFoodPerColonist;        // 12 for Starter6 => 36 total
+        int startMed = Math.Max(6, popCount + 2);
+        _ledger.Reset(startWood, startStone, startRaw, startCooked, startMed, _gameTick);
         ActiveMealBills = 1;
 
-        PopulateResourceNodes();
-        SpawnInhabitants(popCount);
+        PopulateResourceNodes(hubX, hubY);
+        RebuildNavigationGrid();
+        SpawnInhabitants(popCount, hubX, hubY);
+
+        // Guarantee valid walkable start reachability on every seed
+        EnsureReachableStart(hubX, hubY);
 
         _rosterScratch = new PawnObservationSample[_inhabitants.Count];
         SyncRosterScratch();
         PrimeObserverFullCycle();
 
+        _foodUrgencyActive = false;
         _foodShortageActive = false;
         TerrainLayoutVersion++;
+
         _chronicle.Clear();
         _chronicle.Record(
             0L,
@@ -249,8 +345,8 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
             paramB: CountEnclosedBeds(),
             focusKind: InspectionTargetKind.Structure,
             focusEntityId: _structures[0].Id,
-            focusX: 15.5f,
-            focusY: 11.5f,
+            focusX: hubX + 0.5f,
+            focusY: hubY + 0.5f,
             cooldownTicks: 0L);
     }
 
@@ -264,6 +360,27 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
         return (TerrainKind)_terrain[(y * MapWidth) + x];
     }
 
+    /// <summary>Sets a tile's terrain (used by obstacle test fixtures and world editing) and invalidates navigation paths.</summary>
+    public void SetTerrainTile(int x, int y, TerrainKind kind)
+    {
+        if (x < 0 || y < 0 || x >= MapWidth || y >= MapHeight) return;
+        _terrain[(y * MapWidth) + x] = (byte)kind;
+        RebuildNavigationGrid();
+        TerrainLayoutVersion++;
+    }
+
+    public void RebuildNavigationGrid()
+    {
+        _navigation.RebuildFromWorld(MapWidth, MapHeight, _terrain, _structures, _resourceNodes);
+    }
+
+    public float ComputeUsableFoodReserveDays()
+    {
+        float usablePortions = CookedMeals + (RawFoodPortions * SimulationCatalog.RawFoodNutritionEquivalence);
+        float dailyDemand = Math.Max(1, LivingColonistCount) * SimulationCatalog.MealsPerColonistPerDay;
+        return usablePortions / dailyDemand;
+    }
+
     public int CountEnclosedBeds(bool includeBlueprints = false)
     {
         int beds = 0;
@@ -272,7 +389,7 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
             Structure2D s = _structures[i];
             if (s.Kind == StructureKind.ShelterCabin && (!s.IsBlueprint || includeBlueprints))
             {
-                beds += 2;
+                beds += SimulationCatalog.GetStructureSpec(StructureKind.ShelterCabin).BedCapacity;
             }
         }
 
@@ -284,10 +401,7 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
         int count = 0;
         for (int i = 0; i < _structures.Count; i++)
         {
-            if (_structures[i].IsBlueprint)
-            {
-                count++;
-            }
+            if (_structures[i].IsBlueprint) count++;
         }
 
         return count;
@@ -299,10 +413,30 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
         for (int i = 0; i < _structures.Count; i++)
         {
             Structure2D s = _structures[i];
-            if (s.Kind == StructureKind.Watchtower && !s.IsBlueprint)
-            {
-                count++;
-            }
+            if (s.Kind == StructureKind.Watchtower && !s.IsBlueprint) count++;
+        }
+
+        return count;
+    }
+
+    public int CountCompletedHearths()
+    {
+        int count = 0;
+        for (int i = 0; i < _structures.Count; i++)
+        {
+            Structure2D s = _structures[i];
+            if (s.Kind == StructureKind.HearthKitchen && !s.IsBlueprint) count++;
+        }
+
+        return count;
+    }
+
+    public int CountCropPlots()
+    {
+        int count = 0;
+        for (int i = 0; i < _structures.Count; i++)
+        {
+            if (_structures[i].Kind == StructureKind.CropPlot) count++;
         }
 
         return count;
@@ -317,10 +451,7 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
 
     public float ComputeHostileThreatRatio()
     {
-        if (_raiders.Count == 0)
-        {
-            return 0.0f;
-        }
+        if (_raiders.Count == 0) return 0.0f;
 
         float totalHealth = 0.0f;
         for (int i = 0; i < _raiders.Count; i++)
@@ -328,7 +459,7 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
             totalHealth += Math.Max(0.0f, _raiders[i].Health);
         }
 
-        return Math.Clamp(totalHealth / Math.Max(2.0f, _inhabitants.Count * 0.35f), 0.15f, 1.0f);
+        return Math.Clamp(totalHealth / Math.Max(2.0f, Math.Max(1, LivingColonistCount) * 0.35f), 0.15f, 1.0f);
     }
 
     public int CountBleedingColonists()
@@ -337,10 +468,7 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
         for (int i = 0; i < _inhabitants.Count; i++)
         {
             Inhabitant2D p = _inhabitants[i];
-            if (p.IsLiving && p.IsBleedingCritically)
-            {
-                count++;
-            }
+            if (p.IsLiving && p.IsBleedingCritically) count++;
         }
 
         return count;
@@ -356,7 +484,6 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
         }
     }
 
-    /// <summary>Triggers a real fire outbreak inside the settlement (legitimate crisis test for observer autonomy).</summary>
     public FireHazard2D TriggerFireHazard()
     {
         if (_fires.Count >= MaxActiveFires)
@@ -364,16 +491,18 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
             return _fires[0];
         }
 
-        // Prefer a tile near hearth or cabins so the player sees firefighters respond quickly
-        int[] candidateXs = [14, 16, 13, 15, 11, 18, 12, 17];
-        int[] candidateYs = [12, 10, 9, 13, 12, 10, 10, 13];
-        int tx = 14;
-        int ty = 12;
-        for (int i = 0; i < candidateXs.Length; i++)
+        int hx = (int)MathF.Floor(SettlementCenterX);
+        int hy = (int)MathF.Floor(SettlementCenterY);
+        int[] offsetXs = [-1, 1, -2, 2, 0, 3, -3, 1];
+        int[] offsetYs = [1, -1, 1, 2, 2, -1, -1, 1];
+        int tx = hx - 1;
+        int ty = hy + 1;
+        for (int i = 0; i < offsetXs.Length; i++)
         {
-            int cx = candidateXs[(i + (int)(_gameTick % candidateXs.Length)) % candidateXs.Length];
-            int cy = candidateYs[(i + (int)(_gameTick % candidateYs.Length)) % candidateYs.Length];
-            if (!HasFireAt(cx, cy) && GetTerrain(cx, cy) != TerrainKind.WaterCreek)
+            int idx = (i + (int)(_gameTick % offsetXs.Length)) % offsetXs.Length;
+            int cx = Math.Clamp(hx + offsetXs[idx], 2, MapWidth - 4);
+            int cy = Math.Clamp(hy + offsetYs[idx], 2, MapHeight - 4);
+            if (!HasFireAt(cx, cy) && _navigation.IsWalkable(cx, cy))
             {
                 tx = cx;
                 ty = cy;
@@ -403,26 +532,28 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
         return fire;
     }
 
-    /// <summary>Spawns perimeter raiders and wounds one inhabitant so defense, sheltering, and doctoring visibly activate.</summary>
     public int TriggerPerimeterRaid()
     {
+        int hubX = (int)MathF.Floor(SettlementCenterX);
+        int hubY = (int)MathF.Floor(SettlementCenterY);
         int toSpawn = Math.Min(3, MaxActiveRaiders - _raiders.Count);
         for (int i = 0; i < toSpawn; i++)
         {
-            float rx = 2.0f + (NextFloat() * 3.0f);
-            float ry = 4.0f + (i * 6.5f) + (NextFloat() * 2.0f);
+            int spawnX = Math.Clamp(hubX - 12 + NextInt(3), 2, MapWidth - 4);
+            int spawnY = Math.Clamp(hubY - 6 + (i * 5) + NextInt(2), 2, MapHeight - 3);
+            GridTile safe = _navigation.FindNearestWalkableTile(spawnX + 0.5f, spawnY + 0.5f);
             _raiders.Add(new Raider2D
             {
                 Id = _nextEntityId++,
-                X = rx,
-                Y = Math.Clamp(ry, 2.0f, MapHeight - 3.0f),
+                X = safe.X + 0.5f,
+                Y = safe.Y + 0.5f,
                 Health = 1.0f,
-                TargetX = 15.0f,
-                TargetY = 11.0f,
+                TargetX = hubX + 0.5f,
+                TargetY = hubY + 0.5f,
             });
         }
 
-        // Wound one living non-bleeding inhabitant so medical triage visibly runs alongside perimeter defense
+        // Wound one living non-bleeding inhabitant so medical triage visibly activates
         for (int i = 0; i < _inhabitants.Count; i++)
         {
             Inhabitant2D p = _inhabitants[i];
@@ -431,6 +562,19 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
                 p.IsBleedingCritically = true;
                 p.NeedsMedicalTending = true;
                 p.Health = Math.Min(p.Health, 0.58f);
+                p.AppendPersonalHistory(_gameTick, "CA.History.Injured");
+                _chronicle.Record(
+                    _gameTick,
+                    ChroniclePriority.Critical,
+                    ChronicleEventKind.ColonistInjured,
+                    "CA.Chron.Injured",
+                    focusKind: InspectionTargetKind.Inhabitant,
+                    focusEntityId: p.PawnId,
+                    focusX: p.X,
+                    focusY: p.Y,
+                    cooldownTicks: 20L,
+                    subjectNameEn: p.DisplayNameEn,
+                    subjectNameRu: p.DisplayNameRu);
                 break;
             }
         }
@@ -454,14 +598,16 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
         return toSpawn;
     }
 
-    /// <summary>Places a legitimate material-costing manual blueprint (used by Observer/Assisted controls).</summary>
     public bool TryPlaceManualBlueprint(StructureKind kind, out string statusLocalizationKey)
     {
         if (kind == StructureKind.CropPlot)
         {
-            if (TryFindOpenTileNear(11, 14, preferFertile: true, out int fx, out int fy))
+            (int fMinX, int fMinY, _, _) = GetFertileZoneBounds();
+            if (TryFindOpenTileNear(fMinX + 3, fMinY + 2, preferFertile: true, out int fx, out int fy))
             {
-                AddStructure(StructureKind.CropPlot, fx, fy, isBlueprint: false, initialGrowth: 0.05f);
+                AddStructure(StructureKind.CropPlot, fx, fy, isBlueprint: false, initialGrowth: 0.0f, isSown: false);
+                RebuildNavigationGrid();
+                TerrainLayoutVersion++;
                 statusLocalizationKey = "CA.Demo.Status.BlueprintPlaced";
                 return true;
             }
@@ -470,38 +616,67 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
             return false;
         }
 
-        int cost = kind == StructureKind.Watchtower ? WatchtowerMaterialCost : ShelterCabinMaterialCost;
-        if (TotalBuildingMaterials < cost)
+        return TryPlaceStructureBlueprint(kind, out _, out statusLocalizationKey);
+    }
+
+    public bool TryCancelBlueprint(int structureId)
+    {
+        Structure2D? bp = FindStructureById(structureId);
+        if (bp is null || !bp.IsBlueprint)
         {
-            statusLocalizationKey = "CA.Demo.Status.NotEnoughMaterials";
             return false;
         }
 
-        int anchorX = kind == StructureKind.Watchtower ? 8 : 15;
-        int anchorY = kind == StructureKind.Watchtower ? 6 : 9;
-        bool perimeter = kind == StructureKind.Watchtower;
-        if (!TryFindBuildSlot(anchorX, anchorY, perimeter, out int bx, out int by))
+        // Cancel all active jobs targeting this blueprint cleanly
+        for (int i = _inhabitants.Count - 1; i >= 0; i--)
         {
-            statusLocalizationKey = "CA.Demo.Status.NoBuildSpace";
-            return false;
+            Inhabitant2D p = _inhabitants[i];
+            ActiveJob2D? job = _jobs.FindJobForPawn(p.PawnId);
+            if (job is not null && job.TargetEntityId == bp.Id)
+            {
+                CancelPawnJob(p, unreachable: false, reason: "blueprint_cancelled");
+            }
         }
 
-        ConsumeBuildingMaterials(cost);
-        AddStructure(kind, bx, by, isBlueprint: true);
-        Structure2D placedManual = _structures[_structures.Count - 1];
+        // Return all reserved & delivered materials back to Available (strict conservation!)
+        if (bp.ReservedWood > 0)
+        {
+            _ledger.TryReleaseReservationToAvailable(ResourceKind.Wood, bp.ReservedWood, _gameTick, bp.Id, "cancel_bp_res_wood");
+            bp.ReservedWood = 0;
+        }
+
+        if (bp.ReservedStone > 0)
+        {
+            _ledger.TryReleaseReservationToAvailable(ResourceKind.Stone, bp.ReservedStone, _gameTick, bp.Id, "cancel_bp_res_stone");
+            bp.ReservedStone = 0;
+        }
+
+        if (bp.DeliveredWood > 0)
+        {
+            _ledger.TryReleaseInProgressToAvailable(ResourceKind.Wood, bp.DeliveredWood, _gameTick, bp.Id, "cancel_bp_del_wood");
+            bp.DeliveredWood = 0;
+        }
+
+        if (bp.DeliveredStone > 0)
+        {
+            _ledger.TryReleaseInProgressToAvailable(ResourceKind.Stone, bp.DeliveredStone, _gameTick, bp.Id, "cancel_bp_del_stone");
+            bp.DeliveredStone = 0;
+        }
+
+        float fx = bp.TileX + 0.5f;
+        float fy = bp.TileY + 0.5f;
+        _structures.Remove(bp);
+        RebuildNavigationGrid();
+        TerrainLayoutVersion++;
+
         _chronicle.Record(
             _gameTick,
             ChroniclePriority.Action,
-            ChronicleEventKind.BlueprintPlaced,
-            kind == StructureKind.Watchtower ? "CA.Chron.BpTower" : "CA.Chron.BpCabin",
-            paramA: kind == StructureKind.Watchtower ? (int)MathF.Round(ComputePerimeterDefenseReadiness() * 100f) : CountEnclosedBeds(),
-            paramB: LivingColonistCount,
-            focusKind: InspectionTargetKind.Structure,
-            focusEntityId: placedManual.Id,
-            focusX: bx + 0.5f,
-            focusY: by + 0.5f,
-            cooldownTicks: 15L);
-        statusLocalizationKey = "CA.Demo.Status.BlueprintPlaced";
+            ChronicleEventKind.BlueprintCancelled,
+            "CA.Chron.BpCancelled",
+            focusX: fx,
+            focusY: fy,
+            cooldownTicks: 10L);
         return true;
     }
 
@@ -509,11 +684,12 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
     {
         for (int i = 0; i < _inhabitants.Count; i++)
         {
-            if (_inhabitants[i].PawnId == pawnId)
+            Inhabitant2D p = _inhabitants[i];
+            if (p.PawnId == pawnId)
             {
-                _inhabitants[i].ManualOrder = order;
-                _inhabitants[i].AssignedEntityId = -1;
-                _inhabitants[i].TaskProgress = 0.0f;
+                if (!p.IsLiving) return false;
+                p.ManualOrder = order;
+                CancelPawnJob(p, unreachable: false, reason: "manual_order_changed");
                 return true;
             }
         }
@@ -521,12 +697,10 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
         return false;
     }
 
-    /// <summary>
-    /// Advances the 2D settlement by one deterministic simulation tick (30 Hz baseline at 1x speed).
-    /// When <paramref name="autonomyActive"/> is false (Classic Mode or Emergency Stop), inhabitants only
-    /// execute basic personal rest/eating or explicit per-inhabitant manual orders.
-    /// </summary>
-    public void AdvanceTick(bool autonomyActive)
+    public void AdvanceTick(bool autonomyActive) =>
+        AdvanceTick(autonomyActive ? AutonomyOperatingMode.Observer : AutonomyOperatingMode.Classic, isEmergencyStopped: false);
+
+    public void AdvanceTick(AutonomyOperatingMode operatingMode, bool isEmergencyStopped)
     {
         _gameTick++;
 
@@ -544,28 +718,79 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
             }
         }
 
-        // 2. Grow crops gently on active CropPlots
+        // 2. Grow sown crops (fertility changes growth speed; unsown plots do not magically grow!)
         for (int i = 0; i < _structures.Count; i++)
         {
             Structure2D s = _structures[i];
-            if (s.Kind == StructureKind.CropPlot && !s.IsBlueprint && s.GrowthProgress < 1.0f)
+            if (s.Kind == StructureKind.CropPlot && !s.IsBlueprint && s.IsSown && s.GrowthProgress < 1.0f)
             {
-                float rate = GetTerrain(s.TileX, s.TileY) == TerrainKind.FertileSoil ? 0.0022f : 0.0014f;
-                s.GrowthProgress = Math.Min(1.0f, s.GrowthProgress + rate);
+                float mult = GetTerrain(s.TileX, s.TileY) == TerrainKind.FertileSoil
+                    ? 1.0f
+                    : SimulationCatalog.CropNonFertileGrowthMultiplier;
+                s.GrowthProgress = Math.Min(1.0f, s.GrowthProgress + (SimulationCatalog.CropGrowthRatePerTickFertile * mult));
             }
         }
 
-        // 3. Fire progression (slow spread if left unattended)
+        // 3. Explicit regrowth rules for renewable resource nodes (StoneBoulder is strictly FINITE!)
+        bool navChanged = false;
+        for (int i = 0; i < _resourceNodes.Count; i++)
+        {
+            ResourceNode2D n = _resourceNodes[i];
+            if (n.RemainingYield > 0 || n.Kind == ResourceNodeKind.StoneBoulder)
+            {
+                continue;
+            }
+
+            if (n.DepletedAtTick < 0L)
+            {
+                n.DepletedAtTick = _gameTick;
+            }
+
+            int delayTicks = n.Kind == ResourceNodeKind.TimberTree
+                ? SimulationCatalog.TimberRegrowthDelayTicks
+                : SimulationCatalog.WildBerryRegrowthDelayTicks;
+            long elapsed = _gameTick - n.DepletedAtTick;
+            n.RegrowthProgress = Math.Clamp((float)elapsed / delayTicks, 0.0f, 1.0f);
+            if (elapsed >= delayTicks)
+            {
+                // Do not regrow a tree directly on top of a living villager or structure
+                if (!HasStructureAt(n.TileX, n.TileY) && !HasInhabitantOnTile(n.TileX, n.TileY))
+                {
+                    n.RemainingYield = n.MaxYield;
+                    n.DepletedAtTick = -1L;
+                    n.RegrowthProgress = 0.0f;
+                    if (n.Kind == ResourceNodeKind.TimberTree)
+                    {
+                        navChanged = true;
+                    }
+                }
+            }
+        }
+
+        if (navChanged)
+        {
+            RebuildNavigationGrid();
+        }
+
+        // 4. Top up blueprint reservations if a previous haul was interrupted and returned to Available
+        for (int i = 0; i < _structures.Count; i++)
+        {
+            Structure2D bp = _structures[i];
+            if (!bp.IsBlueprint) continue;
+            TopUpBlueprintReservations(bp);
+        }
+
+        // 5. Fire progression (slow spread if left unattended)
         for (int i = 0; i < _fires.Count; i++)
         {
             FireHazard2D fire = _fires[i];
             fire.AgeTicks++;
-            fire.Intensity = Math.Min(1.5f, fire.Intensity + 0.0005f);
-            if (fire.AgeTicks % 480 == 0 && _fires.Count < MaxActiveFires)
+            fire.Intensity = Math.Min(1.5f, fire.Intensity + 0.0004f);
+            if (fire.AgeTicks % 600 == 0 && _fires.Count < MaxActiveFires)
             {
-                int nx = Math.Clamp(fire.TileX + (NextInt(3) - 1), 3, MapWidth - 5);
-                int ny = Math.Clamp(fire.TileY + (NextInt(3) - 1), 3, MapHeight - 4);
-                if (!HasFireAt(nx, ny) && GetTerrain(nx, ny) != TerrainKind.WaterCreek)
+                int nx = Math.Clamp(fire.TileX + (NextInt(3) - 1), 2, MapWidth - 4);
+                int ny = Math.Clamp(fire.TileY + (NextInt(3) - 1), 2, MapHeight - 3);
+                if (!HasFireAt(nx, ny) && _navigation.IsWalkable(nx, ny))
                 {
                     _fires.Add(new FireHazard2D
                     {
@@ -579,7 +804,7 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
             }
         }
 
-        // 4. Advance perimeter raiders
+        // 6. Advance perimeter raiders (respecting walkability around water/cliffs)
         for (int i = _raiders.Count - 1; i >= 0; i--)
         {
             Raider2D raider = _raiders[i];
@@ -606,16 +831,20 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
                 continue;
             }
 
-            // Watchtower arrow defense fires gently if raider enters perimeter
             int completedTowers = CountCompletedWatchtowers();
             if (completedTowers > 0 && (_gameTick % 45 == 0))
             {
                 raider.Health -= 0.08f * Math.Min(3, completedTowers);
             }
 
-            MoveToward(raider.X, raider.Y, raider.TargetX, raider.TargetY, 0.042f, out float nx, out float ny);
-            raider.X = nx;
-            raider.Y = ny;
+            MoveToward(raider.X, raider.Y, raider.TargetX, raider.TargetY, 0.038f, out float nx, out float ny);
+            int ntx = Math.Clamp((int)MathF.Floor(nx), 0, MapWidth - 1);
+            int nty = Math.Clamp((int)MathF.Floor(ny), 0, MapHeight - 1);
+            if (_navigation.IsWalkable(ntx, nty))
+            {
+                raider.X = nx;
+                raider.Y = ny;
+            }
         }
 
         if (_raiders.Count == 0 && (DefendersDrafted || CiviliansSheltered))
@@ -624,34 +853,37 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
             CiviliansSheltered = false;
         }
 
-        // 5. Slow natural regrowth of outer timber/berries so long sessions remain sustainable
-        _regrowCounterTicks++;
-        if (_regrowCounterTicks >= 900)
-        {
-            _regrowCounterTicks = 0;
-            RegrowDepletedResourceNodeIfNeeded();
-        }
+        // 7. Update food reserve hysteresis state (enter <= 2.0d, critical <= 1.0d, release >= 3.2d)
+        UpdateFoodUrgencyHysteresis();
 
-        // 6. Step every inhabitant (movement, personal needs, autonomous or manual tasks)
-        Structure2D depot = FindPrimaryStructure(StructureKind.StockpileDepot);
-        Structure2D hearth = FindPrimaryStructure(StructureKind.HearthKitchen);
-        Structure2D medTent = FindPrimaryStructure(StructureKind.MedicalTent);
-
+        // 8. Step every living inhabitant (metabolism, mortality, A* pathing, job reservation & execution)
         for (int i = 0; i < _inhabitants.Count; i++)
         {
             Inhabitant2D pawn = _inhabitants[i];
-            if (!pawn.IsLiving)
-            {
-                continue;
-            }
+            if (!pawn.IsLiving) continue;
+            StepInhabitant(pawn, operatingMode, isEmergencyStopped);
+        }
+    }
 
-            StepInhabitant(pawn, autonomyActive, depot, hearth, medTent);
+    private void UpdateFoodUrgencyHysteresis()
+    {
+        int living = Math.Max(1, LivingColonistCount);
+        float reserveDays = ComputeUsableFoodReserveDays();
+        Structure2D? hearth = FindPrimaryStructureOrNull(StructureKind.HearthKitchen);
+        float hx = hearth is not null ? hearth.TileX + 0.5f : SettlementCenterX;
+        float hy = hearth is not null ? hearth.TileY + 0.5f : SettlementCenterY;
+        int hearthId = hearth?.Id ?? -1;
+
+        if (!_foodUrgencyActive && (reserveDays <= SimulationCatalog.FoodUrgencyEnterReserveDays || CookedMeals < living * 2))
+        {
+            _foodUrgencyActive = true;
+        }
+        else if (_foodUrgencyActive && reserveDays >= SimulationCatalog.FoodUrgencyExitReserveDays && CookedMeals >= living * 3)
+        {
+            _foodUrgencyActive = false;
         }
 
-        // 7. Track genuine food shortage / recovery state transitions for the Chronicle
-        int lowMealsThreshold = Math.Max(4, _inhabitants.Count);
-        int recoveredMealsThreshold = Math.Max(10, _inhabitants.Count * 2);
-        if (!_foodShortageActive && CookedMeals <= lowMealsThreshold)
+        if (!_foodShortageActive && (reserveDays <= SimulationCatalog.FoodCriticalReserveDays || CookedMeals <= living))
         {
             _foodShortageActive = true;
             _chronicle.Record(
@@ -660,13 +892,14 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
                 ChronicleEventKind.FoodShortage,
                 "CA.Chron.FoodLow",
                 paramA: CookedMeals,
-                focusKind: InspectionTargetKind.Structure,
-                focusEntityId: hearth.Id,
-                focusX: hearth.TileX + 0.5f,
-                focusY: hearth.TileY + 0.5f,
-                cooldownTicks: 300L);
+                paramB: RawFoodPortions,
+                focusKind: hearth is not null ? InspectionTargetKind.Structure : InspectionTargetKind.None,
+                focusEntityId: hearthId,
+                focusX: hx,
+                focusY: hy,
+                cooldownTicks: 600L);
         }
-        else if (_foodShortageActive && CookedMeals >= recoveredMealsThreshold)
+        else if (_foodShortageActive && reserveDays >= SimulationCatalog.FoodUrgencyExitReserveDays && CookedMeals >= living * 2)
         {
             _foodShortageActive = false;
             _chronicle.Record(
@@ -675,17 +908,124 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
                 ChronicleEventKind.FoodRecovered,
                 "CA.Chron.FoodRecovered",
                 paramA: CookedMeals,
-                focusKind: InspectionTargetKind.Structure,
-                focusEntityId: hearth.Id,
-                focusX: hearth.TileX + 0.5f,
-                focusY: hearth.TileY + 0.5f,
-                cooldownTicks: 300L);
+                paramB: RawFoodPortions,
+                focusKind: hearth is not null ? InspectionTargetKind.Structure : InspectionTargetKind.None,
+                focusEntityId: hearthId,
+                focusX: hx,
+                focusY: hy,
+                cooldownTicks: 600L);
         }
+    }
+
+    public bool VerifySimulationInvariants(out string errorDetail)
+    {
+        if (!_ledger.VerifyInvariants(out errorDetail))
+        {
+            return false;
+        }
+
+        // Verify Carried buckets match exact sum of living inhabitants' CarriedAmount
+        int[] carriedByKind = new int[InventoryLedger.ResourceCount];
+        for (int i = 0; i < _inhabitants.Count; i++)
+        {
+            Inhabitant2D p = _inhabitants[i];
+            if (!p.IsLiving)
+            {
+                if (p.CarriedAmount != 0 || p.ActiveJobId >= 0)
+                {
+                    errorDetail = $"Dead inhabitant {p.PawnId} still holds cargo ({p.CarriedAmount}) or job ({p.ActiveJobId}).";
+                    return false;
+                }
+
+                continue;
+            }
+
+            if (p.CarriedCargo != CargoKind.None && p.CarriedAmount > 0)
+            {
+                carriedByKind[(int)InventoryLedger.CargoToResource(p.CarriedCargo)] += p.CarriedAmount;
+            }
+
+            int px = Math.Clamp((int)MathF.Floor(p.X), 0, MapWidth - 1);
+            int py = Math.Clamp((int)MathF.Floor(p.Y), 0, MapHeight - 1);
+            TerrainKind tile = GetTerrain(px, py);
+            if (!SimulationCatalog.IsTerrainWalkable(tile))
+            {
+                errorDetail = $"Living inhabitant {p.PawnId} stands on impassable terrain {tile} at ({px},{py}).";
+                return false;
+            }
+        }
+
+        for (int r = 0; r < InventoryLedger.ResourceCount; r++)
+        {
+            int ledgerCarried = _ledger.GetCarried((ResourceKind)r);
+            if (carriedByKind[r] != ledgerCarried)
+            {
+                errorDetail = $"Carried mismatch for {(ResourceKind)r}: pawns={carriedByKind[r]}, ledger={ledgerCarried}.";
+                return false;
+            }
+        }
+
+        // Verify Blueprint Reserved/Delivered + ActiveJob Reserved/InProgress match Ledger
+        int bpReservedWood = 0, bpReservedStone = 0, bpDeliveredWood = 0, bpDeliveredStone = 0;
+        for (int i = 0; i < _structures.Count; i++)
+        {
+            Structure2D s = _structures[i];
+            if (!s.IsBlueprint) continue;
+            bpReservedWood += s.ReservedWood;
+            bpReservedStone += s.ReservedStone;
+            bpDeliveredWood += s.DeliveredWood;
+            bpDeliveredStone += s.DeliveredStone;
+        }
+
+        int[] jobReserved = new int[InventoryLedger.ResourceCount];
+        int[] jobInProgress = new int[InventoryLedger.ResourceCount];
+        for (int i = 0; i < _jobs.ActiveJobs.Count; i++)
+        {
+            ActiveJob2D job = _jobs.ActiveJobs[i];
+            Inhabitant2D? owner = FindInhabitantById(job.PawnId);
+            if (owner is null || !owner.IsLiving)
+            {
+                errorDetail = $"Active job {job.JobId} ({job.Kind}) references missing or dead pawn {job.PawnId}.";
+                return false;
+            }
+
+            if (job.HasResourceReservation && job.ReservedResourceAmount > 0)
+            {
+                if (job.ReservedMovedToInProgress)
+                {
+                    jobInProgress[(int)job.ReservedResourceKind] += job.ReservedResourceAmount;
+                }
+                else
+                {
+                    jobReserved[(int)job.ReservedResourceKind] += job.ReservedResourceAmount;
+                }
+            }
+        }
+
+        if (bpReservedWood + jobReserved[(int)ResourceKind.Wood] != _ledger.GetReserved(ResourceKind.Wood) ||
+            bpReservedStone + jobReserved[(int)ResourceKind.Stone] != _ledger.GetReserved(ResourceKind.Stone) ||
+            jobReserved[(int)ResourceKind.RawFood] != _ledger.GetReserved(ResourceKind.RawFood) ||
+            jobReserved[(int)ResourceKind.CookedMeal] != _ledger.GetReserved(ResourceKind.CookedMeal))
+        {
+            errorDetail = "Reserved ledger buckets do not reconcile with active blueprints and jobs.";
+            return false;
+        }
+
+        if (bpDeliveredWood != _ledger.GetInProgress(ResourceKind.Wood) ||
+            bpDeliveredStone != _ledger.GetInProgress(ResourceKind.Stone) ||
+            jobInProgress[(int)ResourceKind.RawFood] != _ledger.GetInProgress(ResourceKind.RawFood))
+        {
+            errorDetail = "InProgress ledger buckets do not reconcile with blueprints and cooking workstations.";
+            return false;
+        }
+
+        errorDetail = string.Empty;
+        return true;
     }
 
     public SettlementInspectionTarget HitTest(float worldTileX, float worldTileY)
     {
-        // 1. Inhabitants first (generous mobile touch hit radius)
+        // 1. Living inhabitants first (generous mobile touch radius)
         float bestDistSq = 1.15f * 1.15f;
         int bestPawnId = -1;
         float bestX = 0f;
@@ -693,6 +1033,7 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
         for (int i = 0; i < _inhabitants.Count; i++)
         {
             Inhabitant2D p = _inhabitants[i];
+            if (!p.IsLiving) continue;
             float dx = p.X - worldTileX;
             float dy = p.Y - worldTileY;
             float d2 = (dx * dx) + (dy * dy);
@@ -746,15 +1087,10 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
             }
         }
 
-        // 5. Resource nodes
+        // 5. Resource nodes (including depleted nodes so player can inspect regrowth or finite exhaustion!)
         for (int i = 0; i < _resourceNodes.Count; i++)
         {
             ResourceNode2D n = _resourceNodes[i];
-            if (n.RemainingYield <= 0)
-            {
-                continue;
-            }
-
             float dx = (n.TileX + 0.5f) - worldTileX;
             float dy = (n.TileY + 0.5f) - worldTileY;
             if ((dx * dx) + (dy * dy) <= 0.95f * 0.95f)
@@ -770,10 +1106,7 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
     {
         for (int i = 0; i < _inhabitants.Count; i++)
         {
-            if (_inhabitants[i].PawnId == pawnId)
-            {
-                return _inhabitants[i];
-            }
+            if (_inhabitants[i].PawnId == pawnId) return _inhabitants[i];
         }
 
         return null;
@@ -783,10 +1116,7 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
     {
         for (int i = 0; i < _structures.Count; i++)
         {
-            if (_structures[i].Id == id)
-            {
-                return _structures[i];
-            }
+            if (_structures[i].Id == id) return _structures[i];
         }
 
         return null;
@@ -796,10 +1126,7 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
     {
         for (int i = 0; i < _resourceNodes.Count; i++)
         {
-            if (_resourceNodes[i].Id == id)
-            {
-                return _resourceNodes[i];
-            }
+            if (_resourceNodes[i].Id == id) return _resourceNodes[i];
         }
 
         return null;
@@ -809,10 +1136,7 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
     {
         for (int i = 0; i < _fires.Count; i++)
         {
-            if (_fires[i].Id == id)
-            {
-                return _fires[i];
-            }
+            if (_fires[i].Id == id) return _fires[i];
         }
 
         return null;
@@ -822,16 +1146,26 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
     {
         for (int i = 0; i < _raiders.Count; i++)
         {
-            if (_raiders[i].Id == id)
+            if (_raiders[i].Id == id) return _raiders[i];
+        }
+
+        return null;
+    }
+
+    public Structure2D? FindPrimaryStructureOrNull(StructureKind kind)
+    {
+        for (int i = 0; i < _structures.Count; i++)
+        {
+            if (_structures[i].Kind == kind && !_structures[i].IsBlueprint)
             {
-                return _raiders[i];
+                return _structures[i];
             }
         }
 
         return null;
     }
 
-    // ---- IGameWorldReader (feeds live 2D settlement metrics into ColonyPlannerEngine!) ----
+    // ---- IGameWorldReader (feeds live 2D settlement metrics into ColonyPlannerEngine) ----
     public ColonyStateSnapshot CaptureSnapshotSlice(int maxEntitiesToScan)
     {
         SyncRosterScratch();
@@ -843,8 +1177,7 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
 
         _generationValue = checked(_generationValue + 1UL);
         int living = Math.Max(1, LivingColonistCount);
-        float totalNutrition = (CookedMeals * 0.9f) + RawFoodNutrition;
-        float nutritionDays = totalNutrition / (living * 1.6f);
+        float nutritionDays = ComputeUsableFoodReserveDays();
 
         int cropTiles = 0;
         int cookingStations = 0;
@@ -853,14 +1186,8 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
             Structure2D s = _structures[i];
             if (!s.IsBlueprint)
             {
-                if (s.Kind == StructureKind.CropPlot)
-                {
-                    cropTiles += 6;
-                }
-                else if (s.Kind == StructureKind.HearthKitchen)
-                {
-                    cookingStations++;
-                }
+                if (s.Kind == StructureKind.CropPlot) cropTiles += 6;
+                else if (s.Kind == StructureKind.HearthKitchen) cookingStations++;
             }
         }
 
@@ -874,7 +1201,7 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
         var resources = new ResourceMetrics(
             ObservedValue.Known(nutritionDays, _gameTick),
             ObservedValue.Known(CookedMeals, _gameTick),
-            ObservedValue.Known(RawFoodNutrition, _gameTick),
+            ObservedValue.Known((float)RawFoodPortions, _gameTick),
             ObservedValue.Known(MedicineUnits, _gameTick),
             ObservedValue.Known(TotalBuildingMaterials, _gameTick));
 
@@ -905,7 +1232,7 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
             scanned);
     }
 
-    // ---- IMainThreadActionSink (executes legitimate ColonyPlannerEngine proposals in the 2D settlement!) ----
+    // ---- IMainThreadActionSink (executes legitimate ColonyPlannerEngine proposals in the 2D settlement) ----
     public ActionFeedbackOutcome ExecuteLegitimateAction(
         in ProposedCommand proposal,
         in ColonyStateSnapshot liveSnapshot,
@@ -927,18 +1254,38 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
             case CommandKind.EnsureMealProductionBill:
                 ActiveMealBills = Math.Max(ActiveMealBills, 2);
                 ActiveWorkFocus = WorkFocusTarget.Cooking;
+
+                // Optional extra hearth only if population/load warrants a second station and materials/space permit
+                int maxHearths = Math.Max(1, (LivingColonistCount + 5) / 6);
+                if (CountCompletedHearths() < maxHearths && CountBlueprintsOfKind(StructureKind.HearthKitchen) == 0 &&
+                    CookedMeals < LivingColonistCount && RawFoodPortions >= 12)
+                {
+                    TryPlaceStructureBlueprint(StructureKind.HearthKitchen, out _, out _);
+                }
+
                 TotalAcceptedActions++;
                 return ActionFeedbackOutcome.Succeeded;
 
             case CommandKind.ExpandAgricultureTarget:
+            {
+                // Cap bounded plot count proportionally to population so fertile valley stays coherent
+                int maxPlots = Math.Max(SimulationCatalog.StarterCropPlotsFor6 + 4, (int)MathF.Ceiling(LivingColonistCount * 1.8f));
+                if (CountCropPlots() >= maxPlots)
+                {
+                    ActiveWorkFocus = WorkFocusTarget.Growing;
+                    TotalAcceptedActions++;
+                    return ActionFeedbackOutcome.Succeeded;
+                }
+
+                (int fMinX, int fMinY, _, _) = GetFertileZoneBounds();
                 int placed = 0;
                 int lastCropId = -1;
-                int lastFx = 11, lastFy = 14;
-                for (int k = 0; k < 2; k++)
+                int lastFx = fMinX + 2, lastFy = fMinY + 2;
+                for (int k = 0; k < 2 && CountCropPlots() < maxPlots; k++)
                 {
-                    if (TryFindOpenTileNear(11, 14, preferFertile: true, out int fx, out int fy))
+                    if (TryFindOpenTileNear(fMinX + 3, fMinY + 2, preferFertile: true, out int fx, out int fy))
                     {
-                        AddStructure(StructureKind.CropPlot, fx, fy, isBlueprint: false, initialGrowth: 0.05f);
+                        AddStructure(StructureKind.CropPlot, fx, fy, isBlueprint: false, initialGrowth: 0.0f, isSown: false);
                         lastCropId = _structures[_structures.Count - 1].Id;
                         lastFx = fx;
                         lastFy = fy;
@@ -952,19 +1299,14 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
                     return ActionFeedbackOutcome.FailedNoValidPlacement;
                 }
 
+                RebuildNavigationGrid();
                 TerrainLayoutVersion++;
-                int totalCrops = 0;
-                for (int i = 0; i < _structures.Count; i++)
-                {
-                    if (_structures[i].Kind == StructureKind.CropPlot) totalCrops++;
-                }
-
                 _chronicle.Record(
                     _gameTick,
                     ChroniclePriority.Action,
                     ChronicleEventKind.CropPlotExpanded,
                     "CA.Chron.CropExpanded",
-                    paramA: totalCrops,
+                    paramA: CountCropPlots(),
                     focusKind: InspectionTargetKind.Structure,
                     focusEntityId: lastCropId,
                     focusX: lastFx + 0.5f,
@@ -973,89 +1315,47 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
                 ActiveWorkFocus = WorkFocusTarget.Growing;
                 TotalAcceptedActions++;
                 return ActionFeedbackOutcome.Succeeded;
+            }
 
             case CommandKind.BuildBasicShelterBeds:
-                if (TotalBuildingMaterials < ShelterCabinMaterialCost)
+            {
+                if (CountBlueprintsOfKind(StructureKind.ShelterCabin) >= 2)
                 {
-                    ActiveWorkFocus = WorkFocusTarget.MaterialGathering;
-                    _chronicle.Record(
-                        _gameTick,
-                        ChroniclePriority.Info,
-                        ChronicleEventKind.MaterialShortageBlocked,
-                        "CA.Chron.MatBlocked",
-                        paramA: TotalBuildingMaterials,
-                        paramB: ShelterCabinMaterialCost,
-                        focusX: 15.5f,
-                        focusY: 11.5f,
-                        cooldownTicks: 300L);
-                    TotalRejectedActions++;
-                    return ActionFeedbackOutcome.FailedMissingResources;
+                    ActiveWorkFocus = WorkFocusTarget.Construction;
+                    TotalAcceptedActions++;
+                    return ActionFeedbackOutcome.Succeeded;
                 }
 
-                if (!TryFindBuildSlot(15, 9, perimeter: false, out int cx, out int cy))
+                if (!TryPlaceStructureBlueprint(StructureKind.ShelterCabin, out ActionFeedbackOutcome outcome, out _))
                 {
                     TotalRejectedActions++;
-                    return ActionFeedbackOutcome.FailedNoValidPlacement;
+                    return outcome;
                 }
 
-                ConsumeBuildingMaterials(ShelterCabinMaterialCost);
-                AddStructure(StructureKind.ShelterCabin, cx, cy, isBlueprint: true);
-                Structure2D cabinBp = _structures[_structures.Count - 1];
-                _chronicle.Record(
-                    _gameTick,
-                    ChroniclePriority.Action,
-                    ChronicleEventKind.BlueprintPlaced,
-                    "CA.Chron.BpCabin",
-                    paramA: CountEnclosedBeds(),
-                    paramB: LivingColonistCount,
-                    focusKind: InspectionTargetKind.Structure,
-                    focusEntityId: cabinBp.Id,
-                    focusX: cx + 0.5f,
-                    focusY: cy + 0.5f);
                 ActiveWorkFocus = WorkFocusTarget.Construction;
                 TotalAcceptedActions++;
                 return ActionFeedbackOutcome.Succeeded;
+            }
 
             case CommandKind.BuildDefensivePerimeter:
-                if (TotalBuildingMaterials < WatchtowerMaterialCost)
+            {
+                if (CountBlueprintsOfKind(StructureKind.Watchtower) >= 1)
                 {
-                    ActiveWorkFocus = WorkFocusTarget.MaterialGathering;
-                    _chronicle.Record(
-                        _gameTick,
-                        ChroniclePriority.Info,
-                        ChronicleEventKind.MaterialShortageBlocked,
-                        "CA.Chron.MatBlocked",
-                        paramA: TotalBuildingMaterials,
-                        paramB: WatchtowerMaterialCost,
-                        focusX: 15.5f,
-                        focusY: 11.5f,
-                        cooldownTicks: 300L);
-                    TotalRejectedActions++;
-                    return ActionFeedbackOutcome.FailedMissingResources;
+                    ActiveWorkFocus = WorkFocusTarget.Construction;
+                    TotalAcceptedActions++;
+                    return ActionFeedbackOutcome.Succeeded;
                 }
 
-                if (!TryFindBuildSlot(8, 7, perimeter: true, out int tx, out int ty))
+                if (!TryPlaceStructureBlueprint(StructureKind.Watchtower, out ActionFeedbackOutcome outcome, out _))
                 {
                     TotalRejectedActions++;
-                    return ActionFeedbackOutcome.FailedNoValidPlacement;
+                    return outcome;
                 }
 
-                ConsumeBuildingMaterials(WatchtowerMaterialCost);
-                AddStructure(StructureKind.Watchtower, tx, ty, isBlueprint: true);
-                Structure2D towerBp = _structures[_structures.Count - 1];
-                _chronicle.Record(
-                    _gameTick,
-                    ChroniclePriority.Action,
-                    ChronicleEventKind.BlueprintPlaced,
-                    "CA.Chron.BpTower",
-                    paramA: (int)MathF.Round(ComputePerimeterDefenseReadiness() * 100f),
-                    focusKind: InspectionTargetKind.Structure,
-                    focusEntityId: towerBp.Id,
-                    focusX: tx + 0.5f,
-                    focusY: ty + 0.5f);
                 ActiveWorkFocus = WorkFocusTarget.Construction;
                 TotalAcceptedActions++;
                 return ActionFeedbackOutcome.Succeeded;
+            }
 
             case CommandKind.PrioritizeMedicalTending:
                 ActiveWorkFocus = WorkFocusTarget.Doctoring;
@@ -1118,650 +1418,167 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
 
     public void ClearSerializedState(string key) => _modPersistence.Remove(key);
 
-    // ---- Save / Load Serialization Helpers ----
-    public void PopulateSaveDocument(SettlementSaveDocument doc)
+    // ---- Structure & Map Helpers ----
+    private bool TryPlaceStructureBlueprint(
+        StructureKind kind,
+        out ActionFeedbackOutcome failureOutcome,
+        out string statusLocalizationKey)
     {
-        doc.Seed = Seed;
-        doc.Preset = Preset;
-        doc.WorldId = _worldId.Value;
-        doc.MapId = _mapId.Value;
-        doc.GameTick = _gameTick;
-        doc.GenerationValue = _generationValue;
-        doc.MapWidth = MapWidth;
-        doc.MapHeight = MapHeight;
-        doc.Terrain = (byte[])_terrain.Clone();
-        doc.CookedMeals = CookedMeals;
-        doc.RawFoodNutrition = RawFoodNutrition;
-        doc.MedicineUnits = MedicineUnits;
-        doc.WoodStockpile = WoodStockpile;
-        doc.StoneStockpile = StoneStockpile;
-        doc.ActiveMealBills = ActiveMealBills;
-        doc.CiviliansSheltered = CiviliansSheltered;
-        doc.DefendersDrafted = DefendersDrafted;
-        doc.ActiveWorkFocus = ActiveWorkFocus;
-        doc.ManualWorkDirective = ManualWorkDirective;
-        doc.TotalFiresExtinguished = TotalFiresExtinguished;
-        doc.TotalWoundsTended = TotalWoundsTended;
-        doc.TotalStructuresBuilt = TotalStructuresBuilt;
-        doc.TotalRaidersRepelled = TotalRaidersRepelled;
-        doc.TotalResourcesGathered = TotalResourcesGathered;
-        doc.NextEntityId = _nextEntityId;
-
-        doc.Inhabitants = CloneInhabitants(_inhabitants);
-        doc.Structures = CloneStructures(_structures);
-        doc.ResourceNodes = CloneResourceNodes(_resourceNodes);
-        doc.Fires = CloneFires(_fires);
-        doc.Raiders = CloneRaiders(_raiders);
-        doc.ChronicleEntries = _chronicle.ExportSnapshot();
-    }
-
-    public void RestoreFromSaveDocument(SettlementSaveDocument doc)
-    {
-        ArgumentNullException.ThrowIfNull(doc);
-        if (doc.MapWidth < 8 || doc.MapHeight < 8 || doc.Terrain.Length != doc.MapWidth * doc.MapHeight)
+        SimulationCatalog.StructureSpec spec = SimulationCatalog.GetStructureSpec(kind);
+        if (WoodStockpile < spec.WoodCost || StoneStockpile < spec.StoneCost)
         {
-            throw new InvalidOperationException("Corrupted or invalid terrain dimensions in SettlementSaveDocument.");
-        }
-
-        Seed = doc.Seed;
-        Preset = doc.Preset;
-        _worldId = new WorldId(doc.WorldId);
-        _mapId = new MapId(doc.MapId);
-        _gameTick = doc.GameTick;
-        _generationValue = doc.GenerationValue;
-        MapWidth = doc.MapWidth;
-        MapHeight = doc.MapHeight;
-        _terrain = (byte[])doc.Terrain.Clone();
-        CookedMeals = doc.CookedMeals;
-        RawFoodNutrition = doc.RawFoodNutrition;
-        MedicineUnits = doc.MedicineUnits;
-        WoodStockpile = doc.WoodStockpile;
-        StoneStockpile = doc.StoneStockpile;
-        ActiveMealBills = doc.ActiveMealBills;
-        CiviliansSheltered = doc.CiviliansSheltered;
-        DefendersDrafted = doc.DefendersDrafted;
-        ActiveWorkFocus = doc.ActiveWorkFocus;
-        ManualWorkDirective = doc.ManualWorkDirective;
-        TotalFiresExtinguished = doc.TotalFiresExtinguished;
-        TotalWoundsTended = doc.TotalWoundsTended;
-        TotalStructuresBuilt = doc.TotalStructuresBuilt;
-        TotalRaidersRepelled = doc.TotalRaidersRepelled;
-        TotalResourcesGathered = doc.TotalResourcesGathered;
-        _nextEntityId = Math.Max(1, doc.NextEntityId);
-
-        _inhabitants.Clear();
-        _inhabitants.AddRange(CloneInhabitants(doc.Inhabitants));
-        _structures.Clear();
-        _structures.AddRange(CloneStructures(doc.Structures));
-        _resourceNodes.Clear();
-        _resourceNodes.AddRange(CloneResourceNodes(doc.ResourceNodes));
-        _fires.Clear();
-        _fires.AddRange(CloneFires(doc.Fires));
-        _raiders.Clear();
-        _raiders.AddRange(CloneRaiders(doc.Raiders));
-        Array.Clear(_floatingCues, 0, _floatingCues.Length);
-
-        _rosterScratch = new PawnObservationSample[_inhabitants.Count];
-        SyncRosterScratch();
-        PrimeObserverFullCycle();
-        _chronicle.RestoreSnapshot(doc.ChronicleEntries);
-        TerrainLayoutVersion++;
-    }
-
-    // ---- Internal Simulation Helpers ----
-    private void StepInhabitant(
-        Inhabitant2D pawn,
-        bool autonomyActive,
-        Structure2D depot,
-        Structure2D hearth,
-        Structure2D medTent)
-    {
-        // Personal metabolism & health decay/recovery
-        pawn.Hunger = Math.Max(0.0f, pawn.Hunger - 0.00055f);
-        pawn.Energy = Math.Max(0.0f, pawn.Energy - 0.00028f);
-
-        if (pawn.IsBleedingCritically)
-        {
-            pawn.Health = Math.Max(0.15f, pawn.Health - 0.00045f);
-            pawn.Mood = Math.Max(0.18f, pawn.Mood - 0.0003f);
-        }
-        else if (pawn.Health < 1.0f)
-        {
-            pawn.Health = Math.Min(1.0f, pawn.Health + 0.00035f);
-        }
-
-        // Eat legitimately from stockpile when hungry
-        if (pawn.Hunger < 0.30f)
-        {
-            if (CookedMeals > 0)
-            {
-                CookedMeals--;
-                pawn.Hunger = 0.96f;
-                pawn.Mood = Math.Min(1.0f, pawn.Mood + 0.04f);
-            }
-            else if (RawFoodNutrition >= 0.8f)
-            {
-                RawFoodNutrition = Math.Max(0.0f, RawFoodNutrition - 0.8f);
-                pawn.Hunger = 0.78f;
-            }
-            else
-            {
-                pawn.Mood = Math.Max(0.20f, pawn.Mood - 0.0005f);
-            }
-        }
-
-        // 0. If carrying cargo, haul it back to StockpileDepot first!
-        if (pawn.CarriedCargo != CargoKind.None && pawn.CarriedAmount > 0)
-        {
-            pawn.Activity = InhabitantActivity.Hauling;
-            pawn.TargetX = depot.TileX + 0.5f;
-            pawn.TargetY = depot.TileY + 0.5f;
-            if (StepMoveToTarget(pawn, 0.095f))
-            {
-                DepositCargo(pawn);
-            }
-
-            return;
-        }
-
-        // 1. Personal Rest / Heal manual order OR low energy resting
-        if (pawn.ManualOrder == InhabitantManualOrder.RestAndHeal || pawn.Energy < 0.16f)
-        {
-            Structure2D restTarget = pawn.IsBleedingCritically ? medTent : FindNearestBuiltStructure(StructureKind.ShelterCabin, pawn.X, pawn.Y) ?? depot;
-            pawn.Activity = InhabitantActivity.Resting;
-            pawn.TargetX = restTarget.TileX + 0.5f;
-            pawn.TargetY = restTarget.TileY + 0.5f;
-            if (StepMoveToTarget(pawn, 0.075f))
-            {
-                pawn.Energy = Math.Min(1.0f, pawn.Energy + 0.008f);
-                if (pawn.Energy >= 0.92f && pawn.ManualOrder != InhabitantManualOrder.RestAndHeal)
-                {
-                    pawn.Activity = InhabitantActivity.Idle;
-                }
-            }
-
-            return;
-        }
-
-        // 2. If autonomy is OFF (Classic mode or Emergency Stop) and pawn has no manual focus, wander gently near camp
-        if (!autonomyActive && pawn.ManualOrder == InhabitantManualOrder.Autonomous)
-        {
-            StepIdleWander(pawn, depot);
-            return;
-        }
-
-        // 3. CRITICAL EMERGENCY: Active fire extinguishing
-        if (_fires.Count > 0 && (ActiveWorkFocus == WorkFocusTarget.Firefighting || _fires.Count >= 1) && pawn.ManualOrder == InhabitantManualOrder.Autonomous)
-        {
-            FireHazard2D? nearestFire = FindNearestFire(pawn.X, pawn.Y);
-            if (nearestFire is not null && (ActiveWorkFocus == WorkFocusTarget.Firefighting || pawn.PawnId % 2 == 0))
-            {
-                pawn.Activity = InhabitantActivity.ExtinguishingFire;
-                pawn.TargetX = nearestFire.TileX + 0.5f;
-                pawn.TargetY = nearestFire.TileY + 0.5f;
-                if (StepMoveToTarget(pawn, 0.12f))
-                {
-                    nearestFire.Intensity -= 0.025f;
-                    pawn.TaskProgress = Math.Clamp(1.0f - nearestFire.Intensity, 0.0f, 1.0f);
-                    if (nearestFire.Intensity <= 0.0f)
-                    {
-                        SpawnCue(nearestFire.TileX + 0.5f, nearestFire.TileY + 0.5f, 0xFF4FC3F7, "CA.Demo.Cue.FireOut", 1);
-                        float fx = nearestFire.TileX + 0.5f;
-                        float fy = nearestFire.TileY + 0.5f;
-                        _fires.Remove(nearestFire);
-                        TotalFiresExtinguished++;
-                        _chronicle.Record(
-                            _gameTick,
-                            ChroniclePriority.Milestone,
-                            ChronicleEventKind.FireExtinguished,
-                            "CA.Chron.FireOut",
-                            paramA: TotalFiresExtinguished,
-                            focusX: fx,
-                            focusY: fy,
-                            cooldownTicks: 20L);
-                        pawn.TaskProgress = 0.0f;
-                        pawn.Activity = InhabitantActivity.Idle;
-                    }
-                }
-
-                return;
-            }
-        }
-
-        // 4. CRITICAL EMERGENCY: Medical triage for bleeding inhabitants
-        if (pawn.CanDoctor && CountBleedingColonists() > 0 && !pawn.IsBleedingCritically)
-        {
-            Inhabitant2D? patient = FindNearestBleedingInhabitant(pawn.X, pawn.Y, pawn.PawnId);
-            if (patient is not null)
-            {
-                pawn.Activity = InhabitantActivity.TendingWounded;
-                pawn.TargetX = patient.X;
-                pawn.TargetY = patient.Y;
-                if (StepMoveToTarget(pawn, 0.115f))
-                {
-                    pawn.TaskProgress += 0.025f;
-                    if (pawn.TaskProgress >= 1.0f)
-                    {
-                        pawn.TaskProgress = 0.0f;
-                        patient.IsBleedingCritically = false;
-                        patient.NeedsMedicalTending = false;
-                        patient.Health = Math.Min(1.0f, patient.Health + 0.30f);
-                        if (MedicineUnits > 0)
-                        {
-                            MedicineUnits--;
-                        }
-
-                        TotalWoundsTended++;
-                        SpawnCue(patient.X, patient.Y, 0xFF81C784, "CA.Demo.Cue.Tended", 1);
-                        _chronicle.Record(
-                            _gameTick,
-                            ChroniclePriority.Milestone,
-                            ChronicleEventKind.ColonistTended,
-                            "CA.Chron.Tended",
-                            paramA: TotalWoundsTended,
-                            focusKind: InspectionTargetKind.Inhabitant,
-                            focusEntityId: patient.PawnId,
-                            focusX: patient.X,
-                            focusY: patient.Y,
-                            cooldownTicks: 20L);
-                    }
-                }
-
-                return;
-            }
-        }
-
-        // 5. CRITICAL EMERGENCY: Perimeter raid defense & civilian sheltering
-        if (_raiders.Count > 0)
-        {
-            if ((DefendersDrafted || ManualWorkDirective == WorkDirectiveOverride.DefendPerimeter || ActiveWorkFocus == WorkFocusTarget.None) && pawn.CanFight && !pawn.IsBleedingCritically)
-            {
-                Raider2D? raider = FindNearestRaider(pawn.X, pawn.Y);
-                if (raider is not null)
-                {
-                    pawn.Activity = InhabitantActivity.Defending;
-                    pawn.TargetX = raider.X;
-                    pawn.TargetY = raider.Y;
-                    if (StepMoveToTarget(pawn, 0.115f))
-                    {
-                        raider.Health -= 0.032f;
-                        pawn.TaskProgress = Math.Clamp(1.0f - raider.Health, 0.0f, 1.0f);
-                    }
-
-                    return;
-                }
-            }
-            else if (CiviliansSheltered)
-            {
-                Structure2D safe = FindNearestBuiltStructure(StructureKind.ShelterCabin, pawn.X, pawn.Y) ?? depot;
-                pawn.Activity = InhabitantActivity.Sheltering;
-                pawn.TargetX = safe.TileX + 0.5f;
-                pawn.TargetY = safe.TileY + 0.5f;
-                StepMoveToTarget(pawn, 0.10f);
-                return;
-            }
-        }
-
-        // 6. Individual manual focus orders (from Tap-to-Inspect card)
-        if (pawn.ManualOrder == InhabitantManualOrder.FocusGather)
-        {
-            StepGatherNearestResource(pawn, preferFood: false);
-            return;
-        }
-
-        if (pawn.ManualOrder == InhabitantManualOrder.FocusBuild)
-        {
-            Structure2D? bpManual = FindNearestBlueprint(pawn.X, pawn.Y);
-            if (bpManual is not null)
-            {
-                StepConstructBlueprint(pawn, bpManual);
-                return;
-            }
-
-            StepGatherNearestResource(pawn, preferFood: false);
-            return;
-        }
-
-        // 7. Observer-wide work directive overrides
-        if (ManualWorkDirective == WorkDirectiveOverride.GatherMaterials)
-        {
-            StepGatherNearestResource(pawn, preferFood: false);
-            return;
-        }
-
-        if (ManualWorkDirective == WorkDirectiveOverride.BuildStructures)
-        {
-            Structure2D? bpDir = FindNearestBlueprint(pawn.X, pawn.Y);
-            if (bpDir is not null)
-            {
-                StepConstructBlueprint(pawn, bpDir);
-                return;
-            }
-
-            StepGatherNearestResource(pawn, preferFood: false);
-            return;
-        }
-
-        if (ManualWorkDirective == WorkDirectiveOverride.FarmAndCook)
-        {
-            if (pawn.CanCook && RawFoodNutrition >= 0.5f)
-            {
-                StepCookAtHearth(pawn, hearth);
-                return;
-            }
-
-            if (StepFarmOrHarvestCrop(pawn))
-            {
-                return;
-            }
-
-            StepGatherNearestResource(pawn, preferFood: true);
-            return;
-        }
-
-        if (ManualWorkDirective == WorkDirectiveOverride.DefendPerimeter)
-        {
-            Structure2D? tower = FindNearestBuiltStructure(StructureKind.Watchtower, pawn.X, pawn.Y);
-            if (tower is not null)
-            {
-                pawn.Activity = InhabitantActivity.Defending;
-                pawn.TargetX = tower.TileX + 0.5f;
-                pawn.TargetY = tower.TileY + 0.5f;
-                StepMoveToTarget(pawn, 0.085f);
-                return;
-            }
-        }
-
-        // 8. Normal autonomous role & planner work-focus execution
-        // 8a. Construct blueprints when any exist and pawn can construct (or planner focused construction)
-        Structure2D? blueprint = FindNearestBlueprint(pawn.X, pawn.Y);
-        if (blueprint is not null && (pawn.CanConstruct || ActiveWorkFocus == WorkFocusTarget.Construction))
-        {
-            StepConstructBlueprint(pawn, blueprint);
-            return;
-        }
-
-        // 8b. Cooking meals when meals are below target buffer and raw food is available
-        int desiredMeals = Math.Max(8, _inhabitants.Count * 3);
-        if (pawn.CanCook && ActiveMealBills > 0 && RawFoodNutrition >= 0.5f &&
-            (CookedMeals < desiredMeals || ActiveWorkFocus == WorkFocusTarget.Cooking))
-        {
-            StepCookAtHearth(pawn, hearth);
-            return;
-        }
-
-        // 8c. Farming / harvesting crops (specialized growers + when crops are ripe, so others visibly gather timber/stone!)
-        bool isDedicatedGrower = pawn.CanGrow && (pawn.PawnId % 3 == 0);
-        if ((isDedicatedGrower || (pawn.CanGrow && ActiveWorkFocus == WorkFocusTarget.Growing && pawn.PawnId % 2 == 0)) &&
-            StepFarmOrHarvestCrop(pawn))
-        {
-            return;
-        }
-
-        // 8d. Gathering wood, stone, or wild berries so settlement actively harvests surrounding resources
-        bool needFood = RawFoodNutrition < _inhabitants.Count * 2.2f;
-        if (ActiveWorkFocus == WorkFocusTarget.MaterialGathering || TotalBuildingMaterials < 240 || needFood || pawn.PawnId % 2 == 1)
-        {
-            StepGatherNearestResource(pawn, preferFood: needFood && (pawn.PawnId % 3 == 2));
-            return;
-        }
-
-        // 8e. Fallback calm patrol / tending
-        StepIdleWander(pawn, depot);
-    }
-
-    private void StepConstructBlueprint(Inhabitant2D pawn, Structure2D blueprint)
-    {
-        pawn.Activity = InhabitantActivity.Building;
-        pawn.TargetX = blueprint.TileX + 0.5f;
-        pawn.TargetY = blueprint.TileY + 0.5f;
-        if (StepMoveToTarget(pawn, 0.095f))
-        {
-            float speed = pawn.CanConstruct ? 0.015f : 0.009f;
-            blueprint.BuildProgress = Math.Min(1.0f, blueprint.BuildProgress + speed);
-            pawn.TaskProgress = blueprint.BuildProgress;
-            if (blueprint.BuildProgress >= 1.0f)
-            {
-                blueprint.IsBlueprint = false;
-                blueprint.Integrity = 1.0f;
-                TotalStructuresBuilt++;
-                TerrainLayoutVersion++;
-                pawn.TaskProgress = 0.0f;
-                pawn.Mood = Math.Min(1.0f, pawn.Mood + 0.05f);
-                SpawnCue(blueprint.TileX + 0.5f, blueprint.TileY + 0.5f, 0xFFFFD54F, "CA.Demo.Cue.Built", 1);
-                bool isTower = blueprint.Kind == StructureKind.Watchtower;
-                _chronicle.Record(
-                    _gameTick,
-                    ChroniclePriority.Milestone,
-                    ChronicleEventKind.StructureCompleted,
-                    isTower ? "CA.Chron.BuiltTower" : "CA.Chron.BuiltCabin",
-                    paramA: isTower ? (int)MathF.Round(ComputePerimeterDefenseReadiness() * 100f) : CountEnclosedBeds(),
-                    paramB: LivingColonistCount,
-                    focusKind: InspectionTargetKind.Structure,
-                    focusEntityId: blueprint.Id,
-                    focusX: blueprint.TileX + 0.5f,
-                    focusY: blueprint.TileY + 0.5f,
-                    cooldownTicks: 10L);
-            }
-        }
-    }
-
-    private void StepCookAtHearth(Inhabitant2D pawn, Structure2D hearth)
-    {
-        pawn.Activity = InhabitantActivity.Cooking;
-        pawn.TargetX = hearth.TileX + 0.5f;
-        pawn.TargetY = hearth.TileY + 0.5f;
-        if (StepMoveToTarget(pawn, 0.09f))
-        {
-            pawn.TaskProgress += 0.022f;
-            if (pawn.TaskProgress >= 1.0f && RawFoodNutrition >= 0.5f)
-            {
-                pawn.TaskProgress = 0.0f;
-                int batch = Math.Min(2, (int)(RawFoodNutrition / 0.5f));
-                if (batch > 0)
-                {
-                    RawFoodNutrition = Math.Max(0.0f, RawFoodNutrition - (batch * 0.5f));
-                    CookedMeals += batch;
-                    SpawnCue(hearth.TileX + 0.5f, hearth.TileY + 0.3f, 0xFFFFB74D, "CA.Demo.Cue.Meals", batch);
-                }
-            }
-        }
-    }
-
-    private bool StepFarmOrHarvestCrop(Inhabitant2D pawn)
-    {
-        Structure2D? bestPlot = null;
-        float bestScore = -1.0f;
-        for (int i = 0; i < _structures.Count; i++)
-        {
-            Structure2D s = _structures[i];
-            if (s.Kind != StructureKind.CropPlot || s.IsBlueprint)
-            {
-                continue;
-            }
-
-            float dist = Distance(pawn.X, pawn.Y, s.TileX + 0.5f, s.TileY + 0.5f);
-            float score = (s.GrowthProgress * 3.0f) - (dist * 0.08f);
-            if (score > bestScore)
-            {
-                bestScore = score;
-                bestPlot = s;
-            }
-        }
-
-        if (bestPlot is null)
-        {
+            ActiveWorkFocus = WorkFocusTarget.MaterialGathering;
+            _chronicle.Record(
+                _gameTick,
+                ChroniclePriority.Info,
+                ChronicleEventKind.MaterialShortageBlocked,
+                "CA.Chron.MatBlocked",
+                paramA: TotalBuildingMaterials,
+                paramB: spec.TotalMaterialCost,
+                focusX: SettlementCenterX,
+                focusY: SettlementCenterY,
+                cooldownTicks: 600L);
+            failureOutcome = ActionFeedbackOutcome.FailedMissingResources;
+            statusLocalizationKey = "CA.Demo.Status.NotEnoughMaterials";
             return false;
         }
 
-        pawn.Activity = InhabitantActivity.Farming;
-        pawn.TargetX = bestPlot.TileX + 0.5f;
-        pawn.TargetY = bestPlot.TileY + 0.5f;
-        if (StepMoveToTarget(pawn, 0.09f))
+        int hubX = (int)MathF.Floor(SettlementCenterX);
+        int hubY = (int)MathF.Floor(SettlementCenterY);
+        int anchorX = kind == StructureKind.Watchtower ? hubX - 8 : hubX;
+        int anchorY = kind == StructureKind.Watchtower ? hubY - 7 : hubY - 4;
+        bool perimeter = kind == StructureKind.Watchtower;
+        if (!TryFindBuildSlot(anchorX, anchorY, perimeter, out int bx, out int by))
         {
-            if (bestPlot.GrowthProgress >= 0.95f)
-            {
-                bestPlot.GrowthProgress = 0.08f;
-                pawn.CarriedCargo = CargoKind.RawFood;
-                pawn.CarriedAmount = 4;
-                pawn.TaskProgress = 0.0f;
-            }
-            else
-            {
-                bestPlot.GrowthProgress = Math.Min(1.0f, bestPlot.GrowthProgress + 0.012f);
-                pawn.TaskProgress = bestPlot.GrowthProgress;
-            }
+            failureOutcome = ActionFeedbackOutcome.FailedNoValidPlacement;
+            statusLocalizationKey = "CA.Demo.Status.NoBuildSpace";
+            return false;
         }
 
+        // Reserve actual wood and stone in InventoryLedger (hauled physically to blueprint before construction!)
+        if (!_ledger.TryReserveFromAvailable(ResourceKind.Wood, spec.WoodCost, _gameTick, -1, "bp_reserve_wood"))
+        {
+            failureOutcome = ActionFeedbackOutcome.FailedMissingResources;
+            statusLocalizationKey = "CA.Demo.Status.NotEnoughMaterials";
+            return false;
+        }
+
+        if (!_ledger.TryReserveFromAvailable(ResourceKind.Stone, spec.StoneCost, _gameTick, -1, "bp_reserve_stone"))
+        {
+            _ledger.TryReleaseReservationToAvailable(ResourceKind.Wood, spec.WoodCost, _gameTick, -1, "bp_rollback_wood");
+            failureOutcome = ActionFeedbackOutcome.FailedMissingResources;
+            statusLocalizationKey = "CA.Demo.Status.NotEnoughMaterials";
+            return false;
+        }
+
+        var bp = new Structure2D
+        {
+            Id = _nextEntityId++,
+            Kind = kind,
+            TileX = bx,
+            TileY = by,
+            IsBlueprint = true,
+            BuildProgress = 0.0f,
+            Integrity = 1.0f,
+            RequiredWood = spec.WoodCost,
+            RequiredStone = spec.StoneCost,
+            ReservedWood = spec.WoodCost,
+            ReservedStone = spec.StoneCost,
+            DeliveredWood = 0,
+            DeliveredStone = 0,
+        };
+        _structures.Add(bp);
+        RebuildNavigationGrid();
+        TerrainLayoutVersion++;
+
+        string chronKey = kind switch
+        {
+            StructureKind.Watchtower => "CA.Chron.BpTower",
+            StructureKind.HearthKitchen => "CA.Chron.BpHearth",
+            _ => "CA.Chron.BpCabin",
+        };
+        _chronicle.Record(
+            _gameTick,
+            ChroniclePriority.Action,
+            ChronicleEventKind.BlueprintPlaced,
+            chronKey,
+            paramA: kind == StructureKind.Watchtower ? (int)MathF.Round(ComputePerimeterDefenseReadiness() * 100f) : CountEnclosedBeds(),
+            paramB: LivingColonistCount,
+            focusKind: InspectionTargetKind.Structure,
+            focusEntityId: bp.Id,
+            focusX: bx + 0.5f,
+            focusY: by + 0.5f,
+            cooldownTicks: 15L);
+
+        failureOutcome = ActionFeedbackOutcome.Succeeded;
+        statusLocalizationKey = "CA.Demo.Status.BlueprintPlaced";
         return true;
     }
 
-    private void StepGatherNearestResource(Inhabitant2D pawn, bool preferFood)
+    private void TopUpBlueprintReservations(Structure2D bp)
     {
-        ResourceNode2D? target = FindBestResourceNode(pawn.X, pawn.Y, preferFood);
-        if (target is null)
+        int woodInTransit = _jobs.CountHaulInTransitForBlueprint(bp.Id, ResourceKind.Wood);
+        int woodAccounted = bp.DeliveredWood + bp.ReservedWood + woodInTransit;
+        if (woodAccounted < bp.RequiredWood)
         {
-            pawn.Activity = InhabitantActivity.Idle;
-            return;
+            int deficit = bp.RequiredWood - woodAccounted;
+            int grab = Math.Min(deficit, WoodStockpile);
+            if (grab > 0 && _ledger.TryReserveFromAvailable(ResourceKind.Wood, grab, _gameTick, bp.Id, "bp_topup_wood"))
+            {
+                bp.ReservedWood += grab;
+            }
         }
 
-        pawn.Activity = target.Kind switch
+        int stoneInTransit = _jobs.CountHaulInTransitForBlueprint(bp.Id, ResourceKind.Stone);
+        int stoneAccounted = bp.DeliveredStone + bp.ReservedStone + stoneInTransit;
+        if (stoneAccounted < bp.RequiredStone)
         {
-            ResourceNodeKind.TimberTree => InhabitantActivity.ChoppingWood,
-            ResourceNodeKind.StoneBoulder => InhabitantActivity.MiningStone,
-            _ => InhabitantActivity.ForagingBerries,
-        };
-        pawn.TargetX = target.TileX + 0.5f;
-        pawn.TargetY = target.TileY + 0.5f;
-        if (StepMoveToTarget(pawn, 0.092f))
-        {
-            pawn.TaskProgress += 0.022f;
-            if (pawn.TaskProgress >= 1.0f)
+            int deficit = bp.RequiredStone - stoneAccounted;
+            int grab = Math.Min(deficit, StoneStockpile);
+            if (grab > 0 && _ledger.TryReserveFromAvailable(ResourceKind.Stone, grab, _gameTick, bp.Id, "bp_topup_stone"))
             {
-                pawn.TaskProgress = 0.0f;
-                int harvest = Math.Min(target.Kind == ResourceNodeKind.WildBerryBush ? 4 : 10, target.RemainingYield);
-                if (harvest > 0)
-                {
-                    target.RemainingYield -= harvest;
-                    pawn.CarriedCargo = target.Kind switch
-                    {
-                        ResourceNodeKind.TimberTree => CargoKind.Wood,
-                        ResourceNodeKind.StoneBoulder => CargoKind.Stone,
-                        _ => CargoKind.RawFood,
-                    };
-                    pawn.CarriedAmount = harvest;
-                }
+                bp.ReservedStone += grab;
             }
         }
     }
 
-    private void DepositCargo(Inhabitant2D pawn)
+    private int CountBlueprintsOfKind(StructureKind kind)
     {
-        int amount = pawn.CarriedAmount;
-        switch (pawn.CarriedCargo)
+        int count = 0;
+        for (int i = 0; i < _structures.Count; i++)
         {
-            case CargoKind.Wood:
-                WoodStockpile += amount;
-                TotalResourcesGathered += amount;
-                SpawnCue(pawn.X, pawn.Y, 0xFFBCAA94, "CA.Demo.Cue.Wood", amount);
-                break;
-            case CargoKind.Stone:
-                StoneStockpile += amount;
-                TotalResourcesGathered += amount;
-                SpawnCue(pawn.X, pawn.Y, 0xFFB0BEC5, "CA.Demo.Cue.Stone", amount);
-                break;
-            case CargoKind.RawFood:
-                RawFoodNutrition += amount * 0.75f;
-                TotalResourcesGathered += amount;
-                SpawnCue(pawn.X, pawn.Y, 0xFFA5D6A7, "CA.Demo.Cue.Food", amount);
-                break;
-            case CargoKind.CookedMeal:
-                CookedMeals += amount;
-                break;
+            if (_structures[i].IsBlueprint && _structures[i].Kind == kind) count++;
         }
 
-        pawn.CarriedCargo = CargoKind.None;
-        pawn.CarriedAmount = 0;
-        pawn.Activity = InhabitantActivity.Idle;
+        return count;
     }
 
-    private void StepIdleWander(Inhabitant2D pawn, Structure2D depot)
+    private void BuildValleyTerrain()
     {
-        pawn.Activity = InhabitantActivity.Idle;
-        if (Distance(pawn.X, pawn.Y, pawn.TargetX, pawn.TargetY) < 0.25f || (_gameTick + pawn.PawnId * 13L) % 120 == 0)
-        {
-            float angle = ((pawn.PawnId * 1.7f) + (_gameTick * 0.02f)) % 6.283f;
-            float radius = 1.6f + (pawn.PawnId % 4) * 0.85f;
-            pawn.TargetX = Math.Clamp(depot.TileX + 0.5f + (MathF.Cos(angle) * radius), 2.5f, MapWidth - 5.0f);
-            pawn.TargetY = Math.Clamp(depot.TileY + 0.5f + (MathF.Sin(angle) * radius), 2.5f, MapHeight - 2.5f);
-        }
+        (int fMinX, int fMinY, int fMaxX, int fMaxY) = GetFertileZoneBounds();
+        int hubX = (int)MathF.Floor(SettlementCenterX);
+        int hubY = (int)MathF.Floor(SettlementCenterY);
+        int fordY = hubY;
 
-        StepMoveToTarget(pawn, 0.055f);
-    }
-
-    private bool StepMoveToTarget(Inhabitant2D pawn, float speedPerTick)
-    {
-        float dx = pawn.TargetX - pawn.X;
-        float dy = pawn.TargetY - pawn.Y;
-        float lenSq = (dx * dx) + (dy * dy);
-        if (lenSq > 0.002f)
-        {
-            float inv = 1.0f / MathF.Sqrt(lenSq);
-            pawn.FacingX = dx * inv;
-            pawn.FacingY = dy * inv;
-        }
-
-        MoveToward(pawn.X, pawn.Y, pawn.TargetX, pawn.TargetY, speedPerTick, out float nx, out float ny);
-        pawn.X = nx;
-        pawn.Y = ny;
-        return Distance(pawn.X, pawn.Y, pawn.TargetX, pawn.TargetY) <= 0.22f;
-    }
-
-    private static void MoveToward(float x, float y, float tx, float ty, float step, out float nx, out float ny)
-    {
-        float dx = tx - x;
-        float dy = ty - y;
-        float distSq = (dx * dx) + (dy * dy);
-        if (distSq <= step * step || distSq < 0.0001f)
-        {
-            nx = tx;
-            ny = ty;
-            return;
-        }
-
-        float inv = step / MathF.Sqrt(distSq);
-        nx = x + (dx * inv);
-        ny = y + (dy * inv);
-    }
-
-    private static float Distance(float ax, float ay, float bx, float by)
-    {
-        float dx = ax - bx;
-        float dy = ay - by;
-        return MathF.Sqrt((dx * dx) + (dy * dy));
-    }
-
-    private void BuildTerrain()
-    {
         for (int y = 0; y < MapHeight; y++)
         {
-            int creekCenter = 27 + (int)MathF.Round(MathF.Sin(y * 0.35f) * 1.4f);
+            int creekCenter = GetCreekCenterTileX(y);
             for (int x = 0; x < MapWidth; x++)
             {
                 TerrainKind kind = TerrainKind.Meadow;
                 if (Math.Abs(x - creekCenter) <= 1)
                 {
-                    kind = TerrainKind.WaterCreek;
+                    kind = (y == fordY || y == fordY + 1) ? TerrainKind.ShallowFord : TerrainKind.WaterCreek;
                 }
-                else if (x >= 8 && x <= 14 && y >= 13 && y <= 18)
+                else if (x >= fMinX && x <= fMaxX && y >= fMinY && y <= fMaxY)
                 {
                     kind = TerrainKind.FertileSoil;
                 }
-                else if (x <= 5 && y <= 7)
+                else if (x <= 11 && y <= 12)
                 {
                     kind = TerrainKind.StoneRidge;
                 }
-                else if (x <= 6 || y >= 19 || y <= 2)
+                else if (x <= 8 || y <= 4 || y >= MapHeight - 6 || x >= creekCenter + 3)
                 {
                     kind = TerrainKind.TimberGlade;
                 }
@@ -1769,81 +1586,216 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
                 _terrain[(y * MapWidth) + x] = (byte)kind;
             }
         }
+
+        // Central trampled camp earth around Depot, Hearth & Medical Tent
+        for (int y = hubY - 1; y <= hubY + 1; y++)
+        {
+            for (int x = hubX - 4; x <= hubX + 4; x++)
+            {
+                if (x >= 1 && y >= 1 && x < MapWidth - 1 && y < MapHeight - 1 && GetTerrain(x, y) != TerrainKind.WaterCreek)
+                {
+                    _terrain[(y * MapWidth) + x] = (byte)TerrainKind.WorkedEarth;
+                }
+            }
+        }
     }
 
-    private void PopulateResourceNodes()
+    private void PaintStarterPaths(int hubX, int hubY)
     {
-        // Timber trees around the outer clearing
-        for (int i = 0; i < 28; i++)
-        {
-            int x = 2 + NextInt(MapWidth - 8);
-            int y = 2 + NextInt(MapHeight - 4);
-            if (IsOuterRingTile(x, y) && !IsTileOccupied(x, y) && GetTerrain(x, y) != TerrainKind.WaterCreek)
-            {
-                AddResourceNode(ResourceNodeKind.TimberTree, x, y, 36);
-            }
-        }
+        // North lane to cabins and watchtower
+        PaintLineTerrain(hubX, hubY - 1, hubX, Math.Max(5, hubY - 8), TerrainKind.WornPath);
+        // South-west lane to fertile crop plots
+        PaintLineTerrain(hubX - 2, hubY + 1, hubX - 5, hubY + 4, TerrainKind.WornPath);
+        // East lane toward shallow creek ford
+        int creekAtHub = GetCreekCenterTileX(hubY);
+        PaintLineTerrain(hubX + 4, hubY, creekAtHub - 2, hubY, TerrainKind.WornPath);
+    }
 
-        // Stone boulders in north-west ridge & outer edges
-        for (int i = 0; i < 16; i++)
+    private void PaintLineTerrain(int x0, int y0, int x1, int y1, TerrainKind kind)
+    {
+        int steps = Math.Max(Math.Abs(x1 - x0), Math.Abs(y1 - y0));
+        if (steps <= 0) return;
+        for (int i = 0; i <= steps; i++)
         {
-            int x = 2 + NextInt(12);
-            int y = 2 + NextInt(MapHeight - 4);
-            if (IsOuterRingTile(x, y) && !IsTileOccupied(x, y) && GetTerrain(x, y) != TerrainKind.WaterCreek)
+            float t = i / (float)steps;
+            int tx = (int)MathF.Round(x0 + ((x1 - x0) * t));
+            int ty = (int)MathF.Round(y0 + ((y1 - y0) * t));
+            if (tx < 1 || ty < 1 || tx >= MapWidth - 1 || ty >= MapHeight - 1) continue;
+            TerrainKind cur = GetTerrain(tx, ty);
+            if (cur is TerrainKind.Meadow or TerrainKind.TimberGlade)
             {
-                AddResourceNode(ResourceNodeKind.StoneBoulder, x, y, 40);
-            }
-        }
-
-        // Wild berry bushes near creek & glades
-        for (int i = 0; i < 12; i++)
-        {
-            int x = 5 + NextInt(20);
-            int y = 2 + NextInt(MapHeight - 4);
-            if (IsOuterRingTile(x, y) && !IsTileOccupied(x, y) && GetTerrain(x, y) != TerrainKind.WaterCreek)
-            {
-                AddResourceNode(ResourceNodeKind.WildBerryBush, x, y, 20);
+                _terrain[(ty * MapWidth) + tx] = (byte)kind;
             }
         }
     }
 
-    private void SpawnInhabitants(int count)
+    private void PopulateResourceNodes(int hubX, int hubY)
+    {
+        // 1. Timber trees around wooded edges (west, north, south, and east of creek)
+        int treesPlaced = 0;
+        for (int attempt = 0; attempt < 220 && treesPlaced < 38; attempt++)
+        {
+            int x = 2 + NextInt(MapWidth - 5);
+            int y = 2 + NextInt(MapHeight - 4);
+            TerrainKind terrain = GetTerrain(x, y);
+            if (terrain is TerrainKind.WaterCreek or TerrainKind.ShallowFord or TerrainKind.FertileSoil or TerrainKind.WorkedEarth or TerrainKind.WornPath) continue;
+            if (IsInVillageCore(x, y, hubX, hubY) || IsTileOccupied(x, y)) continue;
+            if (terrain == TerrainKind.TimberGlade || attempt > 90)
+            {
+                AddResourceNode(ResourceNodeKind.TimberTree, x, y, SimulationCatalog.TimberTreeMaxYield);
+                treesPlaced++;
+            }
+        }
+
+        // 2. Finite Stone boulders concentrated in north-west ridge + outer rock outcrops
+        int stonesPlaced = 0;
+        for (int attempt = 0; attempt < 180 && stonesPlaced < 16; attempt++)
+        {
+            int x = attempt < 120 ? (2 + NextInt(12)) : (2 + NextInt(MapWidth - 14));
+            int y = attempt < 120 ? (2 + NextInt(13)) : (2 + NextInt(MapHeight - 4));
+            TerrainKind terrain = GetTerrain(x, y);
+            if (terrain is TerrainKind.WaterCreek or TerrainKind.ShallowFord or TerrainKind.FertileSoil or TerrainKind.WorkedEarth or TerrainKind.WornPath) continue;
+            if (IsInVillageCore(x, y, hubX, hubY) || IsTileOccupied(x, y)) continue;
+            AddResourceNode(ResourceNodeKind.StoneBoulder, x, y, SimulationCatalog.StoneBoulderMaxYield);
+            stonesPlaced++;
+        }
+
+        // 3. Wild berry bushes near meadow borders and western creek bank
+        int berriesPlaced = 0;
+        for (int attempt = 0; attempt < 160 && berriesPlaced < 14; attempt++)
+        {
+            int x = 5 + NextInt(Math.Max(8, MapWidth - 16));
+            int y = 3 + NextInt(MapHeight - 6);
+            TerrainKind terrain = GetTerrain(x, y);
+            if (terrain is TerrainKind.WaterCreek or TerrainKind.ShallowFord or TerrainKind.FertileSoil or TerrainKind.WorkedEarth or TerrainKind.WornPath) continue;
+            if (IsInVillageCore(x, y, hubX, hubY) || IsTileOccupied(x, y)) continue;
+            AddResourceNode(ResourceNodeKind.WildBerryBush, x, y, SimulationCatalog.WildBerryBushMaxYield);
+            berriesPlaced++;
+        }
+    }
+
+    private void SpawnInhabitants(int count, int hubX, int hubY)
     {
         for (int i = 0; i < count; i++)
         {
-            (string baseEn, string baseRu) = PioneerNames[i % PioneerNames.Length];
-            int suffix = (i / PioneerNames.Length) + 1;
-            string en = suffix == 1 ? baseEn : $"{baseEn} {suffix}";
-            string ru = suffix == 1 ? baseRu : $"{baseRu} {suffix}";
+            SimulationCatalog.PioneerArchetypeSpec arch = SimulationCatalog.StarterSixArchetypes[i % SimulationCatalog.StarterSixArchetypes.Length];
+            string en;
+            string ru;
+            if (i < SimulationCatalog.StarterSixArchetypes.Length)
+            {
+                en = arch.NameEn;
+                ru = arch.NameRu;
+            }
+            else
+            {
+                int extIdx = (i - SimulationCatalog.StarterSixArchetypes.Length) % SimulationCatalog.ExtendedPioneerNames.Length;
+                int cohort = ((i - SimulationCatalog.StarterSixArchetypes.Length) / SimulationCatalog.ExtendedPioneerNames.Length) + 1;
+                (string baseEn, string baseRu) = SimulationCatalog.ExtendedPioneerNames[extIdx];
+                en = cohort == 1 ? baseEn : $"{baseEn} {cohort}";
+                ru = cohort == 1 ? baseRu : $"{baseRu} {cohort}";
+            }
 
-            float angle = (i / (float)Math.Max(1, count)) * 6.283f;
-            float radius = 1.4f + ((i % 3) * 0.9f);
-            float sx = Math.Clamp(15.5f + (MathF.Cos(angle) * radius), 4.0f, 23.0f);
-            float sy = Math.Clamp(11.5f + (MathF.Sin(angle) * radius), 4.0f, 19.0f);
+            float angle = (i / (float)Math.Max(1, count)) * 6.283185f;
+            float radius = 1.6f + ((i % 3) * 0.85f);
+            float rawX = hubX + 0.5f + (MathF.Cos(angle) * radius);
+            float rawY = hubY + 0.5f + (MathF.Sin(angle) * radius);
+            GridTile walkable = _navigation.FindNearestWalkableTile(rawX, rawY);
 
-            _inhabitants.Add(new Inhabitant2D
+            var skills = new PioneerSkills
+            {
+                Gathering = arch.GatheringSkill,
+                Farming = arch.FarmingSkill,
+                Cooking = arch.CookingSkill,
+                Construction = arch.ConstructionSkill,
+                Medical = arch.MedicalSkill,
+                Defense = arch.DefenseSkill,
+            };
+
+            var pawn = new Inhabitant2D
             {
                 PawnId = 1000 + i,
                 NameKey = $"pioneer_{i}",
                 DisplayNameEn = en,
                 DisplayNameRu = ru,
-                RoleColorIndex = i % 6,
-                X = sx,
-                Y = sy,
-                TargetX = sx,
-                TargetY = sy,
+                RoleTitleKey = arch.RoleTitleKey,
+                RoleColorIndex = arch.RoleColorIndex,
+                X = walkable.X + 0.5f,
+                Y = walkable.Y + 0.5f,
+                TargetX = walkable.X + 0.5f,
+                TargetY = walkable.Y + 0.5f,
                 IsLiving = true,
-                CanDoctor = i == 0 || i % 4 == 0,
-                CanCook = i == 1 || i % 3 == 1,
-                CanConstruct = i == 2 || i % 2 == 0,
-                CanGrow = i == 3 || i % 2 == 1,
-                CanFight = i != 1 || count <= 3,
+                CanDoctor = skills.Medical >= 5,
+                CanCook = skills.Cooking >= 5,
+                CanConstruct = skills.Construction >= 5,
+                CanGrow = skills.Farming >= 5,
+                CanFight = skills.Defense >= 4,
+                Skills = skills,
+                TraitPrimary = arch.TraitPrimary,
+                TraitSecondary = arch.TraitSecondary,
                 Health = 1.0f,
-                Hunger = 0.78f + (NextFloat() * 0.18f),
-                Energy = 0.80f + (NextFloat() * 0.18f),
-                Mood = 0.72f + (NextFloat() * 0.18f),
-            });
+                Hunger = 0.72f + (NextFloat() * 0.22f),
+                Energy = 0.78f + (NextFloat() * 0.18f),
+                Mood = 0.74f + (NextFloat() * 0.14f),
+                Social = 0.70f + (NextFloat() * 0.22f),
+            };
+            pawn.AppendPersonalHistory(0L, "CA.History.Founded");
+            _inhabitants.Add(pawn);
         }
+    }
+
+    private void EnsureReachableStart(int hubX, int hubY)
+    {
+        GridTile origin = _navigation.FindNearestWalkableTile(hubX + 0.5f, hubY + 1.5f);
+        StartReachabilityReport report = _navigation.ValidateStartReachability(origin, _inhabitants, _structures, _resourceNodes);
+        if (!report.IsValid)
+        {
+            // Clear any randomly spawned blocking resource node directly adjacent to a starter structure
+            for (int i = _resourceNodes.Count - 1; i >= 0; i--)
+            {
+                ResourceNode2D n = _resourceNodes[i];
+                for (int s = 0; s < _structures.Count; s++)
+                {
+                    if (Math.Abs(n.TileX - _structures[s].TileX) <= 1 && Math.Abs(n.TileY - _structures[s].TileY) <= 1)
+                    {
+                        _resourceNodes.RemoveAt(i);
+                        break;
+                    }
+                }
+            }
+
+            // Guarantee minimum reachable nodes near camp on west side of creek if sparse
+            int safeX = Math.Max(4, hubX - 10);
+            int safeY = Math.Max(4, hubY - 2);
+            for (int k = 0; k < 6 && report.ReachableTimberNodes < 6; k++)
+            {
+                if (TryFindOpenTileNear(safeX, safeY + k, preferFertile: false, out int tx, out int ty))
+                {
+                    AddResourceNode(ResourceNodeKind.TimberTree, tx, ty, SimulationCatalog.TimberTreeMaxYield);
+                }
+            }
+
+            for (int k = 0; k < 4 && report.ReachableStoneNodes < 4; k++)
+            {
+                if (TryFindOpenTileNear(safeX, Math.Max(4, hubY - 8 + k), preferFertile: false, out int sx, out int sy))
+                {
+                    AddResourceNode(ResourceNodeKind.StoneBoulder, sx, sy, SimulationCatalog.StoneBoulderMaxYield);
+                }
+            }
+
+            for (int k = 0; k < 4 && report.ReachableBerryNodes < 3; k++)
+            {
+                if (TryFindOpenTileNear(hubX + 6, hubY + 3 + k, preferFertile: false, out int bx, out int by))
+                {
+                    AddResourceNode(ResourceNodeKind.WildBerryBush, bx, by, SimulationCatalog.WildBerryBushMaxYield);
+                }
+            }
+
+            RebuildNavigationGrid();
+            origin = _navigation.FindNearestWalkableTile(hubX + 0.5f, hubY + 1.5f);
+            report = _navigation.ValidateStartReachability(origin, _inhabitants, _structures, _resourceNodes);
+        }
+
+        LastStartReachability = report;
     }
 
     private void SyncRosterScratch()
@@ -1870,7 +1822,7 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
         }
     }
 
-    private void AddStructure(StructureKind kind, int x, int y, bool isBlueprint, float initialGrowth = 0.0f)
+    private void AddStructure(StructureKind kind, int x, int y, bool isBlueprint, float initialGrowth = 0.0f, bool isSown = true)
     {
         _structures.Add(new Structure2D
         {
@@ -1882,6 +1834,7 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
             BuildProgress = isBlueprint ? 0.0f : 1.0f,
             Integrity = 1.0f,
             GrowthProgress = initialGrowth,
+            IsSown = isSown,
         });
     }
 
@@ -1895,33 +1848,8 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
             TileY = y,
             RemainingYield = yieldAmount,
             MaxYield = yieldAmount,
+            DepletedAtTick = -1L,
         });
-    }
-
-    private void ConsumeBuildingMaterials(int totalCost)
-    {
-        int woodUsed = Math.Min(WoodStockpile, (totalCost * 2) / 3);
-        WoodStockpile -= woodUsed;
-        int remaining = totalCost - woodUsed;
-        int stoneUsed = Math.Min(StoneStockpile, remaining);
-        StoneStockpile -= stoneUsed;
-        remaining -= stoneUsed;
-        if (remaining > 0)
-        {
-            WoodStockpile = Math.Max(0, WoodStockpile - remaining);
-        }
-    }
-
-    private void RegrowDepletedResourceNodeIfNeeded()
-    {
-        for (int i = 0; i < _resourceNodes.Count; i++)
-        {
-            if (_resourceNodes[i].RemainingYield <= 0)
-            {
-                _resourceNodes[i].RemainingYield = _resourceNodes[i].MaxYield;
-                return;
-            }
-        }
     }
 
     private void SpawnCue(float wx, float wy, uint colorArgb, string labelKey, int amount)
@@ -1939,24 +1867,37 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
         _cueCursor = (_cueCursor + 1) % _floatingCues.Length;
     }
 
-    private bool IsOuterRingTile(int x, int y) => x < 9 || x > 21 || y < 6 || y > 17;
+    private bool IsInVillageCore(int x, int y, int hubX, int hubY) =>
+        Math.Abs(x - hubX) <= 7 && Math.Abs(y - hubY) <= 7;
 
-    private bool IsTileOccupied(int x, int y)
+    private bool HasStructureAt(int x, int y)
     {
         for (int i = 0; i < _structures.Count; i++)
         {
-            if (_structures[i].TileX == x && _structures[i].TileY == y)
-            {
-                return true;
-            }
+            if (_structures[i].TileX == x && _structures[i].TileY == y) return true;
         }
 
+        return false;
+    }
+
+    private bool HasInhabitantOnTile(int x, int y)
+    {
+        for (int i = 0; i < _inhabitants.Count; i++)
+        {
+            Inhabitant2D p = _inhabitants[i];
+            if (!p.IsLiving) continue;
+            if ((int)MathF.Floor(p.X) == x && (int)MathF.Floor(p.Y) == y) return true;
+        }
+
+        return false;
+    }
+
+    private bool IsTileOccupied(int x, int y)
+    {
+        if (HasStructureAt(x, y)) return true;
         for (int i = 0; i < _resourceNodes.Count; i++)
         {
-            if (_resourceNodes[i].RemainingYield > 0 && _resourceNodes[i].TileX == x && _resourceNodes[i].TileY == y)
-            {
-                return true;
-            }
+            if (_resourceNodes[i].TileX == x && _resourceNodes[i].TileY == y) return true;
         }
 
         return false;
@@ -1966,10 +1907,7 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
     {
         for (int i = 0; i < _fires.Count; i++)
         {
-            if (_fires[i].TileX == x && _fires[i].TileY == y)
-            {
-                return true;
-            }
+            if (_fires[i].TileX == x && _fires[i].TileY == y) return true;
         }
 
         return false;
@@ -1977,29 +1915,25 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
 
     private bool TryFindOpenTileNear(int anchorX, int anchorY, bool preferFertile, out int outX, out int outY)
     {
-        for (int radius = 1; radius <= 10; radius++)
+        int maxRadius = Math.Min(16, Math.Max(MapWidth, MapHeight) / 2);
+        for (int radius = 1; radius <= maxRadius; radius++)
         {
             for (int dy = -radius; dy <= radius; dy++)
             {
                 for (int dx = -radius; dx <= radius; dx++)
                 {
+                    if (Math.Abs(dx) != radius && Math.Abs(dy) != radius) continue;
                     int cx = anchorX + dx;
                     int cy = anchorY + dy;
-                    if (cx < 3 || cy < 3 || cx >= MapWidth - 5 || cy >= MapHeight - 3)
-                    {
-                        continue;
-                    }
+                    if (cx < 3 || cy < 3 || cx >= MapWidth - 5 || cy >= MapHeight - 3) continue;
 
                     TerrainKind terrain = GetTerrain(cx, cy);
-                    if (terrain == TerrainKind.WaterCreek || IsTileOccupied(cx, cy))
-                    {
-                        continue;
-                    }
+                    if (!SimulationCatalog.IsTerrainWalkable(terrain) || terrain == TerrainKind.ShallowFord || IsTileOccupied(cx, cy)) continue;
+                    if (preferFertile && radius <= 6 && terrain != TerrainKind.FertileSoil) continue;
+                    if (!preferFertile && terrain == TerrainKind.FertileSoil && radius <= 8) continue;
 
-                    if (preferFertile && radius <= 4 && terrain != TerrainKind.FertileSoil)
-                    {
-                        continue;
-                    }
+                    // Keep a 1-tile walking gap around solid non-crop structures so doors are never sealed shut
+                    if (!preferFertile && HasAdjacentSolidStructure(cx, cy)) continue;
 
                     outX = cx;
                     outY = cy;
@@ -2013,19 +1947,34 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
         return false;
     }
 
+    private bool HasAdjacentSolidStructure(int x, int y)
+    {
+        for (int i = 0; i < _structures.Count; i++)
+        {
+            Structure2D s = _structures[i];
+            if (s.Kind == StructureKind.CropPlot) continue;
+            if (Math.Abs(s.TileX - x) <= 1 && Math.Abs(s.TileY - y) <= 1) return true;
+        }
+
+        return false;
+    }
+
     private bool TryFindBuildSlot(int anchorX, int anchorY, bool perimeter, out int outX, out int outY)
     {
         if (perimeter)
         {
-            int[,] towerSlots =
+            int hubX = (int)MathF.Floor(SettlementCenterX);
+            int hubY = (int)MathF.Floor(SettlementCenterY);
+            int[,] towerOffsets =
             {
-                { 8, 5 }, { 8, 11 }, { 8, 17 }, { 15, 19 }, { 22, 5 }, { 22, 11 }, { 22, 17 }, { 12, 4 }, { 19, 4 },
+                { -9, -8 }, { -9, 0 }, { -9, 8 }, { 0, 11 }, { 9, -8 }, { 9, 0 }, { 9, 8 }, { -4, -9 }, { 5, -9 },
             };
-            for (int i = 0; i < towerSlots.GetLength(0); i++)
+            for (int i = 0; i < towerOffsets.GetLength(0); i++)
             {
-                int tx = towerSlots[i, 0];
-                int ty = towerSlots[i, 1];
-                if (!IsTileOccupied(tx, ty) && GetTerrain(tx, ty) != TerrainKind.WaterCreek)
+                int tx = Math.Clamp(hubX + towerOffsets[i, 0], 3, MapWidth - 6);
+                int ty = Math.Clamp(hubY + towerOffsets[i, 1], 3, MapHeight - 4);
+                TerrainKind t = GetTerrain(tx, ty);
+                if (!IsTileOccupied(tx, ty) && SimulationCatalog.IsTerrainWalkable(t) && t != TerrainKind.ShallowFord && !HasAdjacentSolidStructure(tx, ty))
                 {
                     outX = tx;
                     outY = ty;
@@ -2035,178 +1984,6 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
         }
 
         return TryFindOpenTileNear(anchorX, anchorY, preferFertile: false, out outX, out outY);
-    }
-
-    private Structure2D FindPrimaryStructure(StructureKind kind)
-    {
-        for (int i = 0; i < _structures.Count; i++)
-        {
-            if (_structures[i].Kind == kind && !_structures[i].IsBlueprint)
-            {
-                return _structures[i];
-            }
-        }
-
-        return _structures[0];
-    }
-
-    private Structure2D? FindNearestBuiltStructure(StructureKind kind, float x, float y)
-    {
-        Structure2D? best = null;
-        float bestD2 = float.MaxValue;
-        for (int i = 0; i < _structures.Count; i++)
-        {
-            Structure2D s = _structures[i];
-            if (s.Kind != kind || s.IsBlueprint)
-            {
-                continue;
-            }
-
-            float dx = (s.TileX + 0.5f) - x;
-            float dy = (s.TileY + 0.5f) - y;
-            float d2 = (dx * dx) + (dy * dy);
-            if (d2 < bestD2)
-            {
-                bestD2 = d2;
-                best = s;
-            }
-        }
-
-        return best;
-    }
-
-    private Structure2D? FindNearestBlueprint(float x, float y)
-    {
-        Structure2D? best = null;
-        float bestD2 = float.MaxValue;
-        for (int i = 0; i < _structures.Count; i++)
-        {
-            Structure2D s = _structures[i];
-            if (!s.IsBlueprint)
-            {
-                continue;
-            }
-
-            float dx = (s.TileX + 0.5f) - x;
-            float dy = (s.TileY + 0.5f) - y;
-            float d2 = (dx * dx) + (dy * dy);
-            if (d2 < bestD2)
-            {
-                bestD2 = d2;
-                best = s;
-            }
-        }
-
-        return best;
-    }
-
-    private FireHazard2D? FindNearestFire(float x, float y)
-    {
-        FireHazard2D? best = null;
-        float bestD2 = float.MaxValue;
-        for (int i = 0; i < _fires.Count; i++)
-        {
-            FireHazard2D f = _fires[i];
-            float dx = (f.TileX + 0.5f) - x;
-            float dy = (f.TileY + 0.5f) - y;
-            float d2 = (dx * dx) + (dy * dy);
-            if (d2 < bestD2)
-            {
-                bestD2 = d2;
-                best = f;
-            }
-        }
-
-        return best;
-    }
-
-    private Raider2D? FindNearestRaider(float x, float y)
-    {
-        Raider2D? best = null;
-        float bestD2 = float.MaxValue;
-        for (int i = 0; i < _raiders.Count; i++)
-        {
-            Raider2D r = _raiders[i];
-            if (r.Health <= 0.0f)
-            {
-                continue;
-            }
-
-            float dx = r.X - x;
-            float dy = r.Y - y;
-            float d2 = (dx * dx) + (dy * dy);
-            if (d2 < bestD2)
-            {
-                bestD2 = d2;
-                best = r;
-            }
-        }
-
-        return best;
-    }
-
-    private Inhabitant2D? FindNearestBleedingInhabitant(float x, float y, int excludePawnId)
-    {
-        Inhabitant2D? best = null;
-        float bestD2 = float.MaxValue;
-        for (int i = 0; i < _inhabitants.Count; i++)
-        {
-            Inhabitant2D p = _inhabitants[i];
-            if (!p.IsLiving || !p.IsBleedingCritically || p.PawnId == excludePawnId)
-            {
-                continue;
-            }
-
-            float dx = p.X - x;
-            float dy = p.Y - y;
-            float d2 = (dx * dx) + (dy * dy);
-            if (d2 < bestD2)
-            {
-                bestD2 = d2;
-                best = p;
-            }
-        }
-
-        return best;
-    }
-
-    private ResourceNode2D? FindBestResourceNode(float x, float y, bool preferFood)
-    {
-        ResourceNode2D? best = null;
-        float bestScore = float.MaxValue;
-        bool needStone = StoneStockpile < WoodStockpile / 2;
-        for (int i = 0; i < _resourceNodes.Count; i++)
-        {
-            ResourceNode2D n = _resourceNodes[i];
-            if (n.RemainingYield <= 0)
-            {
-                continue;
-            }
-
-            float d = Distance(x, y, n.TileX + 0.5f, n.TileY + 0.5f);
-            float bias = 0.0f;
-            if (preferFood && n.Kind != ResourceNodeKind.WildBerryBush)
-            {
-                bias += 18.0f;
-            }
-            else if (!preferFood && n.Kind == ResourceNodeKind.WildBerryBush)
-            {
-                bias += 14.0f;
-            }
-            else if (needStone && n.Kind == ResourceNodeKind.StoneBoulder)
-            {
-                bias -= 5.0f;
-            }
-
-            float score = d + bias;
-            if (score < bestScore)
-            {
-                bestScore = score;
-                best = n;
-            }
-        }
-
-        return best;
     }
 
     private uint NextUInt()
@@ -2222,110 +1999,27 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
     private int NextInt(int exclusiveMax) => exclusiveMax <= 1 ? 0 : (int)(NextUInt() % (uint)exclusiveMax);
     private float NextFloat() => (NextUInt() & 0x00FFFFFFU) / 16777216.0f;
 
-    private static List<Inhabitant2D> CloneInhabitants(List<Inhabitant2D> src)
+    private static void MoveToward(float x, float y, float tx, float ty, float step, out float nx, out float ny)
     {
-        var list = new List<Inhabitant2D>(src.Count);
-        for (int i = 0; i < src.Count; i++)
+        float dx = tx - x;
+        float dy = ty - y;
+        float distSq = (dx * dx) + (dy * dy);
+        if (distSq <= step * step || distSq < 0.0001f)
         {
-            Inhabitant2D p = src[i];
-            list.Add(new Inhabitant2D
-            {
-                PawnId = p.PawnId,
-                NameKey = p.NameKey,
-                DisplayNameEn = p.DisplayNameEn,
-                DisplayNameRu = p.DisplayNameRu,
-                RoleColorIndex = p.RoleColorIndex,
-                X = p.X,
-                Y = p.Y,
-                TargetX = p.TargetX,
-                TargetY = p.TargetY,
-                IsLiving = p.IsLiving,
-                IsBleedingCritically = p.IsBleedingCritically,
-                NeedsMedicalTending = p.NeedsMedicalTending,
-                CanDoctor = p.CanDoctor,
-                CanCook = p.CanCook,
-                CanConstruct = p.CanConstruct,
-                CanGrow = p.CanGrow,
-                CanFight = p.CanFight,
-                Health = p.Health,
-                Hunger = p.Hunger,
-                Energy = p.Energy,
-                Mood = p.Mood,
-                Activity = p.Activity,
-                ManualOrder = p.ManualOrder,
-                CarriedCargo = p.CarriedCargo,
-                CarriedAmount = p.CarriedAmount,
-                AssignedEntityId = p.AssignedEntityId,
-                TaskProgress = p.TaskProgress,
-            });
+            nx = tx;
+            ny = ty;
+            return;
         }
 
-        return list;
+        float inv = step / MathF.Sqrt(distSq);
+        nx = x + (dx * inv);
+        ny = y + (dy * inv);
     }
 
-    private static List<Structure2D> CloneStructures(List<Structure2D> src)
+    private static float Distance(float ax, float ay, float bx, float by)
     {
-        var list = new List<Structure2D>(src.Count);
-        for (int i = 0; i < src.Count; i++)
-        {
-            Structure2D s = src[i];
-            list.Add(new Structure2D
-            {
-                Id = s.Id,
-                Kind = s.Kind,
-                TileX = s.TileX,
-                TileY = s.TileY,
-                IsBlueprint = s.IsBlueprint,
-                BuildProgress = s.BuildProgress,
-                Integrity = s.Integrity,
-                GrowthProgress = s.GrowthProgress,
-            });
-        }
-
-        return list;
-    }
-
-    private static List<ResourceNode2D> CloneResourceNodes(List<ResourceNode2D> src)
-    {
-        var list = new List<ResourceNode2D>(src.Count);
-        for (int i = 0; i < src.Count; i++)
-        {
-            ResourceNode2D n = src[i];
-            list.Add(new ResourceNode2D
-            {
-                Id = n.Id,
-                Kind = n.Kind,
-                TileX = n.TileX,
-                TileY = n.TileY,
-                RemainingYield = n.RemainingYield,
-                MaxYield = n.MaxYield,
-            });
-        }
-
-        return list;
-    }
-
-    private static List<FireHazard2D> CloneFires(List<FireHazard2D> src)
-    {
-        var list = new List<FireHazard2D>(src.Count);
-        for (int i = 0; i < src.Count; i++)
-        {
-            FireHazard2D f = src[i];
-            list.Add(new FireHazard2D { Id = f.Id, TileX = f.TileX, TileY = f.TileY, Intensity = f.Intensity, AgeTicks = f.AgeTicks });
-        }
-
-        return list;
-    }
-
-    private static List<Raider2D> CloneRaiders(List<Raider2D> src)
-    {
-        var list = new List<Raider2D>(src.Count);
-        for (int i = 0; i < src.Count; i++)
-        {
-            Raider2D r = src[i];
-            list.Add(new Raider2D { Id = r.Id, X = r.X, Y = r.Y, Health = r.Health, TargetX = r.TargetX, TargetY = r.TargetY });
-        }
-
-        return list;
+        float dx = ax - bx;
+        float dy = ay - by;
+        return MathF.Sqrt((dx * dx) + (dy * dy));
     }
 }

@@ -4,11 +4,14 @@ using System.IO;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using ColonyAutonomy.Adapter;
+using ColonyAutonomy.Core.Abstractions;
 using ColonyAutonomy.Core.Commands;
 using ColonyAutonomy.Core.Engine;
 using ColonyAutonomy.Core.Policy;
 using ColonyAutonomy.Core.Primitives;
+using ColonyAutonomy.Core.Profiles;
 using ColonyAutonomy.Core.Scheduling;
+using ColonyAutonomy.Core.State;
 using ColonyAutonomy.Observer;
 
 namespace ColonyAutonomy.Simulation2D;
@@ -16,12 +19,12 @@ namespace ColonyAutonomy.Simulation2D;
 /// <summary>
 /// High-level standalone playable colony session orchestrating <see cref="ColonySettlement2D"/>,
 /// <see cref="ColonyPlannerEngine"/>, <see cref="SynchronousMainThreadAdapter"/>,
-/// <see cref="PerformanceProfileCoordinator"/>, <see cref="ObserverController"/>, bounded speed control,
-/// atomic JSON save/load, bilingual localization, and honest standalone prototype telemetry.
+/// <see cref="PerformanceProfileCoordinator"/>, <see cref="ObserverController"/>, FPS-independent fixed-step
+/// simulation timing, staged atomic JSON save/load with v1-&gt;v2 migration, and bilingual localization.
 /// </summary>
 public sealed class StandaloneColonySession
 {
-    public const double BaseTicksPerSecond = 30.0;
+    public const double BaseTicksPerSecond = SimulationCatalog.BaseTicksPerSecond;
     public const int MaxTicksPerFrame = 6;
     public const string TelemetrySourceTag = "STANDALONE_ANDROID_PROTOTYPE_TELEMETRY_NOT_PORT17";
 
@@ -48,6 +51,8 @@ public sealed class StandaloneColonySession
     private double _lastPlannerStepMs;
     private double _tpsWindowSeconds;
     private int _tpsWindowTicks;
+    private double _effectiveSpeedRatio = 1.0;
+    private bool _isSpeedThrottled;
 
     public ColonySettlement2D World => _world;
     public ColonyPlannerEngine Planner => _planner;
@@ -60,6 +65,10 @@ public sealed class StandaloneColonySession
     public bool IsPaused => Speed == SimulationSpeed.Paused;
     public bool GuideCompleted { get; set; }
     public string LastStatusLocalizationKey { get; private set; } = "CA.Demo.Status.TapHint";
+    public string LastLoadErrorDetail { get; private set; } = string.Empty;
+    public bool LastLoadMigratedFromLegacyV1 { get; private set; }
+    public double EffectiveSpeedRatio => _effectiveSpeedRatio;
+    public bool IsSpeedThrottled => _isSpeedThrottled;
     public SettlementInspectionTarget ActiveInspection { get; private set; } = new(InspectionTargetKind.None, -1, 0f, 0f);
     public ColonyChronicle Chronicle => _world.Chronicle;
 
@@ -76,7 +85,6 @@ public sealed class StandaloneColonySession
         _localization = new StandaloneLocalizationProvider();
         _localization.SetLanguage(initialLanguageCode);
 
-        // Responsive bounded schedule tuned for real-time 30 Hz standalone mobile gameplay
         var schedule = new PlannerScheduleConfig(
             T0SafetyHeartbeatIntervalTicks: 30,
             T1OperationalIntervalTicks: 90,
@@ -88,7 +96,8 @@ public sealed class StandaloneColonySession
 
         _planner = new ColonyPlannerEngine(
             schedule: schedule,
-            budget: PlannerBudgetConfig.CreateDeterministicDefault());
+            budget: PlannerBudgetConfig.CreateDeterministicDefault(),
+            customWeightProvider: new StandaloneValleyWeightProvider());
 
         _adapter = new SynchronousMainThreadAdapter(
             _planner,
@@ -110,6 +119,11 @@ public sealed class StandaloneColonySession
     {
         Speed = speed;
         _observer.SetPlayerPaused(speed == SimulationSpeed.Paused);
+        if (speed == SimulationSpeed.Paused)
+        {
+            _isSpeedThrottled = false;
+            _effectiveSpeedRatio = 0.0;
+        }
     }
 
     public void TogglePause() => SetSpeed(IsPaused ? SimulationSpeed.Normal1x : SimulationSpeed.Paused);
@@ -126,13 +140,21 @@ public sealed class StandaloneColonySession
 
     public void ToggleLanguage() => SetLanguage(_localization.IsRussian ? StandaloneLocalizationProvider.EnglishCode : StandaloneLocalizationProvider.RussianCode);
 
-    public ObserverActionResult SetOperatingMode(AutonomyOperatingMode mode)
+    public ObserverActionResult SetOperatingMode(AutonomyOperatingMode mode) =>
+        SetOperatingMode(mode, explicitExperimenterOptIn: false);
+
+    public ObserverActionResult SetOperatingMode(AutonomyOperatingMode mode, bool explicitExperimenterOptIn)
     {
         ProfileId profile = _planner.Policy.PrimaryProfile.IsNone ? ProfileId.Survival : _planner.Policy.PrimaryProfile;
-        ObserverActionResult result = _observer.SetOperatingMode(mode, profile);
+        ObserverActionResult result = _observer.SetOperatingMode(mode, profile, explicitExperimenterOptIn);
         LastStatusLocalizationKey = result.StatusLocalizationKey;
         if (result.Succeeded)
         {
+            if (mode == AutonomyOperatingMode.Classic)
+            {
+                _world.CancelAutonomousJobsForClassicMode();
+            }
+
             _world.Chronicle.Record(_world.GameTick, ChroniclePriority.Action, ChronicleEventKind.ModeChanged, "CA.Chron.ModeChanged", cooldownTicks: 10L);
         }
 
@@ -218,9 +240,29 @@ public sealed class StandaloneColonySession
         return ok;
     }
 
+    public bool CancelBlueprint(int structureId)
+    {
+        bool ok = _world.TryCancelBlueprint(structureId);
+        if (ok)
+        {
+            LastStatusLocalizationKey = "CA.Demo.Status.BlueprintCancelled";
+            if (ActiveInspection.Kind == InspectionTargetKind.Structure && ActiveInspection.EntityId == structureId)
+            {
+                ClearInspection();
+            }
+        }
+
+        return ok;
+    }
+
     public void InspectAtWorldTile(float worldTileX, float worldTileY)
     {
         ActiveInspection = _world.HitTest(worldTileX, worldTileY);
+    }
+
+    public void InspectEntity(InspectionTargetKind kind, int entityId, float fallbackX, float fallbackY)
+    {
+        ActiveInspection = new SettlementInspectionTarget(kind, entityId, fallbackX, fallbackY);
     }
 
     public void ClearInspection() => ActiveInspection = new SettlementInspectionTarget(InspectionTargetKind.None, -1, 0f, 0f);
@@ -230,18 +272,45 @@ public sealed class StandaloneColonySession
         _world.InitializeNewColony(preset, seed);
         _adapter.BindNewWorldOrMap(_world.WorldId, _world.MapId);
         _tickAccumulator = 0.0;
+        _tpsWindowSeconds = 0.0;
+        _tpsWindowTicks = 0;
+        _effectiveSpeedRatio = 1.0;
+        _isSpeedThrottled = false;
         ClearInspection();
         LastStatusLocalizationKey = "CA.Demo.Status.TapHint";
     }
 
+    /// <summary>Advances the session by an exact integer count of fixed simulation ticks (deterministic headless testing).</summary>
+    public void StepExactTicks(int tickCount, bool observerPanelOpen = false)
+    {
+        if (tickCount <= 0 || Speed == SimulationSpeed.Paused) return;
+        _observer.SetObserverPanelOpen(observerPanelOpen);
+        int scanSlice = _performance.CurrentSettings.TargetFpsCap <= 30 ? 8 : 16;
+        AutonomyOperatingMode mode = _planner.Policy.Mode;
+        bool stopped = _planner.ManualOverride.IsEmergencyStopped;
+
+        for (int i = 0; i < tickCount; i++)
+        {
+            _frameCounter++;
+            _world.AdvanceTick(mode, stopped);
+            _adapter.StepAndExecuteOnMainThread(_frameCounter, observerPanelOpen, scanSlice);
+        }
+
+        if (observerPanelOpen)
+        {
+            _observer.RefreshInspectorIfOpen(_world.GameTick);
+        }
+    }
+
     /// <summary>
-    /// Advances the session by one visual frame (<paramref name="deltaSeconds"/>), clamping simulation work
-    /// strictly to <see cref="MaxTicksPerFrame"/> so slow devices never enter a spiral of death.
+    /// Advances the session by one visual frame (<paramref name="deltaSeconds"/>) using an FPS-independent
+    /// fixed-step accumulator with bounded per-frame catch-up (<see cref="MaxTicksPerFrame"/>) and honest
+    /// throttle reporting when realized speed falls below requested speed.
     /// </summary>
     public int StepFrame(double deltaSeconds, bool observerPanelOpen)
     {
         _frameCounter++;
-        double clampedDt = Math.Clamp(deltaSeconds, 0.001, 0.100);
+        double clampedDt = Math.Clamp(deltaSeconds, 0.0005, 0.250);
         _lastFrameMs = clampedDt * 1000.0;
         double instantFps = 1.0 / clampedDt;
         _rollingFps = (_rollingFps * 0.90) + (instantFps * 0.10);
@@ -249,6 +318,8 @@ public sealed class StandaloneColonySession
         if (Speed == SimulationSpeed.Paused)
         {
             _measuredSimTps = 0.0;
+            _effectiveSpeedRatio = 0.0;
+            _isSpeedThrottled = false;
             _observer.SetObserverPanelOpen(observerPanelOpen);
             if (observerPanelOpen)
             {
@@ -260,19 +331,22 @@ public sealed class StandaloneColonySession
 
         double speedScale = (double)(byte)Speed;
         _tickAccumulator += clampedDt * BaseTicksPerSecond * speedScale;
-        int ticksToRun = Math.Min(MaxTicksPerFrame, (int)_tickAccumulator);
+        int ticksToRun = Math.Min(MaxTicksPerFrame, (int)Math.Floor(_tickAccumulator + 1e-9));
         if (ticksToRun > 0)
         {
-            _tickAccumulator -= ticksToRun;
-            if (_tickAccumulator > MaxTicksPerFrame)
-            {
-                _tickAccumulator = 0.0;
-            }
+            _tickAccumulator = Math.Max(0.0, _tickAccumulator - ticksToRun);
         }
 
-        bool autonomyActive = _planner.Policy.Mode == AutonomyOperatingMode.Observer &&
-                              !_planner.ManualOverride.IsEmergencyStopped;
+        // Bound catch-up backlog to prevent spiral of death without discarding normal fractional remainder
+        bool hitCatchupCap = false;
+        if (_tickAccumulator > MaxTicksPerFrame)
+        {
+            _tickAccumulator = MaxTicksPerFrame;
+            hitCatchupCap = true;
+        }
 
+        AutonomyOperatingMode mode = _planner.Policy.Mode;
+        bool stopped = _planner.ManualOverride.IsEmergencyStopped;
         _observer.SetObserverPanelOpen(observerPanelOpen);
 
         long simStart = Stopwatch.GetTimestamp();
@@ -281,7 +355,7 @@ public sealed class StandaloneColonySession
 
         for (int i = 0; i < ticksToRun; i++)
         {
-            _world.AdvanceTick(autonomyActive);
+            _world.AdvanceTick(mode, stopped);
 
             long planStart = Stopwatch.GetTimestamp();
             _adapter.StepAndExecuteOnMainThread(
@@ -305,12 +379,16 @@ public sealed class StandaloneColonySession
         {
             _measuredSimTps = _tpsWindowTicks / _tpsWindowSeconds;
             double targetTps = BaseTicksPerSecond * speedScale;
-            _world.RealizedToTargetTpsRatio = targetTps > 0.0
-                ? (float)Math.Clamp(_measuredSimTps / targetTps, 0.0, 1.0)
-                : 1.0f;
+            _effectiveSpeedRatio = targetTps > 0.0 ? Math.Clamp(_measuredSimTps / targetTps, 0.0, 1.0) : 1.0;
+            _isSpeedThrottled = hitCatchupCap || _effectiveSpeedRatio < 0.85;
+            _world.RealizedToTargetTpsRatio = (float)_effectiveSpeedRatio;
             _performance.EvaluateAdaptiveTelemetry(_world.GameTick);
             _tpsWindowSeconds = 0.0;
             _tpsWindowTicks = 0;
+        }
+        else if (hitCatchupCap)
+        {
+            _isSpeedThrottled = true;
         }
 
         if (observerPanelOpen)
@@ -330,9 +408,11 @@ public sealed class StandaloneColonySession
             LastSimTickMs: _lastSimTickMs,
             LastPlannerStepMs: _lastPlannerStepMs,
             GameTick: _world.GameTick,
-            ColonistCount: _world.ColonistCount,
+            ColonistCount: _world.LivingColonistCount,
             TargetFpsCap: _performance.CurrentSettings.TargetFpsCap,
-            Speed: Speed);
+            Speed: Speed,
+            EffectiveSpeedRatio: _effectiveSpeedRatio,
+            IsSpeedThrottled: _isSpeedThrottled);
 
     public string ExportSaveJson()
     {
@@ -349,25 +429,95 @@ public sealed class StandaloneColonySession
         return JsonSerializer.Serialize(doc, SaveSerializerOptions);
     }
 
-    public bool TryImportSaveJson(string utf8Json)
+    public bool TryImportSaveJson(string utf8Json, bool recordLoadedChronicleEntry = true)
     {
+        LastLoadErrorDetail = string.Empty;
+        LastLoadMigratedFromLegacyV1 = false;
+
         if (string.IsNullOrWhiteSpace(utf8Json))
         {
+            LastLoadErrorDetail = "Empty save payload.";
+            LastStatusLocalizationKey = "CA.Demo.Status.CorruptedSave";
             return false;
         }
 
-        SettlementSaveDocument? doc = JsonSerializer.Deserialize<SettlementSaveDocument>(utf8Json, SaveSerializerOptions);
-        if (doc is null || doc.SchemaVersion != SettlementSaveDocument.CurrentSchemaVersion)
+        SettlementSaveDocument? doc;
+        try
         {
+            doc = JsonSerializer.Deserialize<SettlementSaveDocument>(utf8Json, SaveSerializerOptions);
+        }
+        catch (Exception ex)
+        {
+            LastLoadErrorDetail = $"Invalid JSON: {ex.Message}";
+            LastStatusLocalizationKey = "CA.Demo.Status.CorruptedSave";
             return false;
         }
 
-        _world.RestoreFromSaveDocument(doc);
+        if (doc is null)
+        {
+            LastLoadErrorDetail = "Null save document.";
+            LastStatusLocalizationKey = "CA.Demo.Status.CorruptedSave";
+            return false;
+        }
+
+        // Stage-validate adapter JSON payload BEFORE mutating live world state!
         if (!string.IsNullOrWhiteSpace(doc.AdapterStateJson))
         {
-            _adapter.ImportPersistentEnvelopeJson(doc.AdapterStateJson);
+            try
+            {
+                using JsonDocument parsedAdapter = JsonDocument.Parse(doc.AdapterStateJson);
+                if (parsedAdapter.RootElement.ValueKind != JsonValueKind.Object ||
+                    !parsedAdapter.RootElement.TryGetProperty("envelopeSchemaVersion", out JsonElement verEl) ||
+                    verEl.GetInt32() != AdapterPersistentEnvelope.CurrentEnvelopeVersion)
+                {
+                    LastLoadErrorDetail = "Corrupted or unsupported AdapterPersistentEnvelope inside save.";
+                    LastStatusLocalizationKey = "CA.Demo.Status.CorruptedSave";
+                    return false;
+                }
+            }
+            catch (Exception ex)
+            {
+                LastLoadErrorDetail = $"Invalid AdapterStateJson: {ex.Message}";
+                LastStatusLocalizationKey = "CA.Demo.Status.CorruptedSave";
+                return false;
+            }
         }
 
+        // Snapshot current session in memory so a failure during adapter restore can NEVER corrupt live state!
+        string rollbackSnapshotJson = ExportSaveJson();
+        if (!_world.TryValidateAndRestoreSaveDocument(doc, out bool migratedFromV1, out string worldErr))
+        {
+            LastLoadErrorDetail = worldErr;
+            LastStatusLocalizationKey = "CA.Demo.Status.CorruptedSave";
+            return false;
+        }
+
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(doc.AdapterStateJson))
+            {
+                _adapter.ImportPersistentEnvelopeJson(doc.AdapterStateJson);
+            }
+            else
+            {
+                _adapter.BindNewWorldOrMap(_world.WorldId, _world.MapId);
+            }
+        }
+        catch (Exception ex)
+        {
+            // Roll back world atomically so live state remains intact on invalid adapter payload
+            SettlementSaveDocument? rollbackDoc = JsonSerializer.Deserialize<SettlementSaveDocument>(rollbackSnapshotJson, SaveSerializerOptions);
+            if (rollbackDoc is not null)
+            {
+                _world.TryValidateAndRestoreSaveDocument(rollbackDoc, out _, out _);
+            }
+
+            LastLoadErrorDetail = $"Failed restoring planner state: {ex.Message}";
+            LastStatusLocalizationKey = "CA.Demo.Status.CorruptedSave";
+            return false;
+        }
+
+        LastLoadMigratedFromLegacyV1 = migratedFromV1;
         SetLanguage(doc.LanguageCode);
         SetSpeed(doc.Speed);
         GuideCompleted = doc.GuideCompleted;
@@ -377,9 +527,15 @@ public sealed class StandaloneColonySession
         }
 
         _tickAccumulator = 0.0;
+        _tpsWindowSeconds = 0.0;
+        _tpsWindowTicks = 0;
         ClearInspection();
-        LastStatusLocalizationKey = "CA.Demo.Status.Loaded";
-        _world.Chronicle.Record(_world.GameTick, ChroniclePriority.Info, ChronicleEventKind.ColonyLoaded, "CA.Chron.Loaded", cooldownTicks: 0L);
+        LastStatusLocalizationKey = migratedFromV1 ? "CA.Demo.Status.MigratedSave" : "CA.Demo.Status.Loaded";
+        if (recordLoadedChronicleEntry)
+        {
+            _world.Chronicle.Record(_world.GameTick, ChroniclePriority.Info, ChronicleEventKind.ColonyLoaded, "CA.Chron.Loaded", cooldownTicks: 0L);
+        }
+
         return true;
     }
 
@@ -403,10 +559,109 @@ public sealed class StandaloneColonySession
         if (!File.Exists(filePath))
         {
             LastStatusLocalizationKey = "CA.Demo.Status.NoSave";
+            LastLoadErrorDetail = "Save file does not exist.";
             return false;
         }
 
-        string json = File.ReadAllText(filePath);
+        string json;
+        try
+        {
+            json = File.ReadAllText(filePath);
+        }
+        catch (Exception ex)
+        {
+            LastStatusLocalizationKey = "CA.Demo.Status.CorruptedSave";
+            LastLoadErrorDetail = $"Read failed: {ex.Message}";
+            return false;
+        }
+
         return TryImportSaveJson(json);
+    }
+
+    public static SaveSlotSummary InspectSaveSlot(string slotId, string filePath)
+    {
+        if (!File.Exists(filePath))
+        {
+            return new SaveSlotSummary(slotId, filePath, Exists: false, IsCorrupted: false, 0, 0, 0, 0, 0f, 0L, string.Empty);
+        }
+
+        try
+        {
+            string json = File.ReadAllText(filePath);
+            SettlementSaveDocument? doc = JsonSerializer.Deserialize<SettlementSaveDocument>(json, SaveSerializerOptions);
+            if (doc is null ||
+                (doc.SchemaVersion != SettlementSaveDocument.CurrentSchemaVersion && doc.SchemaVersion != SettlementSaveDocument.LegacySchemaVersionV1) ||
+                doc.MapWidth < SimulationCatalog.MinValidMapSize ||
+                doc.MapHeight < SimulationCatalog.MinValidMapSize ||
+                doc.Terrain is null ||
+                doc.Terrain.Length != doc.MapWidth * doc.MapHeight ||
+                doc.Inhabitants is null)
+            {
+                return new SaveSlotSummary(slotId, filePath, Exists: true, IsCorrupted: true, doc?.SchemaVersion ?? 0, 0, 0, 0, 0f, 0L, "Invalid schema or dimensions");
+            }
+
+            long scaledTick = doc.SchemaVersion == SettlementSaveDocument.LegacySchemaVersionV1
+                ? doc.GameTick * SimulationCatalog.LegacyToCurrentTickScale
+                : doc.GameTick;
+            int day = (int)(Math.Max(0L, scaledTick) / SimulationCatalog.TicksPerDay) + 1;
+            int living = 0;
+            for (int i = 0; i < doc.Inhabitants.Count; i++)
+            {
+                if (doc.Inhabitants[i].IsLiving) living++;
+            }
+
+            float usable = doc.CookedMeals + (Math.Max(0f, doc.RawFoodNutrition) * SimulationCatalog.RawFoodNutritionEquivalence);
+            float reserveDays = usable / (Math.Max(1, living) * SimulationCatalog.MealsPerColonistPerDay);
+            return new SaveSlotSummary(
+                slotId, filePath, Exists: true, IsCorrupted: false, doc.SchemaVersion,
+                day, living, doc.Inhabitants.Count, reserveDays, doc.SavedUtcUnixSeconds, string.Empty);
+        }
+        catch (Exception ex)
+        {
+            return new SaveSlotSummary(slotId, filePath, Exists: true, IsCorrupted: true, 0, 0, 0, 0, 0f, 0L, ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// Calibrates Core's directive weights to First Village's 2-day food urgency threshold without modifying
+    /// accepted <c>ColonyAutonomy.Core</c> contracts: when food reserves are safely above 2.0 days with active crops,
+    /// shelter deficits lead on Day 1; whenever food dips below 2.0 days, FoodSecurity surges back to full priority.
+    /// </summary>
+    private sealed class StandaloneValleyWeightProvider : IStrategicDirectiveWeightProvider
+    {
+        public float GetDomainWeight(
+            DirectiveDomain domain,
+            in ColonyPolicyConfig policy,
+            in ColonyStateSnapshot snapshot)
+        {
+            float baseWeight = StrategicProfileCatalog.EvaluateBlendedWeight(
+                domain,
+                in policy,
+                snapshot.Capabilities,
+                out bool unimplemented,
+                out bool missingDlc);
+            if (unimplemented || missingDlc)
+            {
+                return 0.0f;
+            }
+
+            if (domain == DirectiveDomain.FoodSecurity)
+            {
+                long tick = snapshot.Header.GameTick;
+                long stale = snapshot.Header.MaxMetricStalenessTicks;
+                if (snapshot.Resources.NutritionDaysRemaining.TryGetFresh(tick, stale, out float days, out _) &&
+                    snapshot.Resources.CookedMealsAvailable.TryGetFresh(tick, stale, out int meals, out _) &&
+                    snapshot.Population.LivingColonists.TryGetFresh(tick, stale, out int pop, out _))
+                {
+                    if (days >= SimulationCatalog.FoodUrgencyEnterReserveDays &&
+                        meals >= Math.Max(4, pop * 2))
+                    {
+                        return baseWeight * 0.45f;
+                    }
+                }
+            }
+
+            return baseWeight;
+        }
     }
 }
