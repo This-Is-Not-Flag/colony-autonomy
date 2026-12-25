@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+  <style name="ColonyAutonomyTheme" parent="android:Theme.DeviceDefault.NoActionBar">
+    <item name="android:windowBackground">#222C22</item>
+    <item name="android:statusBarColor">#181D19</item>
+    <item name="android:navigationBarColor">#181D19</item>
+  </style>
+</resources>

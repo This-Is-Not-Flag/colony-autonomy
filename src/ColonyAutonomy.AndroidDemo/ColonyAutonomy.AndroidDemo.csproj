@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net9.0-android</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>ColonyAutonomy.AndroidDemo</AssemblyName>
+    <RootNamespace>ColonyAutonomy.AndroidDemo</RootNamespace>
+    <ApplicationId>org.colonyautonomy.standalone.demo</ApplicationId>
+    <ApplicationTitle>Colony Autonomy</ApplicationTitle>
+    <ApplicationVersion>3</ApplicationVersion>
+    <ApplicationDisplayVersion>0.3.0-first-village</ApplicationDisplayVersion>
+    <SupportedOSPlatformVersion>26.0</SupportedOSPlatformVersion>
+    <AndroidPackageFormat>apk</AndroidPackageFormat>
+    <RuntimeIdentifiers Condition="'$(RuntimeIdentifier)' == ''">android-arm64;android-x64</RuntimeIdentifiers>
+    <!-- Embed assemblies directly in Debug APKs so the produced APK is 100% standalone and installable via adb install. -->
+    <EmbedAssembliesIntoApk>true</EmbedAssembliesIntoApk>
+    <AndroidUseFastDeployment>false</AndroidUseFastDeployment>
+    <NoWarn>$(NoWarn);CA1416;CA1422</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\ColonyAutonomy.Core\ColonyAutonomy.Core.csproj" />
+    <ProjectReference Include="..\ColonyAutonomy.Adapter\ColonyAutonomy.Adapter.csproj" />
+    <ProjectReference Include="..\ColonyAutonomy.Observer\ColonyAutonomy.Observer.csproj" />
+    <ProjectReference Include="..\ColonyAutonomy.Simulation2D\ColonyAutonomy.Simulation2D.csproj" />
+  </ItemGroup>
+</Project>

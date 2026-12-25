@@ -18,5 +18,17 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\ColonyAutonomy.Core\ColonyAutonomy.Core.csproj" />
+    <ProjectReference Include="..\..\src\ColonyAutonomy.Adapter\ColonyAutonomy.Adapter.csproj" />
+    <ProjectReference Include="..\..\src\ColonyAutonomy.Observer\ColonyAutonomy.Observer.csproj" />
+    <ProjectReference Include="..\..\src\ColonyAutonomy.Simulation2D\ColonyAutonomy.Simulation2D.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="..\..\mods\ColonyAutonomy.Game\Languages\English\Keyed\ColonyAutonomy_Keys.xml"
+          Link="ModLanguages\English\Keyed\ColonyAutonomy_Keys.xml"
+          CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\mods\ColonyAutonomy.Game\Languages\Russian\Keyed\ColonyAutonomy_Keys.xml"
+          Link="ModLanguages\Russian\Keyed\ColonyAutonomy_Keys.xml"
+          CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

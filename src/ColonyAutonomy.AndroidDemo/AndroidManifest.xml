@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+          package="org.colonyautonomy.standalone.demo">
+  <application android:allowBackup="false"
+               android:hardwareAccelerated="true"
+               android:icon="@drawable/ic_launcher_vector"
+               android:label="Colony Autonomy"
+               android:supportsRtl="false"
+               android:theme="@style/ColonyAutonomyTheme" />
+</manifest>

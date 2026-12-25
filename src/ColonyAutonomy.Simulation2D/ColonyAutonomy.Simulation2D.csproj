@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <AssemblyName>ColonyAutonomy.Simulation2D</AssemblyName>
+    <RootNamespace>ColonyAutonomy.Simulation2D</RootNamespace>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+    <Description>Original clean-room 2D standalone colony settlement simulation and session controller reusing ColonyAutonomy.Core, ColonyAutonomy.Adapter, and ColonyAutonomy.Observer.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\ColonyAutonomy.Core\ColonyAutonomy.Core.csproj" />
+    <ProjectReference Include="..\ColonyAutonomy.Adapter\ColonyAutonomy.Adapter.csproj" />
+    <ProjectReference Include="..\ColonyAutonomy.Observer\ColonyAutonomy.Observer.csproj" />
+  </ItemGroup>
+</Project>
