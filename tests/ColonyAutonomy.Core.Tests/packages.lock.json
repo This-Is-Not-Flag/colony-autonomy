@@ -108,6 +108,14 @@
           "ColonyAutonomy.Adapter": "[1.0.0, )",
           "ColonyAutonomy.Core": "[1.0.0, )"
         }
+      },
+      "colonyautonomy.simulation2d": {
+        "type": "Project",
+        "dependencies": {
+          "ColonyAutonomy.Adapter": "[1.0.0, )",
+          "ColonyAutonomy.Core": "[1.0.0, )",
+          "ColonyAutonomy.Observer": "[1.0.0, )"
+        }
       }
     }
   }

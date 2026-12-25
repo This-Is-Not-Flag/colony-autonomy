@@ -8,6 +8,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "ColonyAutonomy.Adapter", ".
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "ColonyAutonomy.Observer", "..\ColonyAutonomy.Observer\ColonyAutonomy.Observer.csproj", "{8F917691-1B76-46A2-B9B5-C1B4E8A50105}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "ColonyAutonomy.Simulation2D", "..\ColonyAutonomy.Simulation2D\ColonyAutonomy.Simulation2D.csproj", "{8F917691-1B76-46A2-B9B5-C1B4E8A50106}"
+EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "ColonyAutonomy.Core.Tests", "..\..\tests\ColonyAutonomy.Core.Tests\ColonyAutonomy.Core.Tests.csproj", "{8F917691-1B76-46A2-B9B5-C1B4E8A50102}"
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "ColonyAutonomy.Core.Benchmarks", "..\..\benchmarks\ColonyAutonomy.Core.Benchmarks\ColonyAutonomy.Core.Benchmarks.csproj", "{8F917691-1B76-46A2-B9B5-C1B4E8A50103}"
@@ -30,6 +32,10 @@ Global
 		{8F917691-1B76-46A2-B9B5-C1B4E8A50105}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{8F917691-1B76-46A2-B9B5-C1B4E8A50105}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{8F917691-1B76-46A2-B9B5-C1B4E8A50105}.Release|Any CPU.Build.0 = Release|Any CPU
+		{8F917691-1B76-46A2-B9B5-C1B4E8A50106}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{8F917691-1B76-46A2-B9B5-C1B4E8A50106}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{8F917691-1B76-46A2-B9B5-C1B4E8A50106}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{8F917691-1B76-46A2-B9B5-C1B4E8A50106}.Release|Any CPU.Build.0 = Release|Any CPU
 		{8F917691-1B76-46A2-B9B5-C1B4E8A50102}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
 		{8F917691-1B76-46A2-B9B5-C1B4E8A50102}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{8F917691-1B76-46A2-B9B5-C1B4E8A50102}.Release|Any CPU.ActiveCfg = Release|Any CPU

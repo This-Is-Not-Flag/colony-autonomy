@@ -20,6 +20,7 @@
     <ProjectReference Include="..\..\src\ColonyAutonomy.Core\ColonyAutonomy.Core.csproj" />
     <ProjectReference Include="..\..\src\ColonyAutonomy.Adapter\ColonyAutonomy.Adapter.csproj" />
     <ProjectReference Include="..\..\src\ColonyAutonomy.Observer\ColonyAutonomy.Observer.csproj" />
+    <ProjectReference Include="..\..\src\ColonyAutonomy.Simulation2D\ColonyAutonomy.Simulation2D.csproj" />
   </ItemGroup>
 
   <ItemGroup>
