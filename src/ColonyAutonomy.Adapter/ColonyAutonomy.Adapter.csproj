@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <AssemblyName>ColonyAutonomy.Adapter</AssemblyName>
+    <RootNamespace>ColonyAutonomy.Adapter</RootNamespace>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+    <Description>Clean-room RimWorld 1.7 / Port17 compatibility adapter, synchronous main-thread bridge, and deterministic synthetic colony simulator (.NET 10, zero proprietary references).</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\ColonyAutonomy.Core\ColonyAutonomy.Core.csproj" />
+  </ItemGroup>
+</Project>

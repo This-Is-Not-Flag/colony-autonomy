@@ -4,6 +4,10 @@ VisualStudioVersion = 17.12.35527.113
 MinimumVisualStudioVersion = 10.0.40219.1
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "ColonyAutonomy.Core", "ColonyAutonomy.Core.csproj", "{8F917691-1B76-46A2-B9B5-C1B4E8A50101}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "ColonyAutonomy.Adapter", "..\ColonyAutonomy.Adapter\ColonyAutonomy.Adapter.csproj", "{8F917691-1B76-46A2-B9B5-C1B4E8A50104}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "ColonyAutonomy.Observer", "..\ColonyAutonomy.Observer\ColonyAutonomy.Observer.csproj", "{8F917691-1B76-46A2-B9B5-C1B4E8A50105}"
+EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "ColonyAutonomy.Core.Tests", "..\..\tests\ColonyAutonomy.Core.Tests\ColonyAutonomy.Core.Tests.csproj", "{8F917691-1B76-46A2-B9B5-C1B4E8A50102}"
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "ColonyAutonomy.Core.Benchmarks", "..\..\benchmarks\ColonyAutonomy.Core.Benchmarks\ColonyAutonomy.Core.Benchmarks.csproj", "{8F917691-1B76-46A2-B9B5-C1B4E8A50103}"
@@ -18,6 +22,14 @@ Global
 		{8F917691-1B76-46A2-B9B5-C1B4E8A50101}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{8F917691-1B76-46A2-B9B5-C1B4E8A50101}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{8F917691-1B76-46A2-B9B5-C1B4E8A50101}.Release|Any CPU.Build.0 = Release|Any CPU
+		{8F917691-1B76-46A2-B9B5-C1B4E8A50104}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{8F917691-1B76-46A2-B9B5-C1B4E8A50104}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{8F917691-1B76-46A2-B9B5-C1B4E8A50104}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{8F917691-1B76-46A2-B9B5-C1B4E8A50104}.Release|Any CPU.Build.0 = Release|Any CPU
+		{8F917691-1B76-46A2-B9B5-C1B4E8A50105}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{8F917691-1B76-46A2-B9B5-C1B4E8A50105}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{8F917691-1B76-46A2-B9B5-C1B4E8A50105}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{8F917691-1B76-46A2-B9B5-C1B4E8A50105}.Release|Any CPU.Build.0 = Release|Any CPU
 		{8F917691-1B76-46A2-B9B5-C1B4E8A50102}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
 		{8F917691-1B76-46A2-B9B5-C1B4E8A50102}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{8F917691-1B76-46A2-B9B5-C1B4E8A50102}.Release|Any CPU.ActiveCfg = Release|Any CPU

@@ -1,0 +1,95 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LanguageData>
+  <!-- Operating Modes -->
+  <CA.Mode.Classic>Classic Mode (Autonomy Off)</CA.Mode.Classic>
+  <CA.Mode.Assisted>Assisted Mode (Advisory Suggestions)</CA.Mode.Assisted>
+  <CA.Mode.Observer>Observer Mode (Autonomous Colony)</CA.Mode.Observer>
+  <CA.Mode.Experimenter>Experimenter Mode (Isolated Sandbox)</CA.Mode.Experimenter>
+
+  <!-- 9 Conservative Permission Categories -->
+  <CA.Permission.Recruitment>Colonist Recruitment</CA.Permission.Recruitment>
+  <CA.Permission.Trade>Visitor and Orbital Trade</CA.Permission.Trade>
+  <CA.Permission.Diplomacy>Defensive Diplomacy</CA.Permission.Diplomacy>
+  <CA.Permission.Expeditions>Off-Map Expeditions</CA.Permission.Expeditions>
+  <CA.Permission.OffensiveOperations>Offensive Operations</CA.Permission.OffensiveOperations>
+  <CA.Permission.GeneticModification>Genetic Modification</CA.Permission.GeneticModification>
+  <CA.Permission.IdeologicalChanges>Ideological Changes</CA.Permission.IdeologicalChanges>
+  <CA.Permission.Relocation>Colony Relocation</CA.Permission.Relocation>
+  <CA.Permission.IrreversibleEndgameEvents>Irreversible Endgame Events</CA.Permission.IrreversibleEndgameEvents>
+
+  <!-- 5 Android Performance Profiles -->
+  <CA.PerfProfile.Economy>Economy (30 FPS, Frames)</CA.PerfProfile.Economy>
+  <CA.PerfProfile.Balanced>Balanced (60 FPS, Default)</CA.PerfProfile.Balanced>
+  <CA.PerfProfile.Performance>Performance (90 FPS, Frames)</CA.PerfProfile.Performance>
+  <CA.PerfProfile.SimulationPriority>Simulation Priority (30 FPS, Ticks)</CA.PerfProfile.SimulationPriority>
+  <CA.PerfProfile.Adaptive>Adaptive (Thermal and TPS Scaling)</CA.PerfProfile.Adaptive>
+
+  <!-- Canonical Strategic Profiles (CA-G01 .. CA-G26) -->
+  <CA.Profile.CA_G01.Title>Survival</CA.Profile.CA_G01.Title>
+  <CA.Profile.CA_G02.Title>Utopian Society</CA.Profile.CA_G02.Title>
+  <CA.Profile.CA_G03.Title>Technological Civilization</CA.Profile.CA_G03.Title>
+  <CA.Profile.CA_G04.Title>Industrial Power</CA.Profile.CA_G04.Title>
+  <CA.Profile.CA_G05.Title>Trading Republic</CA.Profile.CA_G05.Title>
+  <CA.Profile.CA_G06.Title>Military Power</CA.Profile.CA_G06.Title>
+  <CA.Profile.CA_G07.Title>Agrarian Society</CA.Profile.CA_G07.Title>
+  <CA.Profile.CA_G08.Title>Megacity</CA.Profile.CA_G08.Title>
+  <CA.Profile.CA_G09.Title>Nomadic Society</CA.Profile.CA_G09.Title>
+  <CA.Profile.CA_G10.Title>Free Development</CA.Profile.CA_G10.Title>
+  <CA.Profile.CA_G11.Title>Monarchy</CA.Profile.CA_G11.Title>
+  <CA.Profile.CA_G12.Title>Psionic Civilization</CA.Profile.CA_G12.Title>
+  <CA.Profile.CA_G13.Title>Theocracy</CA.Profile.CA_G13.Title>
+  <CA.Profile.CA_G14.Title>Transhumanist Society</CA.Profile.CA_G14.Title>
+  <CA.Profile.CA_G15.Title>Nature-Oriented Society</CA.Profile.CA_G15.Title>
+  <CA.Profile.CA_G16.Title>Underground Civilization</CA.Profile.CA_G16.Title>
+  <CA.Profile.CA_G17.Title>Raider Society</CA.Profile.CA_G17.Title>
+  <CA.Profile.CA_G18.Title>Machine Civilization</CA.Profile.CA_G18.Title>
+  <CA.Profile.CA_G19.Title>Genetic Enhancement</CA.Profile.CA_G19.Title>
+  <CA.Profile.CA_G20.Title>Generational Society</CA.Profile.CA_G20.Title>
+  <CA.Profile.CA_G21.Title>Long-Lived Society</CA.Profile.CA_G21.Title>
+  <CA.Profile.CA_G22.Title>Anomaly Research Complex</CA.Profile.CA_G22.Title>
+  <CA.Profile.CA_G23.Title>Void Cult</CA.Profile.CA_G23.Title>
+  <CA.Profile.CA_G24.Title>Mobile Civilization</CA.Profile.CA_G24.Title>
+  <CA.Profile.CA_G25.Title>Space Explorers</CA.Profile.CA_G25.Title>
+  <CA.Profile.CA_G26.Title>Mechanoid Hunters</CA.Profile.CA_G26.Title>
+
+  <!-- Commands & Outcomes -->
+  <CA.Command.None>No Action</CA.Command.None>
+  <CA.Command.HoldSteadyRecovery>Hold Steady / Observe</CA.Command.HoldSteadyRecovery>
+  <CA.Command.AdjustWorkPriorityFocus>Adjust Work Priority Focus</CA.Command.AdjustWorkPriorityFocus>
+  <CA.Command.EnsureMealProductionBill>Ensure Meal Production Bill</CA.Command.EnsureMealProductionBill>
+  <CA.Command.ExpandAgricultureTarget>Expand Agriculture Zone</CA.Command.ExpandAgricultureTarget>
+  <CA.Command.BuildBasicShelterBeds>Place Basic Shelter Bed Blueprint</CA.Command.BuildBasicShelterBeds>
+  <CA.Command.PrioritizeMedicalTending>Prioritize Medical Tending</CA.Command.PrioritizeMedicalTending>
+  <CA.Command.ExtinguishCriticalFire>Extinguish Critical Indoor Fire</CA.Command.ExtinguishCriticalFire>
+  <CA.Command.RouteCiviliansToSafeArea>Route Civilians to Safe Area</CA.Command.RouteCiviliansToSafeArea>
+  <CA.Command.DraftDefensiveReadiness>Raise Defensive Readiness</CA.Command.DraftDefensiveReadiness>
+  <CA.Command.BuildDefensivePerimeter>Build Defensive Perimeter</CA.Command.BuildDefensivePerimeter>
+  <CA.Command.LaunchOffensiveExpedition>Launch Offensive Expedition</CA.Command.LaunchOffensiveExpedition>
+  <CA.Command.RelocateColonyEvacuation>Relocate Colony Evacuation</CA.Command.RelocateColonyEvacuation>
+  <CA.Command.TriggerIrreversibleEndgame>Trigger Irreversible Endgame</CA.Command.TriggerIrreversibleEndgame>
+
+  <CA.Outcome.NoOpHoldSteady>No Operation</CA.Outcome.NoOpHoldSteady>
+  <CA.Outcome.ProposedExecutable>Proposed (Executable)</CA.Outcome.ProposedExecutable>
+  <CA.Outcome.ProposedAdvisoryOnly>Proposed (Advisory Only)</CA.Outcome.ProposedAdvisoryOnly>
+  <CA.Outcome.BlockedByPermission>Blocked by Permission</CA.Outcome.BlockedByPermission>
+  <CA.Outcome.BlockedByMissingCapability>Blocked by Missing Capability</CA.Outcome.BlockedByMissingCapability>
+  <CA.Outcome.BlockedByBackoff>Deferred by Failure Backoff</CA.Outcome.BlockedByBackoff>
+  <CA.Outcome.BlockedByStaleOrUnknownState>Blocked by Stale or Unknown State</CA.Outcome.BlockedByStaleOrUnknownState>
+  <CA.Outcome.BlockedByManualOverride>Blocked by Manual Override</CA.Outcome.BlockedByManualOverride>
+  <CA.Outcome.DeferredByBudget>Deferred by Frame/Tick Budget</CA.Outcome.DeferredByBudget>
+  <CA.Outcome.ContradictionFallback>Policy Contradiction Fallback</CA.Outcome.ContradictionFallback>
+
+  <!-- Observer UI Status & Errors -->
+  <CA.UI.ProfileSelected>Strategic profile updated.</CA.UI.ProfileSelected>
+  <CA.UI.PermissionUpdated>Permission setting updated.</CA.UI.PermissionUpdated>
+  <CA.UI.EmergencyStop>Emergency Stop</CA.UI.EmergencyStop>
+  <CA.UI.ResumeAutonomy>Resume Autonomy</CA.UI.ResumeAutonomy>
+  <CA.UI.DecisionInspector>Decision Inspector</CA.UI.DecisionInspector>
+  <CA.UI.Error.InvalidMode>Invalid operating mode selected.</CA.UI.Error.InvalidMode>
+  <CA.UI.Error.ExperimenterOptInRequired>Experimenter mode requires explicit opt-in.</CA.UI.Error.ExperimenterOptInRequired>
+  <CA.UI.Error.ProfileUnavailable>Selected profile is not implemented in this core release.</CA.UI.Error.ProfileUnavailable>
+  <CA.UI.Error.ProfileMissingDlc>Selected profile requires an inactive DLC expansion.</CA.UI.Error.ProfileMissingDlc>
+  <CA.UI.Error.InvalidPermission>Invalid permission category.</CA.UI.Error.InvalidPermission>
+  <CA.UI.Error.EndgameConfirmationRequired>Irreversible endgame triggers require explicit two-step confirmation.</CA.UI.Error.EndgameConfirmationRequired>
+  <CA.UI.Error.EndgameConfirmationExpired>Irreversible endgame confirmation expired or mismatched.</CA.UI.Error.EndgameConfirmationExpired>
+</LanguageData>
