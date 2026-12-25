@@ -58,8 +58,13 @@ public sealed class StandaloneColonySession
 
     public SimulationSpeed Speed { get; private set; } = SimulationSpeed.Normal1x;
     public bool IsPaused => Speed == SimulationSpeed.Paused;
+    public bool GuideCompleted { get; set; }
     public string LastStatusLocalizationKey { get; private set; } = "CA.Demo.Status.TapHint";
     public SettlementInspectionTarget ActiveInspection { get; private set; } = new(InspectionTargetKind.None, -1, 0f, 0f);
+    public ColonyChronicle Chronicle => _world.Chronicle;
+
+    public ColonyCausalSummary CaptureCausalSummary() =>
+        ColonyChronicle.BuildCausalSummary(_world, _planner.Policy, _planner.ManualOverride);
 
     public StandaloneColonySession(
         SettlementPreset preset = SettlementPreset.Starter6,
@@ -126,6 +131,11 @@ public sealed class StandaloneColonySession
         ProfileId profile = _planner.Policy.PrimaryProfile.IsNone ? ProfileId.Survival : _planner.Policy.PrimaryProfile;
         ObserverActionResult result = _observer.SetOperatingMode(mode, profile);
         LastStatusLocalizationKey = result.StatusLocalizationKey;
+        if (result.Succeeded)
+        {
+            _world.Chronicle.Record(_world.GameTick, ChroniclePriority.Action, ChronicleEventKind.ModeChanged, "CA.Chron.ModeChanged", cooldownTicks: 10L);
+        }
+
         return result;
     }
 
@@ -133,6 +143,12 @@ public sealed class StandaloneColonySession
     {
         ObserverActionResult result = _observer.SelectPrimaryProfile(profileId);
         LastStatusLocalizationKey = result.StatusLocalizationKey;
+        if (result.Succeeded)
+        {
+            string key = profileId == ProfileId.MilitaryPower ? "CA.Chron.GoalMilitary" : "CA.Chron.GoalSurvival";
+            _world.Chronicle.Record(_world.GameTick, ChroniclePriority.Milestone, ChronicleEventKind.StrategicGoalChanged, key, cooldownTicks: 10L);
+        }
+
         return result;
     }
 
@@ -148,12 +164,14 @@ public sealed class StandaloneColonySession
     {
         _observer.EngageEmergencyStop(_world.GameTick);
         LastStatusLocalizationKey = "CA.Demo.Status.EmergencyStop";
+        _world.Chronicle.Record(_world.GameTick, ChroniclePriority.Critical, ChronicleEventKind.ObserverIntervention, "CA.Chron.StopEngaged", cooldownTicks: 10L);
     }
 
     public void ResumeFromEmergencyStop()
     {
         _observer.ClearEmergencyStopAndResume();
         LastStatusLocalizationKey = "CA.Mode.Observer";
+        _world.Chronicle.Record(_world.GameTick, ChroniclePriority.Action, ChronicleEventKind.ObserverIntervention, "CA.Chron.StopResumed", cooldownTicks: 10L);
     }
 
     public void SelectPerformanceProfile(AndroidPerformanceProfile profile)
@@ -166,6 +184,12 @@ public sealed class StandaloneColonySession
     {
         _world.ManualWorkDirective = directive;
         LastStatusLocalizationKey = $"CA.Demo.Directive.{directive}";
+        _world.Chronicle.Record(
+            _world.GameTick,
+            ChroniclePriority.Action,
+            ChronicleEventKind.ObserverIntervention,
+            directive == WorkDirectiveOverride.Auto ? "CA.Chron.OverrideCleared" : "CA.Chron.OverrideSet",
+            cooldownTicks: 10L);
     }
 
     public void TriggerFireHazard()
@@ -319,6 +343,7 @@ public sealed class StandaloneColonySession
             LanguageCode = _localization.CurrentLanguageCode,
             PerformanceProfileName = _performance.SelectedProfile.ToString(),
             AdapterStateJson = _adapter.ExportPersistentEnvelopeJson(),
+            GuideCompleted = GuideCompleted,
         };
         _world.PopulateSaveDocument(doc);
         return JsonSerializer.Serialize(doc, SaveSerializerOptions);
@@ -345,6 +370,7 @@ public sealed class StandaloneColonySession
 
         SetLanguage(doc.LanguageCode);
         SetSpeed(doc.Speed);
+        GuideCompleted = doc.GuideCompleted;
         if (Enum.TryParse(doc.PerformanceProfileName, ignoreCase: true, out AndroidPerformanceProfile perfProfile))
         {
             _performance.SelectProfile(perfProfile, _world.GameTick);
@@ -353,6 +379,7 @@ public sealed class StandaloneColonySession
         _tickAccumulator = 0.0;
         ClearInspection();
         LastStatusLocalizationKey = "CA.Demo.Status.Loaded";
+        _world.Chronicle.Record(_world.GameTick, ChroniclePriority.Info, ChronicleEventKind.ColonyLoaded, "CA.Chron.Loaded", cooldownTicks: 0L);
         return true;
     }
 
@@ -368,6 +395,7 @@ public sealed class StandaloneColonySession
         File.WriteAllText(tempPath, ExportSaveJson());
         File.Move(tempPath, filePath, overwrite: true);
         LastStatusLocalizationKey = "CA.Demo.Status.Saved";
+        _world.Chronicle.Record(_world.GameTick, ChroniclePriority.Info, ChronicleEventKind.ColonySaved, "CA.Chron.Saved", cooldownTicks: 15L);
     }
 
     public bool TryLoadFromFile(string filePath)

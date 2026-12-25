@@ -154,6 +154,8 @@ public sealed class Inhabitant2D
     public float Y { get; set; }
     public float TargetX { get; set; }
     public float TargetY { get; set; }
+    public float FacingX { get; set; } = 1.0f;
+    public float FacingY { get; set; } = 0.0f;
 
     public bool IsLiving { get; set; } = true;
     public bool IsBleedingCritically { get; set; }
@@ -253,4 +255,6 @@ public sealed class SettlementSaveDocument
     public string LanguageCode { get; set; } = "en";
     public string PerformanceProfileName { get; set; } = "Balanced";
     public string AdapterStateJson { get; set; } = string.Empty;
+    public List<ChronicleEntry>? ChronicleEntries { get; set; }
+    public bool GuideCompleted { get; set; }
 }

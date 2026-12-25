@@ -52,6 +52,8 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
     private readonly List<FireHazard2D> _fires = new(MaxActiveFires);
     private readonly List<Raider2D> _raiders = new(MaxActiveRaiders);
     private readonly FloatingCue2D[] _floatingCues = new FloatingCue2D[FloatingCueCapacity];
+    private readonly ColonyChronicle _chronicle = new();
+    private bool _foodShortageActive;
 
     private byte[] _terrain = new byte[DefaultWidth * DefaultHeight];
     private PawnObservationSample[] _rosterScratch = [];
@@ -70,6 +72,8 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
     public int MapHeight { get; private set; } = DefaultHeight;
     public int Seed { get; private set; }
     public SettlementPreset Preset { get; private set; }
+    public int TerrainLayoutVersion { get; private set; }
+    public ColonyChronicle Chronicle => _chronicle;
 
     public WorldId WorldId => _worldId;
     public MapId MapId => _mapId;
@@ -232,6 +236,22 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
         _rosterScratch = new PawnObservationSample[_inhabitants.Count];
         SyncRosterScratch();
         PrimeObserverFullCycle();
+
+        _foodShortageActive = false;
+        TerrainLayoutVersion++;
+        _chronicle.Clear();
+        _chronicle.Record(
+            0L,
+            ChroniclePriority.Milestone,
+            ChronicleEventKind.ColonyFounded,
+            "CA.Chron.Founded",
+            paramA: popCount,
+            paramB: CountEnclosedBeds(),
+            focusKind: InspectionTargetKind.Structure,
+            focusEntityId: _structures[0].Id,
+            focusX: 15.5f,
+            focusY: 11.5f,
+            cooldownTicks: 0L);
     }
 
     public TerrainKind GetTerrain(int x, int y)
@@ -370,6 +390,16 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
             AgeTicks = 0,
         };
         _fires.Add(fire);
+        _chronicle.Record(
+            _gameTick,
+            ChroniclePriority.Critical,
+            ChronicleEventKind.FireOutbreak,
+            "CA.Chron.FireStart",
+            focusKind: InspectionTargetKind.FireHazard,
+            focusEntityId: fire.Id,
+            focusX: fire.TileX + 0.5f,
+            focusY: fire.TileY + 0.5f,
+            cooldownTicks: 10L);
         return fire;
     }
 
@@ -403,6 +433,22 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
                 p.Health = Math.Min(p.Health, 0.58f);
                 break;
             }
+        }
+
+        if (toSpawn > 0)
+        {
+            Raider2D lead = _raiders[_raiders.Count - 1];
+            _chronicle.Record(
+                _gameTick,
+                ChroniclePriority.Critical,
+                ChronicleEventKind.RaidStarted,
+                "CA.Chron.RaidStart",
+                paramA: _raiders.Count,
+                focusKind: InspectionTargetKind.Raider,
+                focusEntityId: lead.Id,
+                focusX: lead.X,
+                focusY: lead.Y,
+                cooldownTicks: 10L);
         }
 
         return toSpawn;
@@ -442,6 +488,19 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
 
         ConsumeBuildingMaterials(cost);
         AddStructure(kind, bx, by, isBlueprint: true);
+        Structure2D placedManual = _structures[_structures.Count - 1];
+        _chronicle.Record(
+            _gameTick,
+            ChroniclePriority.Action,
+            ChronicleEventKind.BlueprintPlaced,
+            kind == StructureKind.Watchtower ? "CA.Chron.BpTower" : "CA.Chron.BpCabin",
+            paramA: kind == StructureKind.Watchtower ? (int)MathF.Round(ComputePerimeterDefenseReadiness() * 100f) : CountEnclosedBeds(),
+            paramB: LivingColonistCount,
+            focusKind: InspectionTargetKind.Structure,
+            focusEntityId: placedManual.Id,
+            focusX: bx + 0.5f,
+            focusY: by + 0.5f,
+            cooldownTicks: 15L);
         statusLocalizationKey = "CA.Demo.Status.BlueprintPlaced";
         return true;
     }
@@ -527,8 +586,23 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
             if (raider.Health <= 0.0f)
             {
                 SpawnCue(raider.X, raider.Y, 0xFF66BB6A, "CA.Demo.Cue.Repelled", 1);
+                float rx = raider.X;
+                float ry = raider.Y;
                 _raiders.RemoveAt(i);
                 TotalRaidersRepelled++;
+                if (_raiders.Count == 0)
+                {
+                    _chronicle.Record(
+                        _gameTick,
+                        ChroniclePriority.Milestone,
+                        ChronicleEventKind.RaidRepelled,
+                        "CA.Chron.RaidRepelled",
+                        paramA: TotalRaidersRepelled,
+                        focusX: rx,
+                        focusY: ry,
+                        cooldownTicks: 30L);
+                }
+
                 continue;
             }
 
@@ -572,6 +646,40 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
             }
 
             StepInhabitant(pawn, autonomyActive, depot, hearth, medTent);
+        }
+
+        // 7. Track genuine food shortage / recovery state transitions for the Chronicle
+        int lowMealsThreshold = Math.Max(4, _inhabitants.Count);
+        int recoveredMealsThreshold = Math.Max(10, _inhabitants.Count * 2);
+        if (!_foodShortageActive && CookedMeals <= lowMealsThreshold)
+        {
+            _foodShortageActive = true;
+            _chronicle.Record(
+                _gameTick,
+                ChroniclePriority.Critical,
+                ChronicleEventKind.FoodShortage,
+                "CA.Chron.FoodLow",
+                paramA: CookedMeals,
+                focusKind: InspectionTargetKind.Structure,
+                focusEntityId: hearth.Id,
+                focusX: hearth.TileX + 0.5f,
+                focusY: hearth.TileY + 0.5f,
+                cooldownTicks: 300L);
+        }
+        else if (_foodShortageActive && CookedMeals >= recoveredMealsThreshold)
+        {
+            _foodShortageActive = false;
+            _chronicle.Record(
+                _gameTick,
+                ChroniclePriority.Milestone,
+                ChronicleEventKind.FoodRecovered,
+                "CA.Chron.FoodRecovered",
+                paramA: CookedMeals,
+                focusKind: InspectionTargetKind.Structure,
+                focusEntityId: hearth.Id,
+                focusX: hearth.TileX + 0.5f,
+                focusY: hearth.TileY + 0.5f,
+                cooldownTicks: 300L);
         }
     }
 
@@ -824,11 +932,16 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
 
             case CommandKind.ExpandAgricultureTarget:
                 int placed = 0;
+                int lastCropId = -1;
+                int lastFx = 11, lastFy = 14;
                 for (int k = 0; k < 2; k++)
                 {
                     if (TryFindOpenTileNear(11, 14, preferFertile: true, out int fx, out int fy))
                     {
                         AddStructure(StructureKind.CropPlot, fx, fy, isBlueprint: false, initialGrowth: 0.05f);
+                        lastCropId = _structures[_structures.Count - 1].Id;
+                        lastFx = fx;
+                        lastFy = fy;
                         placed++;
                     }
                 }
@@ -839,6 +952,24 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
                     return ActionFeedbackOutcome.FailedNoValidPlacement;
                 }
 
+                TerrainLayoutVersion++;
+                int totalCrops = 0;
+                for (int i = 0; i < _structures.Count; i++)
+                {
+                    if (_structures[i].Kind == StructureKind.CropPlot) totalCrops++;
+                }
+
+                _chronicle.Record(
+                    _gameTick,
+                    ChroniclePriority.Action,
+                    ChronicleEventKind.CropPlotExpanded,
+                    "CA.Chron.CropExpanded",
+                    paramA: totalCrops,
+                    focusKind: InspectionTargetKind.Structure,
+                    focusEntityId: lastCropId,
+                    focusX: lastFx + 0.5f,
+                    focusY: lastFy + 0.5f);
+
                 ActiveWorkFocus = WorkFocusTarget.Growing;
                 TotalAcceptedActions++;
                 return ActionFeedbackOutcome.Succeeded;
@@ -847,6 +978,16 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
                 if (TotalBuildingMaterials < ShelterCabinMaterialCost)
                 {
                     ActiveWorkFocus = WorkFocusTarget.MaterialGathering;
+                    _chronicle.Record(
+                        _gameTick,
+                        ChroniclePriority.Info,
+                        ChronicleEventKind.MaterialShortageBlocked,
+                        "CA.Chron.MatBlocked",
+                        paramA: TotalBuildingMaterials,
+                        paramB: ShelterCabinMaterialCost,
+                        focusX: 15.5f,
+                        focusY: 11.5f,
+                        cooldownTicks: 300L);
                     TotalRejectedActions++;
                     return ActionFeedbackOutcome.FailedMissingResources;
                 }
@@ -859,6 +1000,18 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
 
                 ConsumeBuildingMaterials(ShelterCabinMaterialCost);
                 AddStructure(StructureKind.ShelterCabin, cx, cy, isBlueprint: true);
+                Structure2D cabinBp = _structures[_structures.Count - 1];
+                _chronicle.Record(
+                    _gameTick,
+                    ChroniclePriority.Action,
+                    ChronicleEventKind.BlueprintPlaced,
+                    "CA.Chron.BpCabin",
+                    paramA: CountEnclosedBeds(),
+                    paramB: LivingColonistCount,
+                    focusKind: InspectionTargetKind.Structure,
+                    focusEntityId: cabinBp.Id,
+                    focusX: cx + 0.5f,
+                    focusY: cy + 0.5f);
                 ActiveWorkFocus = WorkFocusTarget.Construction;
                 TotalAcceptedActions++;
                 return ActionFeedbackOutcome.Succeeded;
@@ -867,6 +1020,16 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
                 if (TotalBuildingMaterials < WatchtowerMaterialCost)
                 {
                     ActiveWorkFocus = WorkFocusTarget.MaterialGathering;
+                    _chronicle.Record(
+                        _gameTick,
+                        ChroniclePriority.Info,
+                        ChronicleEventKind.MaterialShortageBlocked,
+                        "CA.Chron.MatBlocked",
+                        paramA: TotalBuildingMaterials,
+                        paramB: WatchtowerMaterialCost,
+                        focusX: 15.5f,
+                        focusY: 11.5f,
+                        cooldownTicks: 300L);
                     TotalRejectedActions++;
                     return ActionFeedbackOutcome.FailedMissingResources;
                 }
@@ -879,6 +1042,17 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
 
                 ConsumeBuildingMaterials(WatchtowerMaterialCost);
                 AddStructure(StructureKind.Watchtower, tx, ty, isBlueprint: true);
+                Structure2D towerBp = _structures[_structures.Count - 1];
+                _chronicle.Record(
+                    _gameTick,
+                    ChroniclePriority.Action,
+                    ChronicleEventKind.BlueprintPlaced,
+                    "CA.Chron.BpTower",
+                    paramA: (int)MathF.Round(ComputePerimeterDefenseReadiness() * 100f),
+                    focusKind: InspectionTargetKind.Structure,
+                    focusEntityId: towerBp.Id,
+                    focusX: tx + 0.5f,
+                    focusY: ty + 0.5f);
                 ActiveWorkFocus = WorkFocusTarget.Construction;
                 TotalAcceptedActions++;
                 return ActionFeedbackOutcome.Succeeded;
@@ -978,6 +1152,7 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
         doc.ResourceNodes = CloneResourceNodes(_resourceNodes);
         doc.Fires = CloneFires(_fires);
         doc.Raiders = CloneRaiders(_raiders);
+        doc.ChronicleEntries = _chronicle.ExportSnapshot();
     }
 
     public void RestoreFromSaveDocument(SettlementSaveDocument doc)
@@ -1029,6 +1204,8 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
         _rosterScratch = new PawnObservationSample[_inhabitants.Count];
         SyncRosterScratch();
         PrimeObserverFullCycle();
+        _chronicle.RestoreSnapshot(doc.ChronicleEntries);
+        TerrainLayoutVersion++;
     }
 
     // ---- Internal Simulation Helpers ----
@@ -1129,8 +1306,19 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
                     if (nearestFire.Intensity <= 0.0f)
                     {
                         SpawnCue(nearestFire.TileX + 0.5f, nearestFire.TileY + 0.5f, 0xFF4FC3F7, "CA.Demo.Cue.FireOut", 1);
+                        float fx = nearestFire.TileX + 0.5f;
+                        float fy = nearestFire.TileY + 0.5f;
                         _fires.Remove(nearestFire);
                         TotalFiresExtinguished++;
+                        _chronicle.Record(
+                            _gameTick,
+                            ChroniclePriority.Milestone,
+                            ChronicleEventKind.FireExtinguished,
+                            "CA.Chron.FireOut",
+                            paramA: TotalFiresExtinguished,
+                            focusX: fx,
+                            focusY: fy,
+                            cooldownTicks: 20L);
                         pawn.TaskProgress = 0.0f;
                         pawn.Activity = InhabitantActivity.Idle;
                     }
@@ -1165,6 +1353,17 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
 
                         TotalWoundsTended++;
                         SpawnCue(patient.X, patient.Y, 0xFF81C784, "CA.Demo.Cue.Tended", 1);
+                        _chronicle.Record(
+                            _gameTick,
+                            ChroniclePriority.Milestone,
+                            ChronicleEventKind.ColonistTended,
+                            "CA.Chron.Tended",
+                            paramA: TotalWoundsTended,
+                            focusKind: InspectionTargetKind.Inhabitant,
+                            focusEntityId: patient.PawnId,
+                            focusX: patient.X,
+                            focusY: patient.Y,
+                            cooldownTicks: 20L);
                     }
                 }
 
@@ -1326,9 +1525,23 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
                 blueprint.IsBlueprint = false;
                 blueprint.Integrity = 1.0f;
                 TotalStructuresBuilt++;
+                TerrainLayoutVersion++;
                 pawn.TaskProgress = 0.0f;
                 pawn.Mood = Math.Min(1.0f, pawn.Mood + 0.05f);
                 SpawnCue(blueprint.TileX + 0.5f, blueprint.TileY + 0.5f, 0xFFFFD54F, "CA.Demo.Cue.Built", 1);
+                bool isTower = blueprint.Kind == StructureKind.Watchtower;
+                _chronicle.Record(
+                    _gameTick,
+                    ChroniclePriority.Milestone,
+                    ChronicleEventKind.StructureCompleted,
+                    isTower ? "CA.Chron.BuiltTower" : "CA.Chron.BuiltCabin",
+                    paramA: isTower ? (int)MathF.Round(ComputePerimeterDefenseReadiness() * 100f) : CountEnclosedBeds(),
+                    paramB: LivingColonistCount,
+                    focusKind: InspectionTargetKind.Structure,
+                    focusEntityId: blueprint.Id,
+                    focusX: blueprint.TileX + 0.5f,
+                    focusY: blueprint.TileY + 0.5f,
+                    cooldownTicks: 10L);
             }
         }
     }
@@ -1488,6 +1701,16 @@ public sealed class ColonySettlement2D : IGameWorldReader, IMainThreadActionSink
 
     private bool StepMoveToTarget(Inhabitant2D pawn, float speedPerTick)
     {
+        float dx = pawn.TargetX - pawn.X;
+        float dy = pawn.TargetY - pawn.Y;
+        float lenSq = (dx * dx) + (dy * dy);
+        if (lenSq > 0.002f)
+        {
+            float inv = 1.0f / MathF.Sqrt(lenSq);
+            pawn.FacingX = dx * inv;
+            pawn.FacingY = dy * inv;
+        }
+
         MoveToward(pawn.X, pawn.Y, pawn.TargetX, pawn.TargetY, speedPerTick, out float nx, out float ny);
         pawn.X = nx;
         pawn.Y = ny;

@@ -197,4 +197,62 @@ public sealed class StandaloneSimulation2DTests
             Assert.True(session.Localization.RussianCatalog.Entries.ContainsKey($"CA.Demo.Activity.{act}"), $"Missing RU activity key CA.Demo.Activity.{act}");
         }
     }
+
+    [Fact]
+    public void CausalSummaryAndChronicle_ReflectRealPlannerStateDeduplicateEventsAndSupportMapFocus()
+    {
+        var session = new StandaloneColonySession(SettlementPreset.Starter6, seed: 5511);
+
+        // 1. Founded event recorded immediately with valid map focus
+        Assert.NotEmpty(session.Chronicle.Entries);
+        Assert.Equal(ChronicleEventKind.ColonyFounded, session.Chronicle.Entries[0].Kind);
+
+        // 2. Starter6 bed shortage reflected truthfully in causal summary
+        ColonyCausalSummary initial = session.CaptureCausalSummary();
+        Assert.Equal("CA.Causal.Try.BuildShelter", initial.TryingToDoKey);
+        Assert.Equal("CA.Causal.Why.BedShortage", initial.WhyNowKey);
+        Assert.Equal(2, initial.WhyParamA);
+        Assert.Equal(6, initial.WhyParamB);
+
+        // 3. Fire crisis updates causal summary & chronicle, then extinguishes cleanly
+        session.TriggerFireHazard();
+        ColonyCausalSummary fireSummary = session.CaptureCausalSummary();
+        Assert.True(fireSummary.IsCrisis);
+        Assert.Equal("CA.Causal.Try.FightFire", fireSummary.TryingToDoKey);
+        Assert.Contains(session.Chronicle.Entries, e => e.Kind == ChronicleEventKind.FireOutbreak && e.FocusKind == InspectionTargetKind.FireHazard);
+
+        for (int f = 0; f < 500 && session.World.Fires.Count > 0; f++)
+        {
+            session.StepFrame(1.0 / 30.0, observerPanelOpen: false);
+        }
+
+        Assert.Contains(session.Chronicle.Entries, e => e.Kind == ChronicleEventKind.FireExtinguished);
+
+        // 4. Switching goal + manual override + release reflected truthfully
+        Assert.True(session.SelectStrategicGoal(ProfileId.MilitaryPower).Succeeded);
+        Assert.Contains(session.Chronicle.Entries, e => e.Kind == ChronicleEventKind.StrategicGoalChanged);
+
+        session.SetWorkDirective(WorkDirectiveOverride.GatherMaterials);
+        ColonyCausalSummary overrideSummary = session.CaptureCausalSummary();
+        Assert.True(overrideSummary.HasManualOverride);
+        Assert.Equal("CA.Causal.Why.ManualDirective", overrideSummary.WhyNowKey);
+
+        session.SetWorkDirective(WorkDirectiveOverride.Auto);
+        Assert.False(session.CaptureCausalSummary().HasManualOverride);
+
+        // 5. Chronicle rate-limit/dedupe prevents spamming identical events within cooldown window
+        int beforeDedupe = session.Chronicle.Entries.Count;
+        bool addedFirst = session.Chronicle.Record(session.World.GameTick, ChroniclePriority.Info, ChronicleEventKind.MaterialShortageBlocked, "CA.Chron.MatBlocked", 10, 40);
+        bool addedDup = session.Chronicle.Record(session.World.GameTick + 5, ChroniclePriority.Info, ChronicleEventKind.MaterialShortageBlocked, "CA.Chron.MatBlocked", 10, 40);
+        Assert.True(addedFirst);
+        Assert.False(addedDup);
+        Assert.Equal(beforeDedupe + 1, session.Chronicle.Entries.Count);
+
+        // 6. Chronicle survives Save/Load round-trip cleanly
+        string saveJson = session.ExportSaveJson();
+        var loaded = new StandaloneColonySession(SettlementPreset.Starter6, seed: 1);
+        Assert.True(loaded.TryImportSaveJson(saveJson));
+        Assert.True(loaded.Chronicle.Entries.Count >= beforeDedupe + 1);
+        Assert.Contains(loaded.Chronicle.Entries, e => e.Kind == ChronicleEventKind.ColonyLoaded);
+    }
 }
