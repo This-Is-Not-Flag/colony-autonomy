@@ -359,6 +359,14 @@ def resolve_pinned_sdk_tools(deps_dir: Path) -> dict[str, Path | None]:
     }
 
 
+def resolve_pinned_roslyn_csc(deps_dir: Path) -> Path | None:
+    """Resolve pinned Roslyn 4.11.0 `csc.dll` matching Port17 `host/env.sh` (`tasks/netcore/bincore/csc.dll`)."""
+    cand = deps_dir / "roslyn" / "pkg" / "tasks" / "netcore" / "bincore" / "csc.dll"
+    if cand.is_file() and not cand.is_symlink():
+        return cand
+    return None
+
+
 def resolve_host_jdk_home(deps_dir: Path | None = None) -> Path | None:
     """Resolve `JAVA_HOME` for running Windows `apksigner.bat` / `keytool.exe` without requiring global PATH changes."""
     candidates: list[Path] = []

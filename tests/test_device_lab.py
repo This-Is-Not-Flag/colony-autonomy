@@ -4036,6 +4036,86 @@ class TestCa002R3ProvenanceAnimalAccuracyAndHostToolchain(unittest.TestCase):
                             self.assertIsNotNone(real_meta["public_key_token"])
                             break
 
+    def test_pinned_roslyn_4_11_layout_and_smoke_mod_fallback_use_tasks_netcore_bincore_csc(self) -> None:
+        from tools.device_lab.apk_verify import resolve_pinned_roslyn_csc
+        from tools.device_lab.preflight import run_preflight
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            lab_paths = LabPaths(lab_home=base / "lab")
+            deps = lab_paths.deps_dir
+
+            # Erroneous legacy path `tools/net8.0/any/csc.dll` must NOT be accepted
+            wrong_csc = deps / "roslyn" / "pkg" / "tools" / "net8.0" / "any" / "csc.dll"
+            wrong_csc.parent.mkdir(parents=True, exist_ok=True)
+            wrong_csc.write_bytes(b"wrong")
+            self.assertIsNone(resolve_pinned_roslyn_csc(deps))
+
+            # Real Microsoft.Net.Compilers.Toolset 4.11.0 / Port17 `host/env.sh` path must resolve
+            real_csc = deps / "roslyn" / "pkg" / "tasks" / "netcore" / "bincore" / "csc.dll"
+            real_csc.parent.mkdir(parents=True, exist_ok=True)
+            real_csc.write_bytes(b"real-csc")
+            self.assertEqual(resolve_pinned_roslyn_csc(deps), real_csc)
+
+            rt_dir = deps / "dotnet-android-coreclr" / "runtimes" / "android-arm64" / "lib" / "net10.0"
+            rt_dir.mkdir(parents=True, exist_ok=True)
+            for dll_name in ("System.Runtime.dll", "System.Private.CoreLib.dll", "System.Collections.dll", "netstandard.dll"):
+                (rt_dir / dll_name).write_bytes(b"rt")
+
+            class _RoslynProbeRunner(FakeCommandRunner):
+                def __init__(self) -> None:
+                    super().__init__({})
+                    self.calls: list[list[str]] = []
+
+                def run(self, cmd, *, timeout=30.0, cwd=None, env=None) -> CommandResult:
+                    argv = [str(x) for x in cmd]
+                    self.calls.append(argv)
+                    joined = " ".join(argv)
+                    if "--list-runtimes" in argv:
+                        return CommandResult(argv, 0, "Microsoft.NETCore.App 8.0.30 [C:\\dotnet]\n", "", 0.01)
+                    if "--list-sdks" in argv:
+                        return CommandResult(argv, 0, "9.0.317 [C:\\dotnet\\sdk]\n", "", 0.01)
+                    if str(real_csc) in argv and "-version" in argv:
+                        return CommandResult(argv, 0, "4.11.0-3.24376.4 (5e3a11e2)\n", "", 0.01)
+                    if "build" in argv and "ColonyAutonomy.SmokeTest.csproj" in joined:
+                        return CommandResult(argv, 1, "", "NETSDK1045: .NET 10 SDK not installed", 0.01)
+                    if str(real_csc) in argv and "-nullable:enable" in argv:
+                        for arg in argv:
+                            if arg.startswith("-out:"):
+                                out_p = Path(arg[len("-out:"):])
+                                out_p.parent.mkdir(parents=True, exist_ok=True)
+                                out_p.write_bytes(b"MZ-smoke-dll")
+                        return CommandResult(argv, 0, "", "", 0.01)
+                    return CommandResult(argv, 1, "", "not-stubbed", 0.01)
+
+            probe_runner = _RoslynProbeRunner()
+            with mock.patch("shutil.which", side_effect=lambda name: "dotnet" if name == "dotnet" else None):
+                pf = run_preflight(lab_paths=lab_paths, repo_root=REPO_ROOT, runner=probe_runner)
+            smc = pf["toolchains"]["smoke_mod_compiler"]
+            self.assertFalse(smc["has_net10_sdk"])
+            self.assertTrue(smc["has_pinned_roslyn_4_11"])
+            self.assertTrue(smc["has_pinned_net10_runtime_pack"])
+            self.assertEqual(smc["roslyn_version"], "4.11.0-3.24376.4 (5e3a11e2)")
+            self.assertTrue(smc["ready"])
+
+            rw_dir = base / "rw_stub"
+            rw_dir.mkdir()
+            (rw_dir / "Assembly-CSharp.dll").write_bytes(b"MZ-rw")
+            with mock.patch("shutil.which", side_effect=lambda name: "dotnet" if name == "dotnet" else None):
+                stage_res = stage_smoke_test_mod(
+                    lab_paths=lab_paths,
+                    rimworld_dir=rw_dir,
+                    repo_root=REPO_ROOT,
+                    dry_run=False,
+                    runner=probe_runner,
+                )
+            self.assertTrue(stage_res["ok"], msg=f"Unexpected stage failure: {stage_res}")
+            self.assertTrue(stage_res["mod_built"])
+            self.assertTrue(
+                any(str(real_csc) in call and "-nullable:enable" in call for call in probe_runner.calls),
+                msg=f"Expected Roslyn fallback invocation with real tasks/netcore/bincore/csc.dll: {probe_runner.calls}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -12,6 +12,7 @@ from .apk_verify import (
     build_java_tool_env,
     extract_keystore_cert_sha256,
     resolve_host_jdk_home,
+    resolve_pinned_roslyn_csc,
     resolve_pinned_sdk_tools,
     verify_apk_before_install,
 )
@@ -548,7 +549,7 @@ def stage_smoke_test_mod(
     res = cmd_runner.run(cmd, timeout=180.0)
     if (res.returncode != 0 or not out_dll.is_file()) and dotnet_bin and rimworld_dir is not None:
         # Fallback for Windows hosts with .NET 8/9 runtime + pinned Port17 Roslyn 4.11.0 & .NET 10.0.12 reference pack
-        roslyn_csc = lab_paths.deps_dir / "roslyn" / "pkg" / "tools" / "net8.0" / "any" / "csc.dll"
+        roslyn_csc = resolve_pinned_roslyn_csc(lab_paths.deps_dir)
         rt_dir = (
             lab_paths.deps_dir
             / "dotnet-android-coreclr"
@@ -558,7 +559,7 @@ def stage_smoke_test_mod(
             / "net10.0"
         )
         src_cs = mod_src_root / "Source" / "SmokeTestMod.cs"
-        if roslyn_csc.is_file() and (rt_dir / "System.Runtime.dll").is_file() and src_cs.is_file():
+        if roslyn_csc is not None and (rt_dir / "System.Runtime.dll").is_file() and src_cs.is_file():
             refs = [
                 rt_dir / "System.Runtime.dll",
                 rt_dir / "System.Private.CoreLib.dll",
@@ -577,6 +578,7 @@ def stage_smoke_test_mod(
                 "-target:library",
                 "-optimize+",
                 "-deterministic+",
+                "-nullable:enable",
                 "-nostdlib+",
                 "-noconfig",
                 f"-out:{out_dll}",

@@ -8,7 +8,12 @@ import platform
 import shutil
 from typing import Any
 
-from .apk_verify import build_java_tool_env, resolve_host_jdk_home, resolve_pinned_sdk_tools
+from .apk_verify import (
+    build_java_tool_env,
+    resolve_host_jdk_home,
+    resolve_pinned_roslyn_csc,
+    resolve_pinned_sdk_tools,
+)
 from .command_runner import CommandRunner, SubprocessRunner
 from .integrity import verify_port17_checkout, verify_rimworld_installation
 from .models import DEFAULT_MIN_DISK_FREE_GIB, LabPaths, REPO_ROOT
@@ -261,11 +266,22 @@ def run_preflight(
     vs2022 = _detect_vs2022_msvc(cmd_runner)
     jdk = _detect_jdk(cmd_runner, lab_paths.deps_dir)
     apk_java_tools = _probe_apk_signing_and_java_tools(cmd_runner, lab_paths.deps_dir)
-    roslyn_csc = lab_paths.deps_dir / "roslyn" / "pkg" / "tools" / "net8.0" / "any" / "csc.dll"
+    roslyn_csc = resolve_pinned_roslyn_csc(lab_paths.deps_dir)
+    net10_rt_dir = lab_paths.deps_dir / "dotnet-android-coreclr" / "runtimes" / "android-arm64" / "lib" / "net10.0"
+    has_net10_rt_pack = (net10_rt_dir / "System.Runtime.dll").is_file()
+    roslyn_ver: str | None = None
+    dotnet_bin = shutil.which("dotnet")
+    if roslyn_csc is not None and dotnet_bin:
+        roslyn_ver = _probe_version(cmd_runner, [dotnet_bin, str(roslyn_csc), "-version"], timeout=10.0)
     smoke_mod_compiler = {
         "has_net10_sdk": bool(dotnet["has_net10_sdk"]),
-        "has_pinned_roslyn_4_11": roslyn_csc.is_file(),
-        "ready": bool(dotnet["has_net10_sdk"] or (dotnet["has_net8_runtime"] and roslyn_csc.is_file())),
+        "has_pinned_roslyn_4_11": roslyn_csc is not None,
+        "has_pinned_net10_runtime_pack": has_net10_rt_pack,
+        "roslyn_version": roslyn_ver,
+        "ready": bool(
+            dotnet["has_net10_sdk"]
+            or (dotnet["has_net8_runtime"] and roslyn_csc is not None and has_net10_rt_pack)
+        ),
     }
 
     resolved_rw = rimworld_dir
