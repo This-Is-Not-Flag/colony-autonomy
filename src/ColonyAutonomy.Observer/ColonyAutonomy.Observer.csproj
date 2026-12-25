@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <AssemblyName>ColonyAutonomy.Observer</AssemblyName>
+    <RootNamespace>ColonyAutonomy.Observer</RootNamespace>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+    <Description>Clean-room mobile Observer Mode control plane, Android performance profile coordinator, lazy Decision Inspector, and EN/RU localization loader (.NET 10, zero proprietary references).</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\ColonyAutonomy.Core\ColonyAutonomy.Core.csproj" />
+    <ProjectReference Include="..\ColonyAutonomy.Adapter\ColonyAutonomy.Adapter.csproj" />
+  </ItemGroup>
+</Project>

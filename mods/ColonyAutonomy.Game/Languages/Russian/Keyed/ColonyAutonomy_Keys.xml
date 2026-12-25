@@ -1,0 +1,95 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LanguageData>
+  <!-- Режимы работы -->
+  <CA.Mode.Classic>Классический режим (автономия выключена)</CA.Mode.Classic>
+  <CA.Mode.Assisted>Ассистент (только рекомендации)</CA.Mode.Assisted>
+  <CA.Mode.Observer>Режим наблюдателя (автономная колония)</CA.Mode.Observer>
+  <CA.Mode.Experimenter>Режим экспериментатора (изолированная песочница)</CA.Mode.Experimenter>
+
+  <!-- 9 консервативных категорий разрешений -->
+  <CA.Permission.Recruitment>Вербовка колонистов</CA.Permission.Recruitment>
+  <CA.Permission.Trade>Торговля с караванами и орбитой</CA.Permission.Trade>
+  <CA.Permission.Diplomacy>Оборонительная дипломатия</CA.Permission.Diplomacy>
+  <CA.Permission.Expeditions>Экспедиции за пределы карты</CA.Permission.Expeditions>
+  <CA.Permission.OffensiveOperations>Наступательные операции</CA.Permission.OffensiveOperations>
+  <CA.Permission.GeneticModification>Генетические модификации</CA.Permission.GeneticModification>
+  <CA.Permission.IdeologicalChanges>Идеологические изменения</CA.Permission.IdeologicalChanges>
+  <CA.Permission.Relocation>Переселение колонии</CA.Permission.Relocation>
+  <CA.Permission.IrreversibleEndgameEvents>Необратимые финальные события</CA.Permission.IrreversibleEndgameEvents>
+
+  <!-- 5 профилей производительности Android -->
+  <CA.PerfProfile.Economy>Экономичный (30 FPS, Frames)</CA.PerfProfile.Economy>
+  <CA.PerfProfile.Balanced>Сбалансированный (60 FPS, Default)</CA.PerfProfile.Balanced>
+  <CA.PerfProfile.Performance>Производительность (90 FPS, Frames)</CA.PerfProfile.Performance>
+  <CA.PerfProfile.SimulationPriority>Приоритет симуляции (30 FPS, Ticks)</CA.PerfProfile.SimulationPriority>
+  <CA.PerfProfile.Adaptive>Адаптивный (контроль нагрева и TPS)</CA.PerfProfile.Adaptive>
+
+  <!-- Канонические стратегические профили (CA-G01 .. CA-G26) -->
+  <CA.Profile.CA_G01.Title>Выживание</CA.Profile.CA_G01.Title>
+  <CA.Profile.CA_G02.Title>Утопическое общество</CA.Profile.CA_G02.Title>
+  <CA.Profile.CA_G03.Title>Технологическая цивилизация</CA.Profile.CA_G03.Title>
+  <CA.Profile.CA_G04.Title>Индустриальная держава</CA.Profile.CA_G04.Title>
+  <CA.Profile.CA_G05.Title>Торговая республика</CA.Profile.CA_G05.Title>
+  <CA.Profile.CA_G06.Title>Военная держава</CA.Profile.CA_G06.Title>
+  <CA.Profile.CA_G07.Title>Аграрное общество</CA.Profile.CA_G07.Title>
+  <CA.Profile.CA_G08.Title>Мегаполис</CA.Profile.CA_G08.Title>
+  <CA.Profile.CA_G09.Title>Кочевое общество</CA.Profile.CA_G09.Title>
+  <CA.Profile.CA_G10.Title>Свободное развитие</CA.Profile.CA_G10.Title>
+  <CA.Profile.CA_G11.Title>Монархия</CA.Profile.CA_G11.Title>
+  <CA.Profile.CA_G12.Title>Псионическая цивилизация</CA.Profile.CA_G12.Title>
+  <CA.Profile.CA_G13.Title>Теократия</CA.Profile.CA_G13.Title>
+  <CA.Profile.CA_G14.Title>Трансгуманистическое общество</CA.Profile.CA_G14.Title>
+  <CA.Profile.CA_G15.Title>Природоориентированное общество</CA.Profile.CA_G15.Title>
+  <CA.Profile.CA_G16.Title>Подземная цивилизация</CA.Profile.CA_G16.Title>
+  <CA.Profile.CA_G17.Title>Общество рейдеров</CA.Profile.CA_G17.Title>
+  <CA.Profile.CA_G18.Title>Цивилизация машин</CA.Profile.CA_G18.Title>
+  <CA.Profile.CA_G19.Title>Генетическое совершенствование</CA.Profile.CA_G19.Title>
+  <CA.Profile.CA_G20.Title>Общество поколений</CA.Profile.CA_G20.Title>
+  <CA.Profile.CA_G21.Title>Общество долгожителей</CA.Profile.CA_G21.Title>
+  <CA.Profile.CA_G22.Title>Исследовательский комплекс Аномалии</CA.Profile.CA_G22.Title>
+  <CA.Profile.CA_G23.Title>Культ Пустоты</CA.Profile.CA_G23.Title>
+  <CA.Profile.CA_G24.Title>Мобильная цивилизация</CA.Profile.CA_G24.Title>
+  <CA.Profile.CA_G25.Title>Исследователи космоса</CA.Profile.CA_G25.Title>
+  <CA.Profile.CA_G26.Title>Охотники на механоидов</CA.Profile.CA_G26.Title>
+
+  <!-- Команды и исходы -->
+  <CA.Command.None>Нет действия</CA.Command.None>
+  <CA.Command.HoldSteadyRecovery>Удержание курса / наблюдение</CA.Command.HoldSteadyRecovery>
+  <CA.Command.AdjustWorkPriorityFocus>Скорректировать приоритеты работ</CA.Command.AdjustWorkPriorityFocus>
+  <CA.Command.EnsureMealProductionBill>Обеспечить задание на готовку еды</CA.Command.EnsureMealProductionBill>
+  <CA.Command.ExpandAgricultureTarget>Расширить посевную зону</CA.Command.ExpandAgricultureTarget>
+  <CA.Command.BuildBasicShelterBeds>Разместить чертёж базовых кроватей</CA.Command.BuildBasicShelterBeds>
+  <CA.Command.PrioritizeMedicalTending>Повысить приоритет лечения</CA.Command.PrioritizeMedicalTending>
+  <CA.Command.ExtinguishCriticalFire>Потушить критический пожар</CA.Command.ExtinguishCriticalFire>
+  <CA.Command.RouteCiviliansToSafeArea>Направить мирных в безопасную зону</CA.Command.RouteCiviliansToSafeArea>
+  <CA.Command.DraftDefensiveReadiness>Поднять оборонительную готовность</CA.Command.DraftDefensiveReadiness>
+  <CA.Command.BuildDefensivePerimeter>Укрепить оборонительный периметр</CA.Command.BuildDefensivePerimeter>
+  <CA.Command.LaunchOffensiveExpedition>Отправить наступательную экспедицию</CA.Command.LaunchOffensiveExpedition>
+  <CA.Command.RelocateColonyEvacuation>Эвакуировать и переселить колонию</CA.Command.RelocateColonyEvacuation>
+  <CA.Command.TriggerIrreversibleEndgame>Запустить необратимую концовку</CA.Command.TriggerIrreversibleEndgame>
+
+  <CA.Outcome.NoOpHoldSteady>Без изменений</CA.Outcome.NoOpHoldSteady>
+  <CA.Outcome.ProposedExecutable>Предложено (исполняемое)</CA.Outcome.ProposedExecutable>
+  <CA.Outcome.ProposedAdvisoryOnly>Предложено (рекомендация)</CA.Outcome.ProposedAdvisoryOnly>
+  <CA.Outcome.BlockedByPermission>Заблокировано разрешением</CA.Outcome.BlockedByPermission>
+  <CA.Outcome.BlockedByMissingCapability>Нет игровой возможности</CA.Outcome.BlockedByMissingCapability>
+  <CA.Outcome.BlockedByBackoff>Отложено из-за backoff после сбоя</CA.Outcome.BlockedByBackoff>
+  <CA.Outcome.BlockedByStaleOrUnknownState>Заблокировано устаревшим состоянием</CA.Outcome.BlockedByStaleOrUnknownState>
+  <CA.Outcome.BlockedByManualOverride>Заблокировано ручным перехватом</CA.Outcome.BlockedByManualOverride>
+  <CA.Outcome.DeferredByBudget>Отложено лимитом тика/кадра</CA.Outcome.DeferredByBudget>
+  <CA.Outcome.ContradictionFallback>Откат из-за конфликта политики</CA.Outcome.ContradictionFallback>
+
+  <!-- Состояния и ошибки интерфейса наблюдателя -->
+  <CA.UI.ProfileSelected>Стратегический профиль обновлён.</CA.UI.ProfileSelected>
+  <CA.UI.PermissionUpdated>Настройка разрешения обновлена.</CA.UI.PermissionUpdated>
+  <CA.UI.EmergencyStop>Аварийная остановка</CA.UI.EmergencyStop>
+  <CA.UI.ResumeAutonomy>Возобновить автономию</CA.UI.ResumeAutonomy>
+  <CA.UI.DecisionInspector>Инспектор решений</CA.UI.DecisionInspector>
+  <CA.UI.Error.InvalidMode>Выбран некорректный режим работы.</CA.UI.Error.InvalidMode>
+  <CA.UI.Error.ExperimenterOptInRequired>Для режима экспериментатора требуется явное подтверждение.</CA.UI.Error.ExperimenterOptInRequired>
+  <CA.UI.Error.ProfileUnavailable>Выбранный профиль не реализован в текущей базовой версии.</CA.UI.Error.ProfileUnavailable>
+  <CA.UI.Error.ProfileMissingDlc>Выбранный профиль требует неактивное дополнение DLC.</CA.UI.Error.ProfileMissingDlc>
+  <CA.UI.Error.InvalidPermission>Некорректная категория разрешения.</CA.UI.Error.InvalidPermission>
+  <CA.UI.Error.EndgameConfirmationRequired>Необратимые финальные события требуют двухшагового подтверждения.</CA.UI.Error.EndgameConfirmationRequired>
+  <CA.UI.Error.EndgameConfirmationExpired>Подтверждение финального события истекло или не совпало.</CA.UI.Error.EndgameConfirmationExpired>
+</LanguageData>

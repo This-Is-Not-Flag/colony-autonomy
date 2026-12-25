@@ -1,0 +1,41 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Clean-room RimWorld 1.7 mod adapter project.
+       Built locally ONLY when the project owner supplies a verified legally acquired RIMWORLD_DIR
+       (RimWorld 1.7.5028 rev893) outside the tracked Git repository.
+       Zero proprietary RimWorld assemblies are stored or vendored in this repository. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <Deterministic>true</Deterministic>
+    <AssemblyName>ColonyAutonomy.Game</AssemblyName>
+    <RootNamespace>ColonyAutonomy.Game</RootNamespace>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <AppendRuntimeIdentifierToOutputPath>false</AppendRuntimeIdentifierToOutputPath>
+    <OutputPath Condition="'$(GameModOutputDir)' != ''">$(GameModOutputDir)</OutputPath>
+    <OutputPath Condition="'$(OutputPath)' == ''">$(TEMP)/colony-autonomy-game-mod/1.7/Assemblies</OutputPath>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\src\ColonyAutonomy.Core\ColonyAutonomy.Core.csproj" />
+    <ProjectReference Include="..\..\..\src\ColonyAutonomy.Adapter\ColonyAutonomy.Adapter.csproj" />
+    <ProjectReference Include="..\..\..\src\ColonyAutonomy.Observer\ColonyAutonomy.Observer.csproj" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(RimWorldDir)' != '' and Exists('$(RimWorldDir)/Assembly-CSharp.dll')">
+    <Reference Include="Assembly-CSharp">
+      <HintPath>$(RimWorldDir)/Assembly-CSharp.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityStubs" Condition="Exists('$(RimWorldDir)/UnityStubs.dll')">
+      <HintPath>$(RimWorldDir)/UnityStubs.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Waylith.UnityCompat" Condition="Exists('$(RimWorldDir)/Waylith.UnityCompat.dll')">
+      <HintPath>$(RimWorldDir)/Waylith.UnityCompat.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+</Project>

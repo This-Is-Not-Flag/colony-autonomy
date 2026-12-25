@@ -93,8 +93,21 @@
           "xunit.extensibility.core": "[2.9.3]"
         }
       },
+      "colonyautonomy.adapter": {
+        "type": "Project",
+        "dependencies": {
+          "ColonyAutonomy.Core": "[1.0.0, )"
+        }
+      },
       "colonyautonomy.core": {
         "type": "Project"
+      },
+      "colonyautonomy.observer": {
+        "type": "Project",
+        "dependencies": {
+          "ColonyAutonomy.Adapter": "[1.0.0, )",
+          "ColonyAutonomy.Core": "[1.0.0, )"
+        }
       }
     }
   }
