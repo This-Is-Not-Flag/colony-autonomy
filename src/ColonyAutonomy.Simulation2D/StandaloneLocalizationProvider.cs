@@ -58,6 +58,25 @@ public sealed class StandaloneLocalizationProvider
 
     public string T(string key) => CurrentCatalog.Resolve(key);
 
+    /// <summary>Resolves feminine Russian form (e.g. <c>CA.Trait.F.*</c>, <c>CA.History.F.*</c>) when applicable, falling back cleanly to <see cref="T"/>.</summary>
+    public string TGender(string key, bool isFemale)
+    {
+        if (IsRussian && isFemale)
+        {
+            int lastDot = key.LastIndexOf('.');
+            if (lastDot > 0)
+            {
+                string femKey = $"{key[..lastDot]}.F.{key[(lastDot + 1)..]}";
+                if (CurrentCatalog.Entries.TryGetValue(femKey, out string? femVal))
+                {
+                    return femVal;
+                }
+            }
+        }
+
+        return T(key);
+    }
+
     public static IReadOnlyDictionary<string, string> BuildEnglishEntries() => new Dictionary<string, string>(StringComparer.Ordinal)
     {
         // Canonical Core & Observer keys
@@ -178,6 +197,36 @@ public sealed class StandaloneLocalizationProvider
         ["CA.Demo.Btn.MainMenu"] = "Main Menu",
         ["CA.Demo.LangToggle"] = "RU",
 
+        ["CA.Demo.Menu.SlotMetaAllAliveFmt"] = "Day {0} · {1} people · {2}d food",
+        ["CA.Demo.A11y.VillageMap"] = "Village Map",
+        ["CA.Demo.A11y.SaveSlotBtnFmt"] = "Save to {0}",
+        ["CA.Demo.A11y.LoadSlotBtnFmt"] = "Load {0}",
+        ["CA.Demo.BannerTag.Stop"] = "[STOP]",
+        ["CA.Demo.BannerTag.Manual"] = "[MANUAL]",
+        ["CA.Demo.BannerTag.Paused"] = "[PAUSED]",
+        ["CA.Demo.BannerTag.Warn"] = "[WARN]",
+        ["CA.Demo.Hud.OffscreenCrisis"] = "[!] Threat",
+        ["CA.Demo.Status.ContinueFailed"] = "Could not load latest save — please pick a slot or start a new village",
+        ["CA.Demo.Status.LoadedFromBackup"] = "Restored safely from backup copy (.bak)",
+        ["CA.Demo.Status.SaveFailed"] = "Could not write save file to storage",
+        ["CA.Demo.Status.StorageUnavailable"] = "App storage directory is unavailable",
+        ["CA.Demo.Goal.ActiveProjectLabel"] = "Active Project & Reason",
+        ["CA.Demo.Mode.ExperimenterBtn"] = "Experimenter (Opt-in)",
+        ["CA.Demo.Experimenter.Title"] = "Enable Experimenter Mode?",
+        ["CA.Demo.Experimenter.Body"] = "Experimenter mode marks this session as non-standard and permits test interventions. Continue?",
+        ["CA.Demo.Experimenter.Confirm"] = "Enable",
+        ["CA.Skill.Short.Gathering"] = "Gather",
+        ["CA.Skill.Short.Farming"] = "Farm",
+        ["CA.Skill.Short.Cooking"] = "Cook",
+        ["CA.Skill.Short.Construction"] = "Build",
+        ["CA.Skill.Short.Medical"] = "Med",
+        ["CA.Skill.Short.Defense"] = "Def",
+        ["CA.Demo.Inspect.Target"] = "Target",
+        ["CA.Demo.Inspect.HearthRecipeFmt"] = "Slots: {0}/{1} · 3 raw → 3 meals (1h)",
+        ["CA.Demo.Inspect.ReservedTag"] = "reserved",
+        ["CA.Demo.Inspect.MedicalInfoFmt"] = "Medicine: {0} · Bleeding: {1} · Beds: {2}/2",
+        ["CA.Demo.Inspect.TowerInfoFmt"] = "Perimeter defense: {0}% · Towers: {1}",
+
         // Main menu & multi-slot save flow
         ["CA.Demo.Menu.Title"] = "Colony Autonomy",
         ["CA.Demo.Menu.Tagline"] = "First Village · Watch, Guide & Sustain",
@@ -249,6 +298,12 @@ public sealed class StandaloneLocalizationProvider
         ["CA.Trait.Cautious"] = "Cautious",
         ["CA.Trait.Adaptable"] = "Adaptable",
         ["CA.Trait.Methodical"] = "Methodical",
+        ["CA.Trait.F.Diligent"] = "Diligent",
+        ["CA.Trait.F.Sociable"] = "Sociable",
+        ["CA.Trait.F.Solitary"] = "Solitary",
+        ["CA.Trait.F.Cautious"] = "Cautious",
+        ["CA.Trait.F.Adaptable"] = "Adaptable",
+        ["CA.Trait.F.Methodical"] = "Methodical",
 
         ["CA.Reason.Idle"] = "Resting between village tasks",
         ["CA.Reason.EmergencyFire"] = "Immediate threat: extinguishing fire in camp",
@@ -274,6 +329,8 @@ public sealed class StandaloneLocalizationProvider
         ["CA.Reason.ManualDirective"] = "Following your settlement work override",
         ["CA.Reason.DiedStarvation"] = "Perished from prolonged starvation",
         ["CA.Reason.DiedInjury"] = "Perished from untreated bleeding wound",
+        ["CA.Reason.F.DiedStarvation"] = "Perished from prolonged starvation",
+        ["CA.Reason.F.DiedInjury"] = "Perished from untreated bleeding wound",
 
         ["CA.History.Founded"] = "Arrived in the valley",
         ["CA.History.SkillUp"] = "Improved craft skill to level {0}",
@@ -283,6 +340,14 @@ public sealed class StandaloneLocalizationProvider
         ["CA.History.SocialChat"] = "Shared a quiet rest with {name}",
         ["CA.History.DiedStarvation"] = "Died of starvation",
         ["CA.History.DiedInjury"] = "Died of untreated wounds",
+        ["CA.History.F.Founded"] = "Arrived in the valley",
+        ["CA.History.F.SkillUp"] = "Improved craft skill to level {0}",
+        ["CA.History.F.BuiltStructure"] = "Finished a village building",
+        ["CA.History.F.Tended"] = "Tended wounds of {name}",
+        ["CA.History.F.Injured"] = "Suffered bleeding injury",
+        ["CA.History.F.SocialChat"] = "Shared a quiet rest with {name}",
+        ["CA.History.F.DiedStarvation"] = "Died of starvation",
+        ["CA.History.F.DiedInjury"] = "Died of untreated wounds",
 
         ["CA.Demo.Structure.StockpileDepot"] = "Stockpile Depot",
         ["CA.Demo.Structure.HearthKitchen"] = "Kitchen Hearth",
@@ -343,6 +408,7 @@ public sealed class StandaloneLocalizationProvider
         ["CA.Demo.Inspect.Bleeding"] = "BLEEDING",
         ["CA.Demo.Inspect.Starving"] = "STARVING",
         ["CA.Demo.Inspect.Deceased"] = "Deceased",
+        ["CA.Demo.Inspect.F.Deceased"] = "Deceased",
         ["CA.Demo.Inspect.Progress"] = "Progress",
         ["CA.Demo.Inspect.Yield"] = "Yield",
         ["CA.Demo.Inspect.Intensity"] = "Intensity",
@@ -427,7 +493,7 @@ public sealed class StandaloneLocalizationProvider
         ["CA.Causal.Why.ClassicOff"] = "Classic mode awaits your orders",
         ["CA.Causal.Why.FireActive"] = "Active fire in camp ({0})",
         ["CA.Causal.Why.RaidActive"] = "Perimeter raid ({0} raiders, {1} wounded)",
-        ["CA.Causal.Why.Wounded"] = "{0} villager needs medical tending",
+        ["CA.Causal.Why.Wounded"] = "Wounded colonists need tending ({0})",
         ["CA.Causal.Why.ManualDirective"] = "Your work priority override is active",
         ["CA.Causal.Why.BedShortage"] = "Not enough beds ({0}/{1})",
         ["CA.Causal.Why.CookCapacity"] = "Expanding kitchen capacity for meals",
@@ -575,7 +641,7 @@ public sealed class StandaloneLocalizationProvider
         ["CA.Demo.Hud.Stone"] = "Камень",
         ["CA.Demo.Hud.Mats"] = "Мат.",
         ["CA.Demo.Hud.Beds"] = "Койки",
-        ["CA.Demo.Hud.Med"] = "Мед",
+        ["CA.Demo.Hud.Med"] = "Аптечки",
         ["CA.Demo.Hud.Defense"] = "Защ.",
         ["CA.Demo.Hud.Tick"] = "Тик",
         ["CA.Demo.Hud.Day"] = "День",
@@ -584,8 +650,8 @@ public sealed class StandaloneLocalizationProvider
         ["CA.Demo.Btn.Play1x"] = "1x",
         ["CA.Demo.Btn.Play2x"] = "2x",
         ["CA.Demo.Btn.Play4x"] = "4x",
-        ["CA.Demo.Btn.Save"] = "Сохр.",
-        ["CA.Demo.Btn.Load"] = "Загр.",
+        ["CA.Demo.Btn.Save"] = "Сохранить",
+        ["CA.Demo.Btn.Load"] = "Загрузить",
         ["CA.Demo.Btn.Inspector"] = "Журнал",
         ["CA.Demo.Btn.Controls"] = "Приказы",
         ["CA.Demo.Btn.Close"] = "Закрыть",
@@ -598,12 +664,42 @@ public sealed class StandaloneLocalizationProvider
         ["CA.Demo.Btn.QueueCrop"] = "+Грядка",
         ["CA.Demo.Btn.CancelBlueprint"] = "Отменить стройку",
         ["CA.Demo.Btn.Follow"] = "Следить",
-        ["CA.Demo.Btn.StopFollow"] = "Отпустить",
+        ["CA.Demo.Btn.StopFollow"] = "Не следить",
         ["CA.Demo.Btn.Focus"] = "Найти",
         ["CA.Demo.Btn.Center"] = "Центр",
         ["CA.Demo.Btn.NewColony"] = "Новая деревня",
         ["CA.Demo.Btn.MainMenu"] = "Меню",
         ["CA.Demo.LangToggle"] = "EN",
+
+        ["CA.Demo.Menu.SlotMetaAllAliveFmt"] = "День {0} · {1} жит. · еды {2}д",
+        ["CA.Demo.A11y.VillageMap"] = "Карта деревни",
+        ["CA.Demo.A11y.SaveSlotBtnFmt"] = "Сохранить в {0}",
+        ["CA.Demo.A11y.LoadSlotBtnFmt"] = "Загрузить {0}",
+        ["CA.Demo.BannerTag.Stop"] = "[СТОП]",
+        ["CA.Demo.BannerTag.Manual"] = "[РУЧН.]",
+        ["CA.Demo.BannerTag.Paused"] = "[ПАУЗА]",
+        ["CA.Demo.BannerTag.Warn"] = "[ВНИМ.]",
+        ["CA.Demo.Hud.OffscreenCrisis"] = "[!] Угроза",
+        ["CA.Demo.Status.ContinueFailed"] = "Не удалось загрузить последнее сохранение — выберите слот или начните новую деревню",
+        ["CA.Demo.Status.LoadedFromBackup"] = "Восстановлено из резервной копии (.bak)",
+        ["CA.Demo.Status.SaveFailed"] = "Не удалось записать сохранение на устройство",
+        ["CA.Demo.Status.StorageUnavailable"] = "Хранилище приложения недоступно",
+        ["CA.Demo.Goal.ActiveProjectLabel"] = "Текущий проект и причина",
+        ["CA.Demo.Mode.ExperimenterBtn"] = "Эксперимент (опция)",
+        ["CA.Demo.Experimenter.Title"] = "Включить режим эксперимента?",
+        ["CA.Demo.Experimenter.Body"] = "Сессия будет отмечена как экспериментальная для тестовых проверок. Включить?",
+        ["CA.Demo.Experimenter.Confirm"] = "Включить",
+        ["CA.Skill.Short.Gathering"] = "Добыча",
+        ["CA.Skill.Short.Farming"] = "Ферма",
+        ["CA.Skill.Short.Cooking"] = "Кухня",
+        ["CA.Skill.Short.Construction"] = "Стройка",
+        ["CA.Skill.Short.Medical"] = "Леч.",
+        ["CA.Skill.Short.Defense"] = "Защита",
+        ["CA.Demo.Inspect.Target"] = "Цель",
+        ["CA.Demo.Inspect.HearthRecipeFmt"] = "Слоты: {0}/{1} · 3 сырья → 3 блюда (1 ч)",
+        ["CA.Demo.Inspect.ReservedTag"] = "резерв",
+        ["CA.Demo.Inspect.MedicalInfoFmt"] = "Аптечки: {0} · Раненых: {1} · Койки: {2}/2",
+        ["CA.Demo.Inspect.TowerInfoFmt"] = "Оборона периметра: {0}% · Вышек: {1}",
 
         // Main menu & multi-slot save flow
         ["CA.Demo.Menu.Title"] = "Colony Autonomy",
@@ -676,6 +772,12 @@ public sealed class StandaloneLocalizationProvider
         ["CA.Trait.Cautious"] = "Осторожный",
         ["CA.Trait.Adaptable"] = "Гибкий",
         ["CA.Trait.Methodical"] = "Методичный",
+        ["CA.Trait.F.Diligent"] = "Трудолюбивая",
+        ["CA.Trait.F.Sociable"] = "Общительная",
+        ["CA.Trait.F.Solitary"] = "Одиночка",
+        ["CA.Trait.F.Cautious"] = "Осторожная",
+        ["CA.Trait.F.Adaptable"] = "Гибкая",
+        ["CA.Trait.F.Methodical"] = "Методичная",
 
         ["CA.Reason.Idle"] = "Передышка между делами деревни",
         ["CA.Reason.EmergencyFire"] = "Срочно: тушит пожар в поселении",
@@ -701,6 +803,8 @@ public sealed class StandaloneLocalizationProvider
         ["CA.Reason.ManualDirective"] = "Выполняет ваш приоритет деревни",
         ["CA.Reason.DiedStarvation"] = "Погиб от длительного голода",
         ["CA.Reason.DiedInjury"] = "Погиб от неперевязанного ранения",
+        ["CA.Reason.F.DiedStarvation"] = "Погибла от длительного голода",
+        ["CA.Reason.F.DiedInjury"] = "Погибла от неперевязанного ранения",
 
         ["CA.History.Founded"] = "Прибыл в долину",
         ["CA.History.SkillUp"] = "Повысил навык ремесла до ур. {0}",
@@ -710,6 +814,14 @@ public sealed class StandaloneLocalizationProvider
         ["CA.History.SocialChat"] = "Пообщался на привале ({name})",
         ["CA.History.DiedStarvation"] = "Погиб от голода",
         ["CA.History.DiedInjury"] = "Погиб от ран",
+        ["CA.History.F.Founded"] = "Прибыла в долину",
+        ["CA.History.F.SkillUp"] = "Повысила навык ремесла до ур. {0}",
+        ["CA.History.F.BuiltStructure"] = "Завершила постройку в деревне",
+        ["CA.History.F.Tended"] = "Перевязала раны ({name})",
+        ["CA.History.F.Injured"] = "Получила опасное ранение",
+        ["CA.History.F.SocialChat"] = "Пообщалась на привале ({name})",
+        ["CA.History.F.DiedStarvation"] = "Погибла от голода",
+        ["CA.History.F.DiedInjury"] = "Погибла от ран",
 
         ["CA.Demo.Structure.StockpileDepot"] = "Склад ресурсов",
         ["CA.Demo.Structure.HearthKitchen"] = "Очаг и кухня",
@@ -755,7 +867,7 @@ public sealed class StandaloneLocalizationProvider
         ["CA.Demo.Cue.Meals"] = "+Еда",
         ["CA.Demo.Cue.Built"] = "Построено!",
         ["CA.Demo.Cue.FireOut"] = "Потушено!",
-        ["CA.Demo.Cue.Tended"] = "Вылечен!",
+        ["CA.Demo.Cue.Tended"] = "Перевязка!",
         ["CA.Demo.Cue.Repelled"] = "Отбит!",
 
         ["CA.Demo.Inspect.Health"] = "Здоровье",
@@ -770,6 +882,7 @@ public sealed class StandaloneLocalizationProvider
         ["CA.Demo.Inspect.Bleeding"] = "КРОВОТЕЧЕНИЕ",
         ["CA.Demo.Inspect.Starving"] = "ГОЛОДАЕТ",
         ["CA.Demo.Inspect.Deceased"] = "Погиб",
+        ["CA.Demo.Inspect.F.Deceased"] = "Погибла",
         ["CA.Demo.Inspect.Progress"] = "Прогресс",
         ["CA.Demo.Inspect.Yield"] = "Запас",
         ["CA.Demo.Inspect.Intensity"] = "Сила",
@@ -859,10 +972,10 @@ public sealed class StandaloneLocalizationProvider
         ["CA.Causal.Why.BedShortage"] = "Не хватает спальных мест ({0}/{1})",
         ["CA.Causal.Why.CookCapacity"] = "Нужно больше мест у очага для готовки",
         ["CA.Causal.Why.NeedMaterials"] = "Недостаточно дерева/камня ({0}/{1} на проект)",
-        ["CA.Causal.Why.FoodBuffer"] = "Пополняем буфер провизии ({0} блюд, ~{1}д)",
-        ["CA.Causal.Why.FoodCritical"] = "Критический запас еды ({0} блюд, {1} сырья)",
+        ["CA.Causal.Why.FoodBuffer"] = "Пополняем буфер провизии (блюд: {0}, ~{1}д)",
+        ["CA.Causal.Why.FoodCritical"] = "Критический запас еды (блюд: {0}, сырья: {1})",
         ["CA.Causal.Why.DefenseGap"] = "Оборона ниже цели ({0}% / {1}%)",
-        ["CA.Causal.Why.StableNeeds"] = "Базовые нужды закрыты ({0} мат., {1} блюд)",
+        ["CA.Causal.Why.StableNeeds"] = "Базовые нужды закрыты (ресурсов: {0}, блюд: {1})",
         ["CA.Causal.Why.NoSurvivors"] = "В живых никого не осталось",
 
         ["CA.Causal.State.BlockedStop"] = "Остановлено: активен стоп ИИ",
@@ -887,13 +1000,13 @@ public sealed class StandaloneLocalizationProvider
         ["CA.Chron.BuiltTower"] = "Построена вышка — защита {0}%",
         ["CA.Chron.BuiltHearth"] = "Построен кухонный очаг — открыта вторая точка готовки",
         ["CA.Chron.CropExpanded"] = "Разбиты новые грядки посевов (всего {0})",
-        ["CA.Chron.FoodLow"] = "Запас еды снизился ({0} блюд, {1} сырья) — усилены поля и кухня",
+        ["CA.Chron.FoodLow"] = "Запас еды снизился (блюд: {0}, сырья: {1}) — усилены поля и кухня",
         ["CA.Chron.FoodRecovered"] = "Запас еды восстановлен (блюд: {0}, сырья: {1})",
         ["CA.Chron.Starving"] = "{name} голодает уже целые сутки без еды!",
-        ["CA.Chron.DiedStarvation"] = "{name} погиб от голода (в живых: {0})",
-        ["CA.Chron.DiedInjury"] = "{name} скончался от неперевязанного ранения (в живых: {0})",
-        ["CA.Chron.Injured"] = "{name} получил ранение и истекает кровью",
-        ["CA.Chron.SocialChat"] = "{name} отдохнул и пообщался с соседями",
+        ["CA.Chron.DiedStarvation"] = "Потеря: {name} — гибель от голода (в живых: {0})",
+        ["CA.Chron.DiedInjury"] = "Потеря: {name} — гибель от неперевязанного ранения (в живых: {0})",
+        ["CA.Chron.Injured"] = "Ранение: {name} истекает кровью",
+        ["CA.Chron.SocialChat"] = "Привал: {name} и соседи обменялись новостями",
         ["CA.Chron.MatBlocked"] = "Проект ждёт материалы ({0}/{1}) — направлены добытчики",
         ["CA.Chron.FireStart"] = "Вспыхнул пожар в лагере! Жители спешат тушить",
         ["CA.Chron.FireOut"] = "Пожар успешно потушен (всего потушено: {0})",

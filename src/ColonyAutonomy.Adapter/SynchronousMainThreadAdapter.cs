@@ -442,6 +442,9 @@ public sealed class SynchronousMainThreadAdapter
                 $"(expected {AdapterPersistentEnvelope.CurrentEnvelopeVersion}).");
         }
 
+        // Validate planner payload strictly BEFORE advancing session nonce or flushing transient state!
+        envelope.PlannerState.ValidateForRestore();
+
         AdvanceSessionAndFlushTransientState();
         _engine.RestorePersistentState(envelope.PlannerState);
     }

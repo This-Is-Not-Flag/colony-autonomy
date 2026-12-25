@@ -63,7 +63,7 @@ public static class SimulationCatalog
     public const float CropSowWorkHours = 0.22f;
     public const float CropHarvestWorkHours = 0.32f;
     public const float CropTendWorkHours = 0.20f;
-    public const float CropTendGrowthBonus = 0.14f;
+    public const float CropTendGrowthBonus = 0.08f;
 
     // ---- Resource Nodes & Regrowth Rules ----
     public const int TimberTreeMaxYield = 36;
@@ -112,6 +112,7 @@ public static class SimulationCatalog
     public const float UrgentWalkSpeedTilesPerTick = 0.125f;
     public const int UnreachableTargetBackoffTicks = 180;
     public const int MaxJobCandidatesPerEval = 24;
+    public const int MaxNewRoutineAStarSolvesPerTick = 6;
 
     // Normalized multi-factor candidate scoring weights (sum = 1.00)
     public const float WeightUrgency = 0.35f;
@@ -137,6 +138,7 @@ public static class SimulationCatalog
     public readonly record struct PioneerArchetypeSpec(
         string NameEn,
         string NameRu,
+        bool IsFemale,
         string RoleTitleKey,
         int RoleColorIndex,
         int GatheringSkill,
@@ -179,26 +181,26 @@ public static class SimulationCatalog
     // Six distinct initial pioneer combinations (4+ distinct work role types + generalist)
     public static readonly PioneerArchetypeSpec[] StarterSixArchetypes =
     [
-        new("Elena", "Елена", "CA.Role.Healer", 0, GatheringSkill: 6, FarmingSkill: 4, CookingSkill: 4, ConstructionSkill: 3, MedicalSkill: 8, DefenseSkill: 3, PioneerTrait.Cautious, PioneerTrait.Sociable),
-        new("Tarek", "Тарек", "CA.Role.Cook", 1, GatheringSkill: 4, FarmingSkill: 5, CookingSkill: 8, ConstructionSkill: 3, MedicalSkill: 5, DefenseSkill: 3, PioneerTrait.Methodical, PioneerTrait.Sociable),
-        new("Bram", "Брам", "CA.Role.Builder", 2, GatheringSkill: 6, FarmingSkill: 3, CookingSkill: 2, ConstructionSkill: 8, MedicalSkill: 2, DefenseSkill: 5, PioneerTrait.Diligent, PioneerTrait.Solitary),
-        new("Nora", "Нора", "CA.Role.Farmer", 3, GatheringSkill: 6, FarmingSkill: 8, CookingSkill: 5, ConstructionSkill: 3, MedicalSkill: 3, DefenseSkill: 3, PioneerTrait.Diligent, PioneerTrait.Adaptable),
-        new("Soren", "Сорен", "CA.Role.Scout", 4, GatheringSkill: 7, FarmingSkill: 3, CookingSkill: 2, ConstructionSkill: 5, MedicalSkill: 3, DefenseSkill: 8, PioneerTrait.Cautious, PioneerTrait.Solitary),
-        new("Mila", "Мила", "CA.Role.Generalist", 5, GatheringSkill: 6, FarmingSkill: 6, CookingSkill: 6, ConstructionSkill: 6, MedicalSkill: 5, DefenseSkill: 5, PioneerTrait.Adaptable, PioneerTrait.Methodical),
+        new("Elena", "Елена", true, "CA.Role.Healer", 0, GatheringSkill: 6, FarmingSkill: 4, CookingSkill: 4, ConstructionSkill: 3, MedicalSkill: 8, DefenseSkill: 3, PioneerTrait.Cautious, PioneerTrait.Sociable),
+        new("Tarek", "Тарек", false, "CA.Role.Cook", 1, GatheringSkill: 4, FarmingSkill: 5, CookingSkill: 8, ConstructionSkill: 3, MedicalSkill: 5, DefenseSkill: 3, PioneerTrait.Methodical, PioneerTrait.Sociable),
+        new("Bram", "Брам", false, "CA.Role.Builder", 2, GatheringSkill: 6, FarmingSkill: 3, CookingSkill: 2, ConstructionSkill: 8, MedicalSkill: 2, DefenseSkill: 5, PioneerTrait.Diligent, PioneerTrait.Solitary),
+        new("Nora", "Нора", true, "CA.Role.Farmer", 3, GatheringSkill: 6, FarmingSkill: 8, CookingSkill: 5, ConstructionSkill: 3, MedicalSkill: 3, DefenseSkill: 3, PioneerTrait.Diligent, PioneerTrait.Adaptable),
+        new("Soren", "Сорен", false, "CA.Role.Scout", 4, GatheringSkill: 7, FarmingSkill: 3, CookingSkill: 2, ConstructionSkill: 5, MedicalSkill: 3, DefenseSkill: 8, PioneerTrait.Cautious, PioneerTrait.Solitary),
+        new("Mila", "Мила", true, "CA.Role.Generalist", 5, GatheringSkill: 6, FarmingSkill: 6, CookingSkill: 6, ConstructionSkill: 6, MedicalSkill: 5, DefenseSkill: 5, PioneerTrait.Adaptable, PioneerTrait.Methodical),
     ];
 
-    public static readonly (string En, string Ru)[] ExtendedPioneerNames =
+    public static readonly (string En, string Ru, bool IsFemale)[] ExtendedPioneerNames =
     [
-        ("Anya", "Аня"),
-        ("Kael", "Каэль"),
-        ("Vera", "Вера"),
-        ("Orin", "Орин"),
-        ("Lina", "Лина"),
-        ("Dax", "Дакс"),
-        ("Iris", "Ирис"),
-        ("Marek", "Марек"),
-        ("Tessa", "Тесса"),
-        ("Lukas", "Лукас"),
+        ("Anya", "Аня", true),
+        ("Kael", "Каэль", false),
+        ("Vera", "Вера", true),
+        ("Orin", "Орин", false),
+        ("Lina", "Лина", true),
+        ("Dax", "Дакс", false),
+        ("Iris", "Ирис", true),
+        ("Marek", "Марек", false),
+        ("Tessa", "Тесса", true),
+        ("Lukas", "Лукас", false),
     ];
 
     public static float ComputeSkillSpeedMultiplier(int skillLevel)

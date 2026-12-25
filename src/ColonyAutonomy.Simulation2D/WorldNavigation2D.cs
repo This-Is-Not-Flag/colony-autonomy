@@ -368,8 +368,11 @@ public sealed class WorldNavigation2D
             trace = _parent[trace];
         }
 
-        int startOut = Math.Max(0, count - MaxPathWaypoints);
-        for (int i = count - 1; i >= startOut; i--)
+        // Keep the start-end prefix (up to MaxPathWaypoints) so a >128-tile path advances toward the goal and replans
+        // instead of dropping goal-end tiles and firing premature remote arrival.
+        int emitCount = Math.Min(count, MaxPathWaypoints);
+        int endIdx = count - emitCount;
+        for (int i = count - 1; i >= endIdx; i--)
         {
             int idx = _reconstructScratch[i];
             outWaypoints.Add(new GridTile(idx % _width, idx / _width));
@@ -377,6 +380,35 @@ public sealed class WorldNavigation2D
 
         pathLengthTiles = _gScore[foundGoalIdx];
         return outWaypoints.Count > 0;
+    }
+
+    /// <summary>
+    /// Checks in O(path length) whether all remaining waypoints and diagonal corner pairs on an existing path
+    /// remain walkable after an unrelated map change, avoiding global A* replan stampedes.
+    /// </summary>
+    public bool IsRemainingPathStillClear(IReadOnlyList<GridTile> path, int startCursor)
+    {
+        if (path.Count == 0 || startCursor < 0 || startCursor >= path.Count) return false;
+        for (int i = startCursor; i < path.Count; i++)
+        {
+            GridTile cur = path[i];
+            if (!IsWalkable(cur.X, cur.Y)) return false;
+            if (i > startCursor)
+            {
+                GridTile prev = path[i - 1];
+                int dx = cur.X - prev.X;
+                int dy = cur.Y - prev.Y;
+                if (Math.Abs(dx) == 1 && Math.Abs(dy) == 1)
+                {
+                    if (!IsWalkable(prev.X + dx, prev.Y) || !IsWalkable(prev.X, prev.Y + dy))
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+
+        return true;
     }
 
     /// <summary>Runs a deterministic BFS from <paramref name="origin"/> to verify all starter structures and core resources are reachable.</summary>

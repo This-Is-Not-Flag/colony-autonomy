@@ -23,7 +23,7 @@ namespace ColonyAutonomy.AndroidDemo;
     Label = "Colony Autonomy",
     MainLauncher = true,
     Exported = true,
-    ConfigurationChanges = ConfigChanges.Orientation | ConfigChanges.ScreenSize | ConfigChanges.KeyboardHidden | ConfigChanges.FontScale)]
+    ConfigurationChanges = ConfigChanges.Orientation | ConfigChanges.ScreenSize | ConfigChanges.ScreenLayout | ConfigChanges.SmallestScreenSize | ConfigChanges.KeyboardHidden | ConfigChanges.FontScale)]
 public sealed class MainActivity : Activity, Choreographer.IFrameCallback
 {
     private const string LogTag = "ColonyAutonomy2D";
@@ -51,8 +51,19 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
     private static readonly Color AccentMoss = Color.Rgb(76, 130, 92);
     private static readonly Color AccentCrisis = Color.Rgb(186, 70, 60);
     private static readonly Color TextPrimary = Color.Rgb(244, 240, 228);
+    private static readonly Color TextDarkInk = Color.Rgb(22, 26, 20);
     private static readonly Color TextSecondary = Color.Rgb(192, 198, 184);
     private static readonly Color TextAccentWarm = Color.Rgb(242, 208, 136);
+
+    private readonly Dictionary<Button, (int Argb, bool Selected)> _buttonStyleCache = [];
+    private int _lastBannerBgArgb = int.MinValue;
+    private int _lastBannerStrokeArgb = int.MinValue;
+    private int _safeTopInsetPx;
+    private int _safeBottomInsetPx;
+    private int _lastAppliedSheetTop = -1;
+    private int _lastAppliedSheetBottom = -1;
+    private int _lastAppliedSheetWidth = -999;
+    private bool _lastAppliedSheetLandscape;
 
     private StandaloneColonySession _session = null!;
     private ColonyCanvasView _canvasView = null!;
@@ -62,6 +73,8 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
     private ScrollView _mainMenuOverlay = null!;
     private Button _btnMenuContinue = null!;
     private TextView _menuContinueSubtitle = null!;
+    private Button _btnMenuLangEn = null!;
+    private Button _btnMenuLangRu = null!;
     private bool _inMainMenu = true;
 
     // Compact Top HUD
@@ -121,11 +134,13 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
     private Button _btnOverviewReleaseOverride = null!;
 
     // Goals sheet
+    private TextView _goalsActiveProjectText = null!;
     private Button _btnGoalSurvival = null!;
     private Button _btnGoalMilitary = null!;
     private Button _btnModeObserver = null!;
     private Button _btnModeAssisted = null!;
     private Button _btnModeClassic = null!;
+    private Button _btnModeExperimenter = null!;
     private Button _btnDirAuto = null!;
     private Button _btnDirGather = null!;
     private Button _btnDirFarm = null!;
@@ -133,7 +148,17 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
     private Button _btnDirDefend = null!;
     private Button _btnEmergencyStop = null!;
 
-    // Developer diagnostics tucked cleanly inside Settings
+    // Settings active-state button handles & developer diagnostics
+    private Button _btnSettingsLangEn = null!;
+    private Button _btnSettingsLangRu = null!;
+    private Button _btnPerfEconomy = null!;
+    private Button _btnPerfBalanced = null!;
+    private Button _btnPerfSimPriority = null!;
+    private Button _btnPerfAdaptive = null!;
+    private Button _btnPreset6 = null!;
+    private Button _btnPreset15 = null!;
+    private Button _btnPreset30 = null!;
+    private Button _btnPreset50 = null!;
     private bool _devDiagnosticsExpanded;
     private bool _showDevTelemetryStrip;
     private LinearLayout _devDiagnosticsBox = null!;
@@ -178,23 +203,44 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
     private long _autosaveBadgeUntilMillis;
     private long _lastInspectRefreshMillis;
 
-    private string SaveDirectory => System.IO.Path.Combine(FilesDir?.AbsolutePath ?? "/data/local/tmp", "saves");
-    private string AutoSavePath => System.IO.Path.Combine(SaveDirectory, AutoSaveFileName);
-    private string GetManualSlotPath(int slotIndex) => System.IO.Path.Combine(SaveDirectory, ManualSlotFiles[Math.Clamp(slotIndex, 0, ManualSlotFiles.Length - 1)]);
+    private bool TryGetSaveDirectory(out string saveDir)
+    {
+        string? appFiles = FilesDir?.AbsolutePath;
+        if (string.IsNullOrWhiteSpace(appFiles))
+        {
+            saveDir = string.Empty;
+            return false;
+        }
+
+        saveDir = System.IO.Path.Combine(appFiles, "saves");
+        return true;
+    }
+
+    private string? TryGetAutoSavePath() => TryGetSaveDirectory(out string d) ? System.IO.Path.Combine(d, AutoSaveFileName) : null;
+    private string? TryGetManualSlotPath(int slotIndex) => TryGetSaveDirectory(out string d) ? System.IO.Path.Combine(d, ManualSlotFiles[Math.Clamp(slotIndex, 0, ManualSlotFiles.Length - 1)]) : null;
 
     protected override void OnCreate(Bundle? savedInstanceState)
     {
         base.OnCreate(savedInstanceState);
 
-        SettlementPreset initialPreset = ParsePresetExtra(Intent?.GetStringExtra("preset"));
-        string initialLang = Intent?.GetStringExtra("lang") ?? StandaloneLocalizationProvider.EnglishCode;
-        int seed = ParseIntExtra(Intent?.GetStringExtra("seed"), 20261225);
-        bool skipGuide = string.Equals(Intent?.GetStringExtra("skip_guide"), "true", StringComparison.OrdinalIgnoreCase);
-        bool skipMenu = string.Equals(Intent?.GetStringExtra("skip_menu"), "true", StringComparison.OrdinalIgnoreCase) ||
-                        !string.IsNullOrEmpty(Intent?.GetStringExtra("preset")) ||
-                        !string.IsNullOrEmpty(Intent?.GetStringExtra("action")) ||
-                        !string.IsNullOrEmpty(Intent?.GetStringExtra("open")) ||
-                        !string.IsNullOrEmpty(Intent?.GetStringExtra("inspect_pawn"));
+        SettlementPreset initialPreset = SettlementPreset.Starter6;
+        string initialLang = StandaloneLocalizationProvider.EnglishCode;
+        int seed = 20261225;
+        bool skipGuide = false;
+        bool skipMenu = false;
+
+#if DEBUG
+        initialPreset = ParsePresetExtra(Intent?.GetStringExtra("preset"));
+        initialLang = Intent?.GetStringExtra("lang") ?? StandaloneLocalizationProvider.EnglishCode;
+        seed = ParseIntExtra(Intent?.GetStringExtra("seed"), 20261225);
+        skipGuide = string.Equals(Intent?.GetStringExtra("skip_guide"), "true", StringComparison.OrdinalIgnoreCase);
+        skipMenu = string.Equals(Intent?.GetStringExtra("skip_menu"), "true", StringComparison.OrdinalIgnoreCase) ||
+                   !string.IsNullOrEmpty(Intent?.GetStringExtra("preset")) ||
+                   !string.IsNullOrEmpty(Intent?.GetStringExtra("action")) ||
+                   !string.IsNullOrEmpty(Intent?.GetStringExtra("open")) ||
+                   !string.IsNullOrEmpty(Intent?.GetStringExtra("inspect_pawn")) ||
+                   !string.IsNullOrEmpty(Intent?.GetStringExtra("inspect_structure"));
+#endif
 
         _session = new StandaloneColonySession(
             preset: initialPreset,
@@ -223,6 +269,7 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
     protected override void OnResume()
     {
         base.OnResume();
+        _session.NotifyLifecycleResumed();
         if (!_frameLoopActive)
         {
             _frameLoopActive = true;
@@ -243,6 +290,16 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
         }
     }
 
+    protected override void OnDestroy()
+    {
+        _frameLoopActive = false;
+        Choreographer.Instance?.RemoveFrameCallback(this);
+        _localizedRefreshCallbacks.Clear();
+        _buttonStyleCache.Clear();
+        _canvasView?.Dispose();
+        base.OnDestroy();
+    }
+
     public void DoFrame(long frameTimeNanos)
     {
         if (!_frameLoopActive) return;
@@ -255,7 +312,7 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
         }
 
         int fpsCap = Math.Clamp(_session.Performance.CurrentSettings.TargetFpsCap, 30, 120);
-        long minFrameIntervalNanos = fpsCap <= 30 ? 31_000_000L : 14_000_000L;
+        long minFrameIntervalNanos = Math.Max(0L, (1_000_000_000L / fpsCap) - 2_000_000L);
         if ((frameTimeNanos - _lastRenderNanos) >= minFrameIntervalNanos)
         {
             double dtSeconds = (frameTimeNanos - _lastFrameNanos) / 1_000_000_000.0;
@@ -286,28 +343,70 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
             if ((nowMs - _lastTelemetryLogMillis) >= 5_000L)
             {
                 _lastTelemetryLogMillis = nowMs;
+                PollAndroidThermalStatus();
                 StandaloneTelemetrySample t = _session.CaptureTelemetrySample();
                 Log.Info(
                     LogTag,
                     string.Create(
                         CultureInfo.InvariantCulture,
-                        $"TELEMETRY tag={t.SourceClassification} pop={t.ColonistCount} tick={t.GameTick} fps={t.MeasuredFps:F1} frame_ms={t.LastFrameMs:F2} sim_tps={t.MeasuredSimTps:F1} eff_speed={t.EffectiveSpeedRatio:F2} sim_tick_ms={t.LastSimTickMs:F3} planner_ms={t.LastPlannerStepMs:F3} meals={_session.World.CookedMeals} raw={_session.World.RawFoodPortions} reserve_d={_session.World.ComputeUsableFoodReserveDays():F2} wood={_session.World.WoodStockpile} stone={_session.World.StoneStockpile} beds={_session.World.CountEnclosedBeds()} built={_session.World.TotalStructuresBuilt} deaths={_session.World.TotalColonistDeaths} jobs_done={_session.World.Jobs.TotalJobsCompleted} fires_out={_session.World.TotalFiresExtinguished} raiders_repelled={_session.World.TotalRaidersRepelled}"));
+                        $"TELEMETRY tag={t.SourceClassification} pop={t.ColonistCount} tick={t.GameTick} fps={t.MeasuredFps:F1} frame_ms={t.LastFrameMs:F2} sim_tps={t.MeasuredSimTps:F1} eff_speed={t.EffectiveSpeedRatio:F2} sim_tick_ms={t.LastSimTickMs:F3} planner_ms={t.LastPlannerStepMs:F3} thermal={_session.World.CurrentThermalStatus} meals={_session.World.CookedMeals} raw={_session.World.RawFoodPortions} reserve_d={_session.World.ComputeUsableFoodReserveDays():F2} wood={_session.World.WoodStockpile} stone={_session.World.StoneStockpile} beds={_session.World.CountEnclosedBeds()} built={_session.World.TotalStructuresBuilt} deaths={_session.World.TotalColonistDeaths} jobs_done={_session.World.Jobs.TotalJobsCompleted} fires_out={_session.World.TotalFiresExtinguished} raiders_repelled={_session.World.TotalRaidersRepelled}"));
             }
         }
 
         Choreographer.Instance?.PostFrameCallback(this);
     }
 
-    private void TryAutosaveQuietly()
+    private void PollAndroidThermalStatus()
     {
         try
         {
-            _session.SaveToFile(AutoSavePath);
+            if (OperatingSystem.IsAndroidVersionAtLeast(29) && GetSystemService(PowerService) is PowerManager pm)
+            {
+                _session.World.CurrentThermalStatus = (int)pm.CurrentThermalStatus;
+            }
+        }
+        catch
+        {
+            // Thermal status API is optional on emulators; fail silently to 0
+        }
+    }
+
+    private void TryAutosaveQuietly()
+    {
+        string? autoPath = TryGetAutoSavePath();
+        if (string.IsNullOrEmpty(autoPath)) return;
+        try
+        {
+            _session.SaveToFile(autoPath, isAutosave: true);
             _autosaveBadgeUntilMillis = SystemClock.UptimeMillis() + 4_500L;
         }
         catch (Exception ex)
         {
             Log.Warn(LogTag, $"Autosave failed: {ex.Message}");
+        }
+    }
+
+    private bool TryManualSaveWithFeedback(string filePath)
+    {
+        try
+        {
+            _session.SaveToFile(filePath, isAutosave: false);
+            ShowStatusToast(_session.Localization.T("CA.Demo.Status.Saved"));
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Log.Warn(LogTag, $"Manual save failed: {ex.Message}");
+            ShowStatusToast(_session.Localization.T("CA.Demo.Status.SaveFailed"));
+            return false;
+        }
+    }
+
+    private void ShowStatusToast(string text)
+    {
+        if (!string.IsNullOrWhiteSpace(text))
+        {
+            Toast.MakeText(this, text, ToastLength.Short)?.Show();
         }
     }
 
@@ -323,8 +422,8 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
         _canvasView = new ColonyCanvasView(this, _session)
         {
             LayoutParameters = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.MatchParent),
-            ContentDescription = "Village Map",
         };
+        _localizedRefreshCallbacks.Add(() => _canvasView.ContentDescription = _session.Localization.T("CA.Demo.A11y.VillageMap"));
         _canvasView.WorldTileTapped += (wx, wy) =>
         {
             if (_inMainMenu) return;
@@ -335,16 +434,17 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
                 if (!_session.GuideCompleted && _guideStepIndex == 0 && _session.ActiveInspection.Kind == InspectionTargetKind.Inhabitant)
                 {
                     _guideStepIndex = 1;
-                    RefreshGuideCard();
                 }
             }
 
-            RefreshInspectionCard();
+            RefreshInspectionCard(force: true);
+            RefreshGuideCard();
+            SyncCanvasViewportInsets();
         };
-        _canvasView.FollowReleased += () => RefreshInspectionCard();
+        _canvasView.FollowReleased += () => RefreshInspectionCard(force: true);
         _root.AddView(_canvasView);
 
-        // 2. Compact Top HUD
+        // 2. Compact Top HUD (with >= 48dp accessible tap zones and dynamic WindowInsets padding!)
         _topHud = new LinearLayout(this)
         {
             Orientation = Orientation.Vertical,
@@ -358,24 +458,29 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
             Orientation = Orientation.Horizontal,
             LayoutParameters = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent),
         };
+        topLine.SetGravity(GravityFlags.CenterVertical);
         _calendarAndGoalText = new TextView(this)
         {
             TextSize = 13.0f,
+            Gravity = GravityFlags.CenterVertical,
             LayoutParameters = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WrapContent, ViewGroup.LayoutParams.WrapContent),
         };
+        _calendarAndGoalText.SetMinHeight(Dp(40));
         _calendarAndGoalText.SetTextColor(TextAccentWarm);
         _calendarAndGoalText.SetTypeface(Typeface.DefaultBold, TypefaceStyle.Bold);
-        _calendarAndGoalText.SetPadding(0, 0, Dp(8), 0);
+        _calendarAndGoalText.SetPadding(0, Dp(2), Dp(8), Dp(2));
         _calendarAndGoalText.Click += (_, _) => OpenSheet(ActiveSheet.Goals);
         topLine.AddView(_calendarAndGoalText);
 
         _coreResourcesText = new TextView(this)
         {
             TextSize = 12.5f,
-            Gravity = GravityFlags.End,
+            Gravity = GravityFlags.End | GravityFlags.CenterVertical,
             LayoutParameters = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1.0f),
         };
+        _coreResourcesText.SetMinHeight(Dp(40));
         _coreResourcesText.SetTextColor(TextPrimary);
+        _coreResourcesText.SetPadding(Dp(4), Dp(2), 0, Dp(2));
         _coreResourcesText.Click += (_, _) => OpenSheet(ActiveSheet.Overview);
         topLine.AddView(_coreResourcesText);
         _topHud.AddView(topLine);
@@ -383,10 +488,12 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
         _causalBannerText = new TextView(this)
         {
             TextSize = 12.0f,
+            Gravity = GravityFlags.CenterVertical,
             LayoutParameters = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent),
         };
+        _causalBannerText.SetMinHeight(Dp(48));
         var bannerLp = (LinearLayout.LayoutParams)_causalBannerText.LayoutParameters;
-        bannerLp.TopMargin = Dp(5);
+        bannerLp.TopMargin = Dp(4);
         _causalBannerText.SetPadding(Dp(10), Dp(6), Dp(10), Dp(6));
         _causalBannerText.SetTextColor(TextPrimary);
         _causalBannerText.Background = MakeRoundedBackground(SurfaceControl, BorderSubtle, 10);
@@ -395,7 +502,6 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
             if (!_session.GuideCompleted && _guideStepIndex == 1)
             {
                 _guideStepIndex = 2;
-                RefreshGuideCard();
             }
 
             OpenSheet(ActiveSheet.Overview);
@@ -472,8 +578,46 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
         _mainMenuOverlay = BuildMainMenuOverlay();
         _root.AddView(_mainMenuOverlay);
 
+        // Apply real Android system-bar / display-cutout WindowInsets & keep sheet/canvas margins dynamically synced!
+        _root.SetOnApplyWindowInsetsListener(new SafeAreaInsetsListener((topInset, bottomInset) =>
+        {
+            _safeTopInsetPx = Math.Max(Dp(26), topInset);
+            _safeBottomInsetPx = Math.Max(Dp(12), bottomInset);
+            _topHud.SetPadding(Dp(12), _safeTopInsetPx + Dp(4), Dp(12), Dp(8));
+            _bottomBar.SetPadding(Dp(8), Dp(6), Dp(8), _safeBottomInsetPx + Dp(6));
+            _root.Post(() => { UpdateSheetMarginsFromMeasuredHud(); SyncCanvasViewportInsets(); });
+        }));
+
+        _topHud.LayoutChange += (_, _) => { UpdateSheetMarginsFromMeasuredHud(); SyncCanvasViewportInsets(); };
+        _bottomBar.LayoutChange += (_, _) => { UpdateSheetMarginsFromMeasuredHud(); SyncCanvasViewportInsets(); };
+        _inspectCardScroll.LayoutChange += (_, _) => SyncCanvasViewportInsets();
+
         UpdateResponsiveLayout();
         SetContentView(_root);
+    }
+
+    private sealed class SafeAreaInsetsListener(Action<int, int> onInsets) : Java.Lang.Object, View.IOnApplyWindowInsetsListener
+    {
+        public WindowInsets OnApplyWindowInsets(View? v, WindowInsets? insets)
+        {
+            if (insets is null) return new WindowInsets.Builder().Build();
+            int top = 0;
+            int bottom = 0;
+            if (OperatingSystem.IsAndroidVersionAtLeast(30))
+            {
+                Insets bars = insets.GetInsets(WindowInsets.Type.SystemBars() | WindowInsets.Type.DisplayCutout());
+                top = bars.Top;
+                bottom = bars.Bottom;
+            }
+            else
+            {
+                top = insets.SystemWindowInsetTop;
+                bottom = insets.SystemWindowInsetBottom;
+            }
+
+            onInsets(top, bottom);
+            return insets;
+        }
     }
 
     private ScrollView BuildMainMenuOverlay()
@@ -512,6 +656,11 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
             if (TryContinueLatestSave())
             {
                 EnterLiveGame();
+            }
+            else
+            {
+                ShowStatusToast(_session.Localization.T("CA.Demo.Status.ContinueFailed"));
+                RefreshMenuState();
             }
         });
         card.AddView(_btnMenuContinue);
@@ -553,8 +702,10 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
         {
             langLp.TopMargin = Dp(12);
         }
-        langRow.AddView(MakeLiteralButton("English", SurfaceControlMuted, () => { _session.SetLanguage("en"); RefreshAllLocalizedText(); RefreshMenuState(); }, 1f));
-        langRow.AddView(MakeLiteralButton("Русский", SurfaceControlMuted, () => { _session.SetLanguage("ru"); RefreshAllLocalizedText(); RefreshMenuState(); }, 1f));
+        _btnMenuLangEn = MakeLiteralButton("English", SurfaceControlMuted, () => { _session.SetLanguage("en"); RefreshAllLocalizedText(); RefreshMenuState(); }, 1f);
+        _btnMenuLangRu = MakeLiteralButton("Русский", SurfaceControlMuted, () => { _session.SetLanguage("ru"); RefreshAllLocalizedText(); RefreshMenuState(); }, 1f);
+        langRow.AddView(_btnMenuLangEn);
+        langRow.AddView(_btnMenuLangRu);
         card.AddView(langRow);
 
         container.AddView(card);
@@ -602,17 +753,11 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
 
     private void RefreshMenuState()
     {
-        SaveSlotSummary auto = StandaloneColonySession.InspectSaveSlot("autosave", AutoSavePath);
-        SaveSlotSummary latest = auto;
-        for (int i = 0; i < ManualSlotFiles.Length; i++)
-        {
-            SaveSlotSummary s = StandaloneColonySession.InspectSaveSlot($"slot_{i + 1}", GetManualSlotPath(i));
-            if (s.Exists && !s.IsCorrupted && (!latest.Exists || latest.IsCorrupted || s.SavedUtcUnixSeconds > latest.SavedUtcUnixSeconds))
-            {
-                latest = s;
-            }
-        }
+        bool isRu = _session.Localization.IsRussian;
+        StyleButton(_btnMenuLangEn, !isRu ? AccentMoss : SurfaceControlMuted, !isRu);
+        StyleButton(_btnMenuLangRu, isRu ? AccentMoss : SurfaceControlMuted, isRu);
 
+        SaveSlotSummary latest = FindNewestValidSaveSlot();
         bool canContinue = latest.Exists && !latest.IsCorrupted;
         _btnMenuContinue.Enabled = canContinue;
         _btnMenuContinue.Alpha = canContinue ? 1.0f : 0.45f;
@@ -627,27 +772,64 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
         }
     }
 
-    private bool TryContinueLatestSave()
+    private List<SaveSlotSummary> CollectCandidateContinueSlots()
     {
-        SaveSlotSummary best = StandaloneColonySession.InspectSaveSlot("autosave", AutoSavePath);
-        for (int i = 0; i < ManualSlotFiles.Length; i++)
+        var list = new List<SaveSlotSummary>(ManualSlotFiles.Length + 2);
+        string? autoPath = TryGetAutoSavePath();
+        if (!string.IsNullOrEmpty(autoPath))
         {
-            SaveSlotSummary s = StandaloneColonySession.InspectSaveSlot($"slot_{i + 1}", GetManualSlotPath(i));
-            if (s.Exists && !s.IsCorrupted && (!best.Exists || best.IsCorrupted || s.SavedUtcUnixSeconds > best.SavedUtcUnixSeconds))
+            list.Add(StandaloneColonySession.InspectSaveSlot("autosave", autoPath));
+            if (File.Exists(autoPath + ".bak"))
             {
-                best = s;
+                list.Add(StandaloneColonySession.InspectSaveSlot("autosave_bak", autoPath + ".bak"));
             }
         }
 
-        if (!best.Exists || best.IsCorrupted) return false;
-        bool ok = _session.TryLoadFromFile(best.FilePath);
-        if (ok)
+        for (int i = 0; i < ManualSlotFiles.Length; i++)
         {
-            RefreshAllLocalizedText();
-            _canvasView.CenterOnSettlement();
+            string? p = TryGetManualSlotPath(i);
+            if (!string.IsNullOrEmpty(p))
+            {
+                list.Add(StandaloneColonySession.InspectSaveSlot($"slot_{i + 1}", p));
+            }
         }
 
-        return ok;
+        list.Sort(static (a, b) => b.SavedUtcUnixSeconds.CompareTo(a.SavedUtcUnixSeconds));
+        return list;
+    }
+
+    private SaveSlotSummary FindNewestValidSaveSlot()
+    {
+        List<SaveSlotSummary> all = CollectCandidateContinueSlots();
+        for (int i = 0; i < all.Count; i++)
+        {
+            if (all[i].Exists && !all[i].IsCorrupted) return all[i];
+        }
+
+        return new SaveSlotSummary("none", string.Empty, false, false, 0, 0, 0, 0, 0f, 0L, string.Empty);
+    }
+
+    private bool TryContinueLatestSave()
+    {
+        List<SaveSlotSummary> candidates = CollectCandidateContinueSlots();
+        for (int i = 0; i < candidates.Count; i++)
+        {
+            SaveSlotSummary c = candidates[i];
+            if (!c.Exists || c.IsCorrupted) continue;
+            if (_session.TryLoadFromFileWithBackupFallback(c.FilePath, out bool fromBak))
+            {
+                RefreshAllLocalizedText();
+                _canvasView.CenterOnSettlement();
+                if (fromBak || c.SlotId == "autosave_bak")
+                {
+                    ShowStatusToast(_session.Localization.T("CA.Demo.Status.LoadedFromBackup"));
+                }
+
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private ScrollView BuildGoalsSheet()
@@ -656,6 +838,9 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
         var panel = CreateSheetInnerCard();
 
         panel.AddView(MakeSheetHeader("CA.Demo.Nav.Goals"));
+
+        // Active project / reason / progress summary right inside Goals (CA-S01 B2!)
+        _goalsActiveProjectText = AddCausalQuestionBlock(panel, "CA.Demo.Goal.ActiveProjectLabel");
 
         panel.AddView(MakeSectionLabel("CA.Demo.Section.Goal"));
         var goalRow = MakeHorizontalRow();
@@ -686,32 +871,33 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
         panel.AddView(goalDesc);
 
         panel.AddView(MakeSectionLabel("CA.Demo.Section.Mode"));
-        var modeRow = MakeHorizontalRow();
-        _btnModeObserver = MakeActionChip("CA.Mode.Observer", SurfaceControl, () => { _session.SetOperatingMode(AutonomyOperatingMode.Observer); RefreshHud(true); }, 1f);
-        _btnModeAssisted = MakeActionChip("CA.Mode.Assisted", SurfaceControl, () => { _session.SetOperatingMode(AutonomyOperatingMode.Assisted); RefreshHud(true); }, 1f);
-        _btnModeClassic = MakeActionChip("CA.Mode.Classic", SurfaceControl, () => { _session.SetOperatingMode(AutonomyOperatingMode.Classic); RefreshHud(true); }, 1f);
-        modeRow.AddView(_btnModeObserver);
-        modeRow.AddView(_btnModeAssisted);
-        modeRow.AddView(_btnModeClassic);
-        panel.AddView(modeRow);
+        AddChipGrid(
+            panel,
+            columns: 2,
+            _btnModeObserver = MakeActionChip("CA.Mode.Observer", SurfaceControl, () => { _session.SetOperatingMode(AutonomyOperatingMode.Observer); RefreshHud(true); }, 1f),
+            _btnModeAssisted = MakeActionChip("CA.Mode.Assisted", SurfaceControl, () => { _session.SetOperatingMode(AutonomyOperatingMode.Assisted); RefreshHud(true); }, 1f),
+            _btnModeClassic = MakeActionChip("CA.Mode.Classic", SurfaceControl, () => { _session.SetOperatingMode(AutonomyOperatingMode.Classic); RefreshHud(true); }, 1f),
+            _btnModeExperimenter = MakeActionChip("CA.Demo.Mode.ExperimenterBtn", SurfaceControl, ConfirmEnableExperimenterMode, 1f));
 
         panel.AddView(MakeSectionLabel("CA.Demo.Section.Directive"));
-        AddScrollableChips(
+        AddChipGrid(
             panel,
-            _btnDirAuto = MakeActionChip("CA.Demo.Directive.Auto", SurfaceControl, () => { _session.SetWorkDirective(WorkDirectiveOverride.Auto); RefreshHud(true); }),
-            _btnDirGather = MakeActionChip("CA.Demo.Directive.GatherMaterials", SurfaceControl, () => { _session.SetWorkDirective(WorkDirectiveOverride.GatherMaterials); AdvanceGuideStepIfOn(2); RefreshHud(true); }),
-            _btnDirFarm = MakeActionChip("CA.Demo.Directive.FarmAndCook", SurfaceControl, () => { _session.SetWorkDirective(WorkDirectiveOverride.FarmAndCook); AdvanceGuideStepIfOn(2); RefreshHud(true); }),
-            _btnDirBuild = MakeActionChip("CA.Demo.Directive.BuildStructures", SurfaceControl, () => { _session.SetWorkDirective(WorkDirectiveOverride.BuildStructures); AdvanceGuideStepIfOn(2); RefreshHud(true); }),
-            _btnDirDefend = MakeActionChip("CA.Demo.Directive.DefendPerimeter", SurfaceControl, () => { _session.SetWorkDirective(WorkDirectiveOverride.DefendPerimeter); AdvanceGuideStepIfOn(2); RefreshHud(true); }));
+            columns: 3,
+            _btnDirAuto = MakeActionChip("CA.Demo.Directive.Auto", SurfaceControl, () => { _session.SetWorkDirective(WorkDirectiveOverride.Auto); RefreshHud(true); }, 1f),
+            _btnDirGather = MakeActionChip("CA.Demo.Directive.GatherMaterials", SurfaceControl, () => { _session.SetWorkDirective(WorkDirectiveOverride.GatherMaterials); AdvanceGuideStepIfOn(2); RefreshHud(true); }, 1f),
+            _btnDirFarm = MakeActionChip("CA.Demo.Directive.FarmAndCook", SurfaceControl, () => { _session.SetWorkDirective(WorkDirectiveOverride.FarmAndCook); AdvanceGuideStepIfOn(2); RefreshHud(true); }, 1f),
+            _btnDirBuild = MakeActionChip("CA.Demo.Directive.BuildStructures", SurfaceControl, () => { _session.SetWorkDirective(WorkDirectiveOverride.BuildStructures); AdvanceGuideStepIfOn(2); RefreshHud(true); }, 1f),
+            _btnDirDefend = MakeActionChip("CA.Demo.Directive.DefendPerimeter", SurfaceControl, () => { _session.SetWorkDirective(WorkDirectiveOverride.DefendPerimeter); AdvanceGuideStepIfOn(2); RefreshHud(true); }, 1f));
 
         panel.AddView(MakeSectionLabel("CA.Demo.Section.Interventions"));
-        AddScrollableChips(
+        AddChipGrid(
             panel,
-            MakeActionChip("CA.Demo.Btn.QueueCabin", SurfaceControl, () => { _session.PlaceManualBlueprint(StructureKind.ShelterCabin); RefreshHud(true); }),
-            MakeActionChip("CA.Demo.Btn.QueueTower", SurfaceControl, () => { _session.PlaceManualBlueprint(StructureKind.Watchtower); RefreshHud(true); }),
-            MakeActionChip("CA.Demo.Btn.QueueCrop", SurfaceControl, () => { _session.PlaceManualBlueprint(StructureKind.CropPlot); RefreshHud(true); }),
-            MakeActionChip("CA.Demo.Btn.Fire", Color.Rgb(142, 68, 42), () => { _session.TriggerFireHazard(); CloseAllSheets(); _canvasView.FocusOnWorldTile(_session.World.Fires[0].TileX + 0.5f, _session.World.Fires[0].TileY + 0.5f); RefreshHud(true); }),
-            MakeActionChip("CA.Demo.Btn.Raid", Color.Rgb(138, 52, 52), () => { _session.TriggerPerimeterRaid(); CloseAllSheets(); if (_session.World.Raiders.Count > 0) _canvasView.FocusOnWorldTile(_session.World.Raiders[0].X, _session.World.Raiders[0].Y); RefreshHud(true); }));
+            columns: 3,
+            MakeActionChip("CA.Demo.Btn.QueueCabin", SurfaceControl, () => { _session.PlaceManualBlueprint(StructureKind.ShelterCabin); ShowStatusToast(_session.Localization.T(_session.LastStatusLocalizationKey)); RefreshHud(true); }, 1f),
+            MakeActionChip("CA.Demo.Btn.QueueTower", SurfaceControl, () => { _session.PlaceManualBlueprint(StructureKind.Watchtower); ShowStatusToast(_session.Localization.T(_session.LastStatusLocalizationKey)); RefreshHud(true); }, 1f),
+            MakeActionChip("CA.Demo.Btn.QueueCrop", SurfaceControl, () => { _session.PlaceManualBlueprint(StructureKind.CropPlot); ShowStatusToast(_session.Localization.T(_session.LastStatusLocalizationKey)); RefreshHud(true); }, 1f),
+            MakeActionChip("CA.Demo.Btn.Fire", Color.Rgb(142, 68, 42), () => { _session.TriggerFireHazard(); CloseAllSheets(); if (_session.World.Fires.Count > 0) _canvasView.FocusOnWorldTile(_session.World.Fires[0].TileX + 0.5f, _session.World.Fires[0].TileY + 0.5f); RefreshHud(true); }, 1f),
+            MakeActionChip("CA.Demo.Btn.Raid", Color.Rgb(138, 52, 52), () => { _session.TriggerPerimeterRaid(); CloseAllSheets(); if (_session.World.Raiders.Count > 0) _canvasView.FocusOnWorldTile(_session.World.Raiders[0].X, _session.World.Raiders[0].Y); RefreshHud(true); }, 1f));
 
         _btnEmergencyStop = MakeActionChip("CA.Demo.Btn.Stop", AccentCrisis, () =>
         {
@@ -726,6 +912,22 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
 
         scroll.AddView(panel);
         return scroll;
+    }
+
+    private void ConfirmEnableExperimenterMode()
+    {
+        if (_session.Planner.Policy.Mode == AutonomyOperatingMode.Experimenter) return;
+        StandaloneLocalizationProvider loc = _session.Localization;
+        var builder = new AlertDialog.Builder(this, Android.Resource.Style.ThemeDeviceDefaultDialogAlert);
+        builder.SetTitle(loc.T("CA.Demo.Experimenter.Title"));
+        builder.SetMessage(loc.T("CA.Demo.Experimenter.Body"));
+        builder.SetPositiveButton(loc.T("CA.Demo.Experimenter.Confirm"), (_, _) =>
+        {
+            _session.SetOperatingMode(AutonomyOperatingMode.Experimenter, explicitExperimenterOptIn: true);
+            RefreshHud(true);
+        });
+        builder.SetNegativeButton(loc.T("CA.Demo.Menu.Cancel"), (_, _) => { });
+        builder.Show();
     }
 
     private ScrollView BuildPeopleSheet()
@@ -845,8 +1047,10 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
 
         panel.AddView(MakeSectionLabel("CA.Demo.Settings.Language"));
         var langRow = MakeHorizontalRow();
-        langRow.AddView(MakeLiteralButton("English", SurfaceControl, () => { _session.SetLanguage("en"); RefreshAllLocalizedText(); RefreshHud(true); _canvasView.Invalidate(); }, 1f));
-        langRow.AddView(MakeLiteralButton("Русский", SurfaceControl, () => { _session.SetLanguage("ru"); RefreshAllLocalizedText(); RefreshHud(true); _canvasView.Invalidate(); }, 1f));
+        _btnSettingsLangEn = MakeLiteralButton("English", SurfaceControl, () => { _session.SetLanguage("en"); RefreshAllLocalizedText(); RefreshHud(true); _canvasView.Invalidate(); }, 1f);
+        _btnSettingsLangRu = MakeLiteralButton("Русский", SurfaceControl, () => { _session.SetLanguage("ru"); RefreshAllLocalizedText(); RefreshHud(true); _canvasView.Invalidate(); }, 1f);
+        langRow.AddView(_btnSettingsLangEn);
+        langRow.AddView(_btnSettingsLangRu);
         panel.AddView(langRow);
 
         panel.AddView(MakeSectionLabel("CA.Demo.Settings.SaveLoad"));
@@ -900,19 +1104,21 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
         _devDiagnosticsBox.AddView(devToggles);
 
         _devDiagnosticsBox.AddView(MakeSectionLabel("CA.Demo.Section.Perf"));
-        AddScrollableChips(
+        AddChipGrid(
             _devDiagnosticsBox,
-            MakeActionChip("CA.PerfProfile.Economy", SurfaceControl, () => { _session.SelectPerformanceProfile(AndroidPerformanceProfile.Economy); RefreshHud(true); }),
-            MakeActionChip("CA.PerfProfile.Balanced", SurfaceControl, () => { _session.SelectPerformanceProfile(AndroidPerformanceProfile.Balanced); RefreshHud(true); }),
-            MakeActionChip("CA.PerfProfile.SimulationPriority", SurfaceControl, () => { _session.SelectPerformanceProfile(AndroidPerformanceProfile.SimulationPriority); RefreshHud(true); }),
-            MakeActionChip("CA.PerfProfile.Adaptive", SurfaceControl, () => { _session.SelectPerformanceProfile(AndroidPerformanceProfile.Adaptive); RefreshHud(true); }));
+            columns: 2,
+            _btnPerfEconomy = MakeActionChip("CA.PerfProfile.Economy", SurfaceControl, () => { _session.SelectPerformanceProfile(AndroidPerformanceProfile.Economy); RefreshHud(true); }, 1f),
+            _btnPerfBalanced = MakeActionChip("CA.PerfProfile.Balanced", SurfaceControl, () => { _session.SelectPerformanceProfile(AndroidPerformanceProfile.Balanced); RefreshHud(true); }, 1f),
+            _btnPerfSimPriority = MakeActionChip("CA.PerfProfile.SimulationPriority", SurfaceControl, () => { _session.SelectPerformanceProfile(AndroidPerformanceProfile.SimulationPriority); RefreshHud(true); }, 1f),
+            _btnPerfAdaptive = MakeActionChip("CA.PerfProfile.Adaptive", SurfaceControl, () => { _session.SelectPerformanceProfile(AndroidPerformanceProfile.Adaptive); RefreshHud(true); }, 1f));
 
-        AddScrollableChips(
+        AddChipGrid(
             _devDiagnosticsBox,
-            MakeActionChip("CA.Demo.Preset.Starter6", SurfaceControl, () => ResetPreset(SettlementPreset.Starter6)),
-            MakeActionChip("CA.Demo.Preset.Town15", SurfaceControl, () => ResetPreset(SettlementPreset.Town15)),
-            MakeActionChip("CA.Demo.Preset.Large30", SurfaceControl, () => ResetPreset(SettlementPreset.Large30)),
-            MakeActionChip("CA.Demo.Preset.Stress50", SurfaceControl, () => ResetPreset(SettlementPreset.Stress50)));
+            columns: 2,
+            _btnPreset6 = MakeActionChip("CA.Demo.Preset.Starter6", SurfaceControl, () => ResetPreset(SettlementPreset.Starter6), 1f),
+            _btnPreset15 = MakeActionChip("CA.Demo.Preset.Town15", SurfaceControl, () => ResetPreset(SettlementPreset.Town15), 1f),
+            _btnPreset30 = MakeActionChip("CA.Demo.Preset.Large30", SurfaceControl, () => ResetPreset(SettlementPreset.Large30), 1f),
+            _btnPreset50 = MakeActionChip("CA.Demo.Preset.Stress50", SurfaceControl, () => ResetPreset(SettlementPreset.Stress50), 1f));
 
         _devTelemetryDetailText = new TextView(this) { TextSize = 11.0f };
         _devTelemetryDetailText.SetTextColor(Color.Rgb(168, 214, 224));
@@ -931,10 +1137,15 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
 
     private ScrollView BuildInspectionCard()
     {
-        var scroll = new ScrollView(this) { Visibility = ViewStates.Gone };
+        var scroll = new ScrollView(this)
+        {
+            Visibility = ViewStates.Gone,
+            ScrollbarFadingEnabled = false,
+            Background = MakeRoundedBackground(SurfaceCard, AccentGold, 14),
+            ClipToOutline = true,
+        };
         var card = new LinearLayout(this) { Orientation = Orientation.Vertical };
         card.SetPadding(Dp(14), Dp(12), Dp(14), Dp(12));
-        card.Background = MakeRoundedBackground(SurfaceCard, AccentGold, 14);
 
         var header = new LinearLayout(this) { Orientation = Orientation.Horizontal };
         header.SetGravity(GravityFlags.CenterVertical);
@@ -952,6 +1163,8 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
             _session.ClearInspection();
             _canvasView.StopFollowing(notify: false);
             _inspectCardScroll.Visibility = ViewStates.Gone;
+            RefreshGuideCard();
+            SyncCanvasViewportInsets();
             _canvasView.Invalidate();
         }));
         card.AddView(header);
@@ -984,8 +1197,12 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
         {
             if (_session.ActiveInspection.Kind == InspectionTargetKind.Structure)
             {
-                _session.CancelBlueprint(_session.ActiveInspection.EntityId);
-                RefreshInspectionCard();
+                if (_session.CancelBlueprint(_session.ActiveInspection.EntityId))
+                {
+                    ShowStatusToast(_session.Localization.T(_session.LastStatusLocalizationKey));
+                }
+
+                RefreshInspectionCard(force: true);
                 RefreshHud(true);
             }
         }, 1f);
@@ -1080,14 +1297,15 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
         if (landscape)
         {
             _navRow.Visibility = ViewStates.Gone;
-            AddToRow(_speedRow, _btnMenu, 0.9f);
-            AddToRow(_speedRow, _btnPause, 0.65f);
-            AddToRow(_speedRow, _btn1x, 0.65f);
-            AddToRow(_speedRow, _btn2x, 0.65f);
-            AddToRow(_speedRow, _btn4x, 0.65f);
+            AddToRow(_speedRow, _btnMenu, 0.95f);
+            AddToRow(_speedRow, _btnPause, 0.72f);
+            AddToRow(_speedRow, _btn1x, 0.72f);
+            AddToRow(_speedRow, _btn2x, 0.72f);
+            AddToRow(_speedRow, _btn4x, 0.72f);
+            AddToRow(_speedRow, _btnCenter, 0.95f);
             AddToRow(_speedRow, _btnTabGoals, 1.0f);
             AddToRow(_speedRow, _btnTabPeople, 1.0f);
-            AddToRow(_speedRow, _btnTabChronicle, 1.2f);
+            AddToRow(_speedRow, _btnTabChronicle, 1.15f);
             AddToRow(_speedRow, _btnTabOverview, 1.05f);
             AddToRow(_speedRow, _btnTabSettings, 1.0f);
         }
@@ -1095,10 +1313,10 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
         {
             _navRow.Visibility = ViewStates.Visible;
             AddToRow(_speedRow, _btnMenu, 1.15f);
-            AddToRow(_speedRow, _btnPause, 0.78f);
-            AddToRow(_speedRow, _btn1x, 0.78f);
-            AddToRow(_speedRow, _btn2x, 0.78f);
-            AddToRow(_speedRow, _btn4x, 0.78f);
+            AddToRow(_speedRow, _btnPause, 0.85f);
+            AddToRow(_speedRow, _btn1x, 0.85f);
+            AddToRow(_speedRow, _btn2x, 0.85f);
+            AddToRow(_speedRow, _btn4x, 0.85f);
             AddToRow(_speedRow, _btnCenter, 1.15f);
 
             AddToRow(_navRow, _btnTabGoals, 1.0f);
@@ -1108,17 +1326,70 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
             AddToRow(_navRow, _btnTabSettings, 1.0f);
         }
 
-        int sheetWidth = landscape ? Dp(400) : ViewGroup.LayoutParams.MatchParent;
+        UpdateSheetMarginsFromMeasuredHud();
+        _root.Post(() => { UpdateSheetMarginsFromMeasuredHud(); SyncCanvasViewportInsets(); });
+    }
+
+    private void UpdateSheetMarginsFromMeasuredHud()
+    {
+        int w = Resources?.DisplayMetrics?.WidthPixels ?? 1080;
+        int h = Resources?.DisplayMetrics?.HeightPixels ?? 2400;
+        bool landscape = w > h;
+
+        int sheetWidth = landscape ? Dp(410) : ViewGroup.LayoutParams.MatchParent;
         GravityFlags gravity = landscape ? (GravityFlags.End | GravityFlags.Bottom) : GravityFlags.Bottom;
-        int topMargin = landscape ? Dp(106) : Dp(128);
-        int bottomMargin = landscape ? Dp(80) : Dp(128);
+        int measuredTop = _topHud.Height > 0 ? (_topHud.Height + Dp(6)) : (landscape ? Dp(110) : Dp(138));
+        int measuredBottom = _bottomBar.Height > 0 ? (_bottomBar.Height + Dp(6)) : (landscape ? Dp(82) : Dp(132));
+
+        if (_lastAppliedSheetTop == measuredTop &&
+            _lastAppliedSheetBottom == measuredBottom &&
+            _lastAppliedSheetWidth == sheetWidth &&
+            _lastAppliedSheetLandscape == landscape)
+        {
+            return;
+        }
+
+        _lastAppliedSheetTop = measuredTop;
+        _lastAppliedSheetBottom = measuredBottom;
+        _lastAppliedSheetWidth = sheetWidth;
+        _lastAppliedSheetLandscape = landscape;
 
         foreach (View v in new View[] { _goalsSheet, _peopleSheet, _chronicleSheet, _overviewSheet, _settingsSheet, _savesSheet, _inspectCardScroll, _guideCard })
         {
             var lp = new FrameLayout.LayoutParams(sheetWidth, ViewGroup.LayoutParams.WrapContent, gravity);
-            lp.SetMargins(Dp(10), topMargin, Dp(10), bottomMargin);
+            lp.SetMargins(Dp(10), measuredTop, Dp(10), measuredBottom);
             v.LayoutParameters = lp;
         }
+    }
+
+    private void SyncCanvasViewportInsets()
+    {
+        if (_canvasView is null || _topHud is null || _bottomBar is null) return;
+        int w = Resources?.DisplayMetrics?.WidthPixels ?? 1080;
+        int h = Resources?.DisplayMetrics?.HeightPixels ?? 2400;
+        bool landscape = w > h;
+
+        int topPx = _inMainMenu ? 0 : Math.Max(0, _topHud.Height);
+        int bottomPx = _inMainMenu ? 0 : Math.Max(0, _bottomBar.Height);
+        int rightPx = 0;
+
+        if (!_inMainMenu)
+        {
+            if (landscape)
+            {
+                if (_activeSheet != ActiveSheet.None || _inspectCardScroll.Visibility == ViewStates.Visible)
+                {
+                    rightPx = Dp(424);
+                }
+            }
+            else if (_inspectCardScroll.Visibility == ViewStates.Visible)
+            {
+                int cardH = _inspectCardScroll.Height > 0 ? _inspectCardScroll.Height : Dp(340);
+                bottomPx += cardH + Dp(14);
+            }
+        }
+
+        _canvasView.SetActiveViewportInsets(topPx, bottomPx, rightPx);
     }
 
     private void AddToRow(LinearLayout row, Button btn, float weight)
@@ -1156,6 +1427,8 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
         if (sheet == ActiveSheet.People) RefreshPeopleSheet(force: true);
         if (sheet == ActiveSheet.Chronicle) RefreshChronicleSheet(force: true);
 
+        RefreshGuideCard();
+        SyncCanvasViewportInsets();
         RefreshHud(force: true);
     }
 
@@ -1169,6 +1442,8 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
         _settingsSheet.Visibility = ViewStates.Gone;
         _savesSheet.Visibility = ViewStates.Gone;
         _session.Observer.SetObserverPanelOpen(false);
+        RefreshGuideCard();
+        SyncCanvasViewportInsets();
         RefreshHud(force: true);
     }
 
@@ -1202,7 +1477,8 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
 
     private void RefreshGuideCard()
     {
-        if (_inMainMenu || _session.GuideCompleted)
+        // Hide onboarding guide whenever a sheet or inspect card is open so it NEVER occludes controls!
+        if (_inMainMenu || _session.GuideCompleted || _activeSheet != ActiveSheet.None || _inspectCardScroll.Visibility == ViewStates.Visible)
         {
             _guideCard.Visibility = ViewStates.Gone;
             return;
@@ -1274,18 +1550,30 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
             CultureInfo.InvariantCulture,
             $"{loc.T("CA.Demo.Hud.Pop")} {pop} · {loc.T("CA.Demo.Hud.ReserveDays")} {resDays:F1}{loc.T("CA.Demo.Hud.DaysShort")} · {loc.T("CA.Demo.Hud.Beds")} {beds}/{pop}");
 
-        // Non-color severity prefix differentiates alerts beyond color alone
-        string severityPrefix = causal.IsCrisis ? "[!] " : (causal.IsBlocked || causal.HasManualOverride ? "[~] " : "• ");
+        // Localized non-color severity tag (replaces cryptic [~]) + cached banner background (zero 240ms JNI drawable churn!)
+        string severityPrefix = causal.IsCrisis ? "[!] "
+            : (_session.Planner.ManualOverride.IsEmergencyStopped ? $"{loc.T("CA.Demo.BannerTag.Stop")} "
+            : (_session.Speed == SimulationSpeed.Paused ? $"{loc.T("CA.Demo.BannerTag.Paused")} "
+            : (causal.HasManualOverride ? $"{loc.T("CA.Demo.BannerTag.Manual")} "
+            : (causal.IsBlocked ? $"{loc.T("CA.Demo.BannerTag.Warn")} " : "• "))));
         string tryText = loc.T(causal.TryingToDoKey);
         string whyText = FormatTemplate(loc.T(causal.WhyNowKey), causal.WhyParamA, causal.WhyParamB);
         string stateText = FormatTemplate(loc.T(causal.StatusOrBlockerKey), causal.ProgressPercent, 0);
         _causalBannerText.Text = $"{severityPrefix}{tryText} — {whyText} · {stateText}";
+        _calendarAndGoalText.ContentDescription = $"{_calendarAndGoalText.Text}. {loc.T("CA.Demo.Nav.Goals")}";
+        _coreResourcesText.ContentDescription = $"{_coreResourcesText.Text}. {loc.T("CA.Demo.Nav.Overview")}";
+        _causalBannerText.ContentDescription = $"{_causalBannerText.Text}. {loc.T("CA.Demo.Nav.Overview")}";
 
         Color bannerBg = causal.IsCrisis ? Color.Argb(228, 122, 42, 38)
             : (causal.IsBlocked ? Color.Argb(228, 114, 78, 34) : SurfaceControl);
         Color bannerStroke = causal.IsCrisis ? AccentCrisis
             : (causal.IsBlocked || causal.HasManualOverride ? AccentGold : BorderSubtle);
-        _causalBannerText.Background = MakeRoundedBackground(bannerBg, bannerStroke, 10);
+        if (_lastBannerBgArgb != bannerBg.ToArgb() || _lastBannerStrokeArgb != bannerStroke.ToArgb())
+        {
+            _lastBannerBgArgb = bannerBg.ToArgb();
+            _lastBannerStrokeArgb = bannerStroke.ToArgb();
+            _causalBannerText.Background = MakeRoundedBackground(bannerBg, bannerStroke, 10);
+        }
 
         if (_showDevTelemetryStrip)
         {
@@ -1308,7 +1596,7 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
         StyleButton(_btnTabOverview, _activeSheet == ActiveSheet.Overview ? AccentMoss : SurfaceControl, _activeSheet == ActiveSheet.Overview);
         StyleButton(_btnTabSettings, _activeSheet == ActiveSheet.Settings ? AccentMoss : SurfaceControl, _activeSheet == ActiveSheet.Settings);
 
-        if (_activeSheet == ActiveSheet.Goals || force) RefreshGoalsSheetState();
+        if (_activeSheet == ActiveSheet.Goals || force) RefreshGoalsSheetState(in causal);
         if (_activeSheet == ActiveSheet.People) RefreshPeopleSheet(force);
         else if (_activeSheet == ActiveSheet.Chronicle) RefreshChronicleSheet(force: false);
         else if (_activeSheet == ActiveSheet.Overview) RefreshOverviewSheet(in causal);
@@ -1316,8 +1604,14 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
         else if (_inspectCardScroll.Visibility == ViewStates.Visible || force) RefreshInspectionCard(force);
     }
 
-    private void RefreshGoalsSheetState()
+    private void RefreshGoalsSheetState(in ColonyCausalSummary causal)
     {
+        StandaloneLocalizationProvider loc = _session.Localization;
+        string tryText = loc.T(causal.TryingToDoKey);
+        string whyText = FormatTemplate(loc.T(causal.WhyNowKey), causal.WhyParamA, causal.WhyParamB);
+        string stateText = FormatTemplate(loc.T(causal.StatusOrBlockerKey), causal.ProgressPercent, 0);
+        _goalsActiveProjectText.Text = $"{tryText} — {whyText}\n{stateText}";
+
         bool isMil = _session.Planner.Policy.PrimaryProfile == ProfileId.MilitaryPower;
         StyleButton(_btnGoalSurvival, !isMil ? AccentMoss : SurfaceControl, !isMil);
         StyleButton(_btnGoalMilitary, isMil ? AccentGold : SurfaceControl, isMil);
@@ -1326,6 +1620,7 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
         StyleButton(_btnModeObserver, m == AutonomyOperatingMode.Observer ? AccentMoss : SurfaceControl, m == AutonomyOperatingMode.Observer);
         StyleButton(_btnModeAssisted, m == AutonomyOperatingMode.Assisted ? AccentGold : SurfaceControl, m == AutonomyOperatingMode.Assisted);
         StyleButton(_btnModeClassic, m == AutonomyOperatingMode.Classic ? BorderSubtle : SurfaceControl, m == AutonomyOperatingMode.Classic);
+        StyleButton(_btnModeExperimenter, m == AutonomyOperatingMode.Experimenter ? AccentGold : SurfaceControl, m == AutonomyOperatingMode.Experimenter);
 
         WorkDirectiveOverride d = _session.World.ManualWorkDirective;
         StyleButton(_btnDirAuto, d == WorkDirectiveOverride.Auto ? AccentMoss : SurfaceControl, d == WorkDirectiveOverride.Auto);
@@ -1365,13 +1660,15 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
             rlp.BottomMargin = Dp(7);
             row.LayoutParameters = rlp;
 
-            string traits = $"{loc.T($"CA.Trait.{p.TraitPrimary}")}, {loc.T($"CA.Trait.{p.TraitSecondary}")}";
+            string alertBadge = p.IsBleedingCritically ? $" [!] {loc.T("CA.Demo.Inspect.Bleeding")}"
+                : (p.TicksWithoutFood >= SimulationCatalog.StarvationDamageGraceTicks ? $" [!] {loc.T("CA.Demo.Inspect.Starving")}" : string.Empty);
+            string traits = $"{loc.TGender($"CA.Trait.{p.TraitPrimary}", p.IsFemale)}, {loc.TGender($"CA.Trait.{p.TraitSecondary}", p.IsFemale)}";
             var head = new TextView(this)
             {
-                Text = $"{p.GetLocalizedName(loc.CurrentLanguageCode)} · {loc.T(p.RoleTitleKey)} ({traits})",
+                Text = $"{p.GetLocalizedName(loc.CurrentLanguageCode)} · {loc.T(p.RoleTitleKey)} ({traits}){alertBadge}",
                 TextSize = 13.5f,
             };
-            head.SetTextColor(TextAccentWarm);
+            head.SetTextColor(p.IsBleedingCritically ? AccentCrisis : TextAccentWarm);
             head.SetTypeface(Typeface.DefaultBold, TypefaceStyle.Bold);
             row.AddView(head);
 
@@ -1394,7 +1691,7 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
             row.AddView(stats);
 
             int capturedId = p.PawnId;
-            row.ContentDescription = $"{head.Text}. {task.Text}";
+            row.ContentDescription = $"{head.Text}. {task.Text}. {stats.Text}";
             row.Click += (_, _) =>
             {
                 Inhabitant2D? live = _session.World.FindInhabitantById(capturedId);
@@ -1403,7 +1700,9 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
                 _session.InspectEntity(InspectionTargetKind.Inhabitant, live.PawnId, live.X, live.Y);
                 _canvasView.FollowPawn(live.PawnId, zoomIn: true);
                 AdvanceGuideStepIfOn(0);
-                RefreshInspectionCard();
+                RefreshInspectionCard(force: true);
+                RefreshGuideCard();
+                SyncCanvasViewportInsets();
             };
 
             _peopleListContainer.AddView(row);
@@ -1423,7 +1722,7 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
                 if (p.IsLiving) continue;
                 var deadTv = new TextView(this)
                 {
-                    Text = $"† {p.GetLocalizedName(loc.CurrentLanguageCode)} ({loc.T(p.RoleTitleKey)}) — {loc.T(p.SelectionReasonKey)} ({ColonyChronicle.FormatTimestamp(p.DeathTick, loc)})",
+                    Text = $"† {p.GetLocalizedName(loc.CurrentLanguageCode)} ({loc.T(p.RoleTitleKey)}) — {loc.TGender(p.SelectionReasonKey, p.IsFemale)} ({ColonyChronicle.FormatTimestamp(p.DeathTick, loc)})",
                     TextSize = 12.0f,
                 };
                 deadTv.SetTextColor(TextSecondary);
@@ -1466,8 +1765,9 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
             return;
         }
 
+        int maxShown = _showDurableMilestonesTab ? ColonyChronicle.MaxDurableMilestones : ColonyChronicle.MaxEntries;
         int shown = 0;
-        for (int i = entries.Count - 1; i >= 0 && shown < 32; i--, shown++)
+        for (int i = entries.Count - 1; i >= 0 && shown < maxShown; i--, shown++)
         {
             ChronicleEntry entry = entries[i];
             Color accent = entry.Priority switch
@@ -1476,6 +1776,13 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
                 ChroniclePriority.Milestone => AccentGold,
                 ChroniclePriority.Action => AccentMoss,
                 _ => BorderSubtle,
+            };
+            string badge = entry.Priority switch
+            {
+                ChroniclePriority.Critical => "[!] ",
+                ChroniclePriority.Milestone => "★ ",
+                ChroniclePriority.Action => "• ",
+                _ => string.Empty,
             };
 
             var row = new LinearLayout(this) { Orientation = Orientation.Vertical };
@@ -1486,15 +1793,18 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
             rlp.BottomMargin = Dp(6);
             row.LayoutParameters = rlp;
 
-            var timeTv = new TextView(this) { Text = ColonyChronicle.FormatTimestamp(entry.GameTick, _session.Localization), TextSize = 11.0f };
+            string ts = ColonyChronicle.FormatTimestamp(entry.GameTick, _session.Localization);
+            string body = ColonyChronicle.FormatEntryText(entry, _session.Localization);
+            var timeTv = new TextView(this) { Text = $"{badge}{ts}", TextSize = 11.0f };
             timeTv.SetTextColor(accent == BorderSubtle ? TextSecondary : accent);
             timeTv.SetTypeface(Typeface.DefaultBold, TypefaceStyle.Bold);
             row.AddView(timeTv);
 
-            var bodyTv = new TextView(this) { Text = ColonyChronicle.FormatEntryText(entry, _session.Localization), TextSize = 12.5f };
+            var bodyTv = new TextView(this) { Text = body, TextSize = 12.5f };
             bodyTv.SetTextColor(TextPrimary);
             row.AddView(bodyTv);
 
+            row.ContentDescription = $"{badge}{ts}. {body}";
             row.Click += (_, _) =>
             {
                 ChronicleFocusResolution focus = ColonyChronicle.ResolveFocusTarget(entry, _session.World);
@@ -1503,11 +1813,13 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
                 if (focus.EntityExists && focus.TargetKind != InspectionTargetKind.None)
                 {
                     _session.InspectEntity(focus.TargetKind, focus.TargetEntityId, focus.FocusX, focus.FocusY);
-                    RefreshInspectionCard();
+                    RefreshInspectionCard(force: true);
+                    RefreshGuideCard();
+                    SyncCanvasViewportInsets();
                 }
                 else if (focus.FallbackToLastKnownLocation)
                 {
-                    Toast.MakeText(this, _session.Localization.T("CA.Demo.Status.EntityGoneFallback"), ToastLength.Short)?.Show();
+                    ShowStatusToast(_session.Localization.T("CA.Demo.Status.EntityGoneFallback"));
                 }
             };
 
@@ -1520,14 +1832,25 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
         _savesListContainer.RemoveAllViews();
         StandaloneLocalizationProvider loc = _session.Localization;
 
-        // Autosave read-only load card
-        AddSaveSlotCard(loc.T("CA.Demo.Menu.AutosaveLabel"), StandaloneColonySession.InspectSaveSlot("autosave", AutoSavePath), allowSaveInto: false);
+        string? autoPath = TryGetAutoSavePath();
+        if (string.IsNullOrEmpty(autoPath))
+        {
+            var errTv = new TextView(this) { Text = loc.T("CA.Demo.Status.StorageUnavailable"), TextSize = 13.0f };
+            errTv.SetTextColor(AccentCrisis);
+            _savesListContainer.AddView(errTv);
+            return;
+        }
 
-        // 3 Manual Save Slots with explicit overwrite confirmation
+        // Autosave read-only load card
+        AddSaveSlotCard(loc.T("CA.Demo.Menu.AutosaveLabel"), StandaloneColonySession.InspectSaveSlot("autosave", autoPath), allowSaveInto: false);
+
+        // 3 Manual Save Slots with explicit dark overwrite confirmation
         for (int i = 0; i < ManualSlotFiles.Length; i++)
         {
+            string? slotPath = TryGetManualSlotPath(i);
+            if (string.IsNullOrEmpty(slotPath)) continue;
             string label = loc.T("CA.Demo.Menu.SlotLabel").Replace("{0}", (i + 1).ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal);
-            AddSaveSlotCard(label, StandaloneColonySession.InspectSaveSlot($"slot_{i + 1}", GetManualSlotPath(i)), allowSaveInto: true);
+            AddSaveSlotCard(label, StandaloneColonySession.InspectSaveSlot($"slot_{i + 1}", slotPath), allowSaveInto: true);
         }
     }
 
@@ -1548,7 +1871,7 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
 
         string meta = !summary.Exists
             ? loc.T("CA.Demo.Menu.EmptySlot")
-            : (summary.IsCorrupted ? loc.T("CA.Demo.Menu.CorruptedSlot") : FormatSlotMeta(summary));
+            : (summary.IsCorrupted ? $"[!] {loc.T("CA.Demo.Menu.CorruptedSlot")}" : FormatSlotMeta(summary));
         var metaTv = new TextView(this) { Text = meta, TextSize = 12.0f };
         metaTv.SetTextColor(summary.IsCorrupted ? AccentCrisis : TextSecondary);
         metaTv.SetPadding(0, Dp(2), 0, Dp(8));
@@ -1565,11 +1888,12 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
                 }
                 else
                 {
-                    _session.SaveToFile(summary.FilePath);
+                    TryManualSaveWithFeedback(summary.FilePath);
                     RefreshSavedWorldsSheet();
                     RefreshHud(true);
                 }
             }, 1f);
+            btnSave.ContentDescription = loc.T("CA.Demo.A11y.SaveSlotBtnFmt").Replace("{0}", title, StringComparison.Ordinal);
             row.AddView(btnSave);
         }
 
@@ -1577,18 +1901,20 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
         {
             var btnLoad = MakeActionChip("CA.Demo.Btn.Load", SurfaceControl, () =>
             {
-                if (_session.TryLoadFromFile(summary.FilePath))
+                if (_session.TryLoadFromFileWithBackupFallback(summary.FilePath, out bool fromBak))
                 {
                     RefreshAllLocalizedText();
                     _canvasView.CenterOnSettlement();
                     CloseAllSheets();
+                    ShowStatusToast(loc.T(fromBak ? "CA.Demo.Status.LoadedFromBackup" : _session.LastStatusLocalizationKey));
                     RefreshHud(true);
                 }
                 else
                 {
-                    Toast.MakeText(this, loc.T("CA.Demo.Status.CorruptedSave"), ToastLength.Long)?.Show();
+                    ShowStatusToast(loc.T("CA.Demo.Status.CorruptedSave"));
                 }
             }, 1f);
+            btnLoad.ContentDescription = loc.T("CA.Demo.A11y.LoadSlotBtnFmt").Replace("{0}", title, StringComparison.Ordinal);
             row.AddView(btnLoad);
         }
 
@@ -1599,12 +1925,12 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
     private void ConfirmOverwriteSlot(string targetPath)
     {
         StandaloneLocalizationProvider loc = _session.Localization;
-        var builder = new AlertDialog.Builder(this);
+        var builder = new AlertDialog.Builder(this, Android.Resource.Style.ThemeDeviceDefaultDialogAlert);
         builder.SetTitle(loc.T("CA.Demo.Menu.OverwriteTitle"));
         builder.SetMessage(loc.T("CA.Demo.Menu.OverwriteBody"));
         builder.SetPositiveButton(loc.T("CA.Demo.Menu.Confirm"), (_, _) =>
         {
-            _session.SaveToFile(targetPath);
+            TryManualSaveWithFeedback(targetPath);
             RefreshSavedWorldsSheet();
             RefreshHud(true);
         });
@@ -1615,6 +1941,14 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
     private string FormatSlotMeta(SaveSlotSummary s)
     {
         string legacyTag = s.SchemaVersion == SettlementSaveDocument.LegacySchemaVersionV1 ? " [v1]" : string.Empty;
+        if (s.LivingColonists == s.TotalColonists)
+        {
+            return _session.Localization.T("CA.Demo.Menu.SlotMetaAllAliveFmt")
+                .Replace("{0}", s.DayNumber.ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal)
+                .Replace("{1}", s.LivingColonists.ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal)
+                .Replace("{2}", s.ReserveDays.ToString("F1", CultureInfo.InvariantCulture), StringComparison.Ordinal) + legacyTag;
+        }
+
         return _session.Localization.T("CA.Demo.Menu.SlotMetaFmt")
             .Replace("{0}", s.DayNumber.ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal)
             .Replace("{1}", s.LivingColonists.ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal)
@@ -1647,6 +1981,22 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
 
     private void RefreshSettingsSheet()
     {
+        bool isRu = _session.Localization.IsRussian;
+        StyleButton(_btnSettingsLangEn, !isRu ? AccentMoss : SurfaceControl, !isRu);
+        StyleButton(_btnSettingsLangRu, isRu ? AccentMoss : SurfaceControl, isRu);
+
+        AndroidPerformanceProfile pp = _session.Performance.SelectedProfile;
+        StyleButton(_btnPerfEconomy, pp == AndroidPerformanceProfile.Economy ? AccentMoss : SurfaceControl, pp == AndroidPerformanceProfile.Economy);
+        StyleButton(_btnPerfBalanced, pp == AndroidPerformanceProfile.Balanced ? AccentMoss : SurfaceControl, pp == AndroidPerformanceProfile.Balanced);
+        StyleButton(_btnPerfSimPriority, pp == AndroidPerformanceProfile.SimulationPriority ? AccentMoss : SurfaceControl, pp == AndroidPerformanceProfile.SimulationPriority);
+        StyleButton(_btnPerfAdaptive, pp == AndroidPerformanceProfile.Adaptive ? AccentMoss : SurfaceControl, pp == AndroidPerformanceProfile.Adaptive);
+
+        SettlementPreset pr = _session.World.Preset;
+        StyleButton(_btnPreset6, pr == SettlementPreset.Starter6 ? AccentGold : SurfaceControl, pr == SettlementPreset.Starter6);
+        StyleButton(_btnPreset15, pr == SettlementPreset.Town15 ? AccentGold : SurfaceControl, pr == SettlementPreset.Town15);
+        StyleButton(_btnPreset30, pr == SettlementPreset.Large30 ? AccentGold : SurfaceControl, pr == SettlementPreset.Large30);
+        StyleButton(_btnPreset50, pr == SettlementPreset.Stress50 ? AccentGold : SurfaceControl, pr == SettlementPreset.Stress50);
+
         StyleButton(_btnToggleDevHud, _showDevTelemetryStrip ? AccentMoss : SurfaceControl, _showDevTelemetryStrip);
         StyleButton(_btnToggleDevGrid, _canvasView.ShowTileGridOverlay ? AccentMoss : SurfaceControl, _canvasView.ShowTileGridOverlay);
 
@@ -1717,17 +2067,19 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
                 Inhabitant2D? p = w.FindInhabitantById(target.EntityId);
                 if (p is null) { _inspectCardScroll.Visibility = ViewStates.Gone; return; }
 
-                string statusFlag = !p.IsLiving ? $" [{loc.T("CA.Demo.Inspect.Deceased")}]"
-                    : (p.IsBleedingCritically ? $" [{loc.T("CA.Demo.Inspect.Bleeding")}]"
-                    : (p.TicksWithoutFood >= SimulationCatalog.StarvationDamageGraceTicks ? $" [{loc.T("CA.Demo.Inspect.Starving")}]" : string.Empty));
+                string statusFlag = !p.IsLiving ? $" [{loc.TGender("CA.Demo.Inspect.Deceased", p.IsFemale)}]"
+                    : (p.IsBleedingCritically ? $" [!] [{loc.T("CA.Demo.Inspect.Bleeding")}]"
+                    : (p.TicksWithoutFood >= SimulationCatalog.StarvationDamageGraceTicks ? $" [!] [{loc.T("CA.Demo.Inspect.Starving")}]" : string.Empty));
                 _inspectTitle.Text = $"{p.GetLocalizedName(loc.CurrentLanguageCode)} · {loc.T(p.RoleTitleKey)}{statusFlag}";
 
-                string traits = $"{loc.T($"CA.Trait.{p.TraitPrimary}")}, {loc.T($"CA.Trait.{p.TraitSecondary}")}";
-                string skillsSummary = $"G:{p.Skills.Gathering} F:{p.Skills.Farming} C:{p.Skills.Cooking} B:{p.Skills.Construction} M:{p.Skills.Medical} D:{p.Skills.Defense}";
+                string traits = $"{loc.TGender($"CA.Trait.{p.TraitPrimary}", p.IsFemale)}, {loc.TGender($"CA.Trait.{p.TraitSecondary}", p.IsFemale)}";
+                string topSkills = FormatTopSkillsLocalized(p.Skills, loc);
+                string targetLabel = ResolveJobTargetLabel(w, p, loc);
                 string cargo = p.CarriedAmount > 0 ? $" · {loc.T("CA.Demo.Inspect.Cargo")}: {loc.T($"CA.Demo.Cargo.{p.CarriedCargo}")} ({p.CarriedAmount})" : string.Empty;
-                _inspectSubtitle.Text = $"{loc.T($"CA.Demo.Activity.{p.Activity}")}{cargo}\n{loc.T("CA.Demo.Inspect.Traits")}: {traits} · {skillsSummary}";
+                string targetPart = string.IsNullOrEmpty(targetLabel) ? string.Empty : $" · {loc.T("CA.Demo.Inspect.Target")}: {targetLabel}";
+                _inspectSubtitle.Text = $"{loc.T($"CA.Demo.Activity.{p.Activity}")}{targetPart}{cargo}\n{loc.T("CA.Demo.Inspect.Traits")}: {traits} · {topSkills}";
 
-                _inspectWhyText.Text = $"{loc.T("CA.Demo.Inspect.Why")}: {loc.T(p.SelectionReasonKey)}";
+                _inspectWhyText.Text = $"{loc.T("CA.Demo.Inspect.Why")}: {loc.TGender(p.SelectionReasonKey, p.IsFemale)}";
                 _inspectWhyText.Visibility = ViewStates.Visible;
 
                 if (p.TaskProgress > 0.01f && p.Activity is not (InhabitantActivity.Idle or InhabitantActivity.Resting))
@@ -1764,7 +2116,7 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
                     {
                         PersonalHistoryEntry h = p.PersonalHistory[i];
                         string pName = loc.IsRussian && !string.IsNullOrEmpty(h.PartnerNameRu) ? h.PartnerNameRu : h.PartnerNameEn;
-                        string txt = loc.T(h.EventKey)
+                        string txt = loc.TGender(h.EventKey, p.IsFemale)
                             .Replace("{0}", h.ParamA.ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal)
                             .Replace("{name}", pName, StringComparison.Ordinal);
                         if (i < p.PersonalHistory.Count - 1) hb.Append(" · ");
@@ -1799,15 +2151,17 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
                 }
                 else if (s.Kind == StructureKind.StockpileDepot)
                 {
+                    string resTag = loc.T("CA.Demo.Inspect.ReservedTag");
                     _inspectSubtitle.Text = string.Create(
                         CultureInfo.InvariantCulture,
                         $"{loc.T("CA.Demo.Hud.Meals")}: {w.CookedMeals} · {loc.T("CA.Demo.Hud.RawFood")}: {w.RawFoodPortions} ({w.ComputeUsableFoodReserveDays():F1}{loc.T("CA.Demo.Hud.DaysShort")})\n" +
-                        $"{loc.T("CA.Demo.Hud.Wood")}: {w.WoodStockpile} (+{w.Ledger.GetReserved(ResourceKind.Wood)} res) · {loc.T("CA.Demo.Hud.Stone")}: {w.StoneStockpile} (+{w.Ledger.GetReserved(ResourceKind.Stone)} res) · {loc.T("CA.Demo.Hud.Med")}: {w.MedicineUnits}");
+                        $"{loc.T("CA.Demo.Hud.Wood")}: {w.WoodStockpile} (+{w.Ledger.GetReserved(ResourceKind.Wood)} {resTag}) · {loc.T("CA.Demo.Hud.Stone")}: {w.StoneStockpile} (+{w.Ledger.GetReserved(ResourceKind.Stone)} {resTag}) · {loc.T("CA.Demo.Hud.Med")}: {w.MedicineUnits}");
                 }
                 else if (s.Kind == StructureKind.HearthKitchen)
                 {
                     int used = w.Jobs.CountReservations(JobReservationSlotKind.Workstation, s.Id);
-                    _inspectSubtitle.Text = $"{FormatTemplate(loc.T("CA.Demo.Inspect.Occupied"), used, SimulationCatalog.HearthWorkstationSlots)} · 3 {loc.T("CA.Demo.Hud.RawFood")} → 3 {loc.T("CA.Demo.Hud.Meals")} (1h)";
+                    string recipe = FormatTemplate(loc.T("CA.Demo.Inspect.HearthRecipeFmt"), used, SimulationCatalog.HearthWorkstationSlots);
+                    _inspectSubtitle.Text = $"{recipe}\n{loc.T("CA.Demo.Hud.Meals")}: {w.CookedMeals} · {loc.T("CA.Demo.Hud.RawFood")}: {w.RawFoodPortions}";
                     AddNeedBar(_inspectMetersBox, loc.T("CA.Demo.Inspect.Status"), s.Integrity, AccentMoss);
                 }
                 else if (s.Kind == StructureKind.CropPlot)
@@ -1823,6 +2177,21 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
                     int cap = SimulationCatalog.GetStructureSpec(StructureKind.ShelterCabin).BedCapacity;
                     _inspectSubtitle.Text = $"{loc.T("CA.Demo.Hud.Beds")}: {FormatTemplate(loc.T("CA.Demo.Inspect.Occupied"), sleepers, cap)}";
                     AddNeedBar(_inspectMetersBox, loc.T("CA.Demo.Inspect.Status"), s.Integrity, AccentMoss);
+                }
+                else if (s.Kind == StructureKind.MedicalTent)
+                {
+                    int patients = w.Jobs.CountReservations(JobReservationSlotKind.BedSlot, s.Id);
+                    _inspectSubtitle.Text = loc.T("CA.Demo.Inspect.MedicalInfoFmt")
+                        .Replace("{0}", w.MedicineUnits.ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal)
+                        .Replace("{1}", w.CountBleedingColonists().ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal)
+                        .Replace("{2}", patients.ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal);
+                    AddNeedBar(_inspectMetersBox, loc.T("CA.Demo.Inspect.Status"), s.Integrity, AccentMoss);
+                }
+                else if (s.Kind == StructureKind.Watchtower)
+                {
+                    int defPct = (int)MathF.Round(w.ComputePerimeterDefenseReadiness() * 100f);
+                    _inspectSubtitle.Text = FormatTemplate(loc.T("CA.Demo.Inspect.TowerInfoFmt"), defPct, w.CountCompletedWatchtowers());
+                    AddNeedBar(_inspectMetersBox, loc.T("CA.Demo.Hud.Defense"), w.ComputePerimeterDefenseReadiness(), AccentGold);
                 }
                 else
                 {
@@ -1894,8 +2263,10 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
         {
             Text = $"{label} {(int)MathF.Round(clamped * 100f)}%",
             TextSize = 11.5f,
-            LayoutParameters = new LinearLayout.LayoutParams(Dp(108), ViewGroup.LayoutParams.WrapContent),
+            LayoutParameters = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WrapContent, ViewGroup.LayoutParams.WrapContent),
         };
+        lbl.SetMinWidth(Dp(104));
+        lbl.SetPadding(0, 0, Dp(8), 0);
         lbl.SetTextColor(TextSecondary);
         row.AddView(lbl);
 
@@ -1921,6 +2292,37 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
         parent.AddView(row);
     }
 
+    private static string FormatTopSkillsLocalized(PioneerSkills s, StandaloneLocalizationProvider loc)
+    {
+        (string Key, int Level)[] all =
+        [
+            ("CA.Skill.Short.Gathering", s.Gathering),
+            ("CA.Skill.Short.Farming", s.Farming),
+            ("CA.Skill.Short.Cooking", s.Cooking),
+            ("CA.Skill.Short.Construction", s.Construction),
+            ("CA.Skill.Short.Medical", s.Medical),
+            ("CA.Skill.Short.Defense", s.Defense),
+        ];
+        Array.Sort(all, static (a, b) => b.Level.CompareTo(a.Level));
+        return string.Create(
+            CultureInfo.InvariantCulture,
+            $"{loc.T(all[0].Key)} {all[0].Level} · {loc.T(all[1].Key)} {all[1].Level} · {loc.T(all[2].Key)} {all[2].Level}");
+    }
+
+    private static string ResolveJobTargetLabel(ColonySettlement2D w, Inhabitant2D p, StandaloneLocalizationProvider loc)
+    {
+        if (p.AssignedEntityId < 0) return string.Empty;
+        Structure2D? st = w.FindStructureById(p.AssignedEntityId);
+        if (st is not null) return loc.T($"CA.Demo.Structure.{st.Kind}");
+        ResourceNode2D? rn = w.FindResourceNodeById(p.AssignedEntityId);
+        if (rn is not null) return loc.T($"CA.Demo.Resource.{rn.Kind}");
+        if (w.FindFireById(p.AssignedEntityId) is not null) return loc.T("CA.Demo.Entity.FireHazard");
+        if (w.FindRaiderById(p.AssignedEntityId) is not null) return loc.T("CA.Demo.Entity.Raider");
+        Inhabitant2D? other = w.FindInhabitantById(p.AssignedEntityId);
+        if (other is not null && other.PawnId != p.PawnId) return other.GetLocalizedName(loc.CurrentLanguageCode);
+        return string.Empty;
+    }
+
     private void ApplyOptionalStartupIntentAction(bool skipMenu)
     {
         if (skipMenu)
@@ -1936,14 +2338,38 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
             SetLiveHudVisibility(ViewStates.Gone);
         }
 
+#if DEBUG
         string? action = Intent?.GetStringExtra("action");
         if (!string.IsNullOrWhiteSpace(action))
         {
-            if (string.Equals(action, "fire", StringComparison.OrdinalIgnoreCase)) _session.TriggerFireHazard();
-            else if (string.Equals(action, "raid", StringComparison.OrdinalIgnoreCase)) _session.TriggerPerimeterRaid();
+            if (string.Equals(action, "fire", StringComparison.OrdinalIgnoreCase))
+            {
+                _session.TriggerFireHazard();
+                if (_session.World.Fires.Count > 0)
+                {
+                    _canvasView.FocusOnWorldTile(_session.World.Fires[0].TileX + 0.5f, _session.World.Fires[0].TileY + 0.5f, zoomInSlightly: false);
+                }
+            }
+            else if (string.Equals(action, "raid", StringComparison.OrdinalIgnoreCase))
+            {
+                _session.TriggerPerimeterRaid();
+                if (_session.World.Raiders.Count > 0)
+                {
+                    _canvasView.FocusOnWorldTile(_session.World.Raiders[0].X, _session.World.Raiders[0].Y, zoomInSlightly: false);
+                }
+            }
             else if (string.Equals(action, "military", StringComparison.OrdinalIgnoreCase)) _session.SelectStrategicGoal(ProfileId.MilitaryPower);
-            else if (string.Equals(action, "load", StringComparison.OrdinalIgnoreCase)) _session.TryLoadFromFile(GetManualSlotPath(0));
-            else if (string.Equals(action, "save", StringComparison.OrdinalIgnoreCase)) _session.SaveToFile(GetManualSlotPath(0));
+            else if (string.Equals(action, "load", StringComparison.OrdinalIgnoreCase))
+            {
+                string? p = TryGetManualSlotPath(0);
+                if (!string.IsNullOrEmpty(p)) _session.TryLoadFromFileWithBackupFallback(p, out _);
+            }
+            else if (string.Equals(action, "save", StringComparison.OrdinalIgnoreCase))
+            {
+                // Debug-only harness action: never overwrite a populated user save slot silently!
+                string? p = TryGetManualSlotPath(0);
+                if (!string.IsNullOrEmpty(p) && !File.Exists(p)) TryManualSaveWithFeedback(p);
+            }
             else if (string.Equals(action, "speed4x", StringComparison.OrdinalIgnoreCase)) _session.SetSpeed(SimulationSpeed.Ultra4x);
             else if (string.Equals(action, "shortage", StringComparison.OrdinalIgnoreCase))
             {
@@ -2015,6 +2441,7 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
                 OpenSheet(ActiveSheet.Settings);
             }
         }
+#endif
     }
 
     private static SettlementPreset ParsePresetExtra(string? raw) =>
@@ -2028,13 +2455,23 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
             .Replace("{0}", a.ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal)
             .Replace("{1}", b.ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal);
 
-    private ScrollView CreateSheetScrollContainer() => new(this) { Visibility = ViewStates.Gone };
+    private ScrollView CreateSheetScrollContainer()
+    {
+        // Put rounded frame + visible scrollbar on the outer ScrollView so landscape scrolling never clips borders!
+        var scroll = new ScrollView(this)
+        {
+            Visibility = ViewStates.Gone,
+            ScrollbarFadingEnabled = false,
+            Background = MakeRoundedBackground(SurfaceCard, BorderSubtle, 14),
+            ClipToOutline = true,
+        };
+        return scroll;
+    }
 
     private LinearLayout CreateSheetInnerCard()
     {
         var panel = new LinearLayout(this) { Orientation = Orientation.Vertical };
         panel.SetPadding(Dp(14), Dp(12), Dp(14), Dp(14));
-        panel.Background = MakeRoundedBackground(SurfaceCard, BorderSubtle, 14);
         return panel;
     }
 
@@ -2083,25 +2520,36 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
             LayoutParameters = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent),
         };
 
-    private void AddScrollableChips(LinearLayout parent, params View[] chips)
+    /// <summary>Responsive wrapped button grid — eliminates hidden horizontal clipping across Goals &amp; Settings!</summary>
+    private void AddChipGrid(LinearLayout parent, int columns, params View[] chips)
     {
-        var scroll = new HorizontalScrollView(this)
+        int cols = Math.Max(1, columns);
+        for (int i = 0; i < chips.Length; i += cols)
         {
-            HorizontalScrollBarEnabled = false,
-            LayoutParameters = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent),
-        };
-        var row = MakeHorizontalRow();
-        for (int i = 0; i < chips.Length; i++) row.AddView(chips[i]);
-        scroll.AddView(row);
-        parent.AddView(scroll);
+            var row = MakeHorizontalRow();
+            for (int c = 0; c < cols; c++)
+            {
+                int idx = i + c;
+                if (idx < chips.Length)
+                {
+                    row.AddView(chips[idx]);
+                }
+                else
+                {
+                    row.AddView(new View(this) { LayoutParameters = new LinearLayout.LayoutParams(0, 1, 1f) });
+                }
+            }
+
+            parent.AddView(row);
+        }
     }
 
     private Button MakeBarButton(Action onClick, float weight)
     {
         var btn = new Button(this) { TextSize = 11.5f };
         btn.SetAllCaps(false);
-        btn.SetMinWidth(Dp(34));
-        btn.SetMinimumWidth(Dp(34));
+        btn.SetMinWidth(Dp(48));
+        btn.SetMinimumWidth(Dp(48));
         btn.SetMinHeight(Dp(48));
         btn.SetMinimumHeight(Dp(48));
         btn.SetPadding(Dp(4), Dp(4), Dp(4), Dp(4));
@@ -2153,6 +2601,18 @@ public sealed class MainActivity : Activity, Choreographer.IFrameCallback
 
     private void StyleButton(Button btn, Color bg, bool selected)
     {
+        int bgArgb = bg.ToArgb();
+        if (_buttonStyleCache.TryGetValue(btn, out (int Argb, bool Selected) prev) &&
+            prev.Argb == bgArgb &&
+            prev.Selected == selected)
+        {
+            return;
+        }
+
+        _buttonStyleCache[btn] = (bgArgb, selected);
+        btn.Selected = selected;
+        // WCAG AA (>= 7.8:1) dark ink on warm gold active chips instead of low-contrast white-on-gold!
+        btn.SetTextColor(bgArgb == AccentGold.ToArgb() ? TextDarkInk : TextPrimary);
         btn.Background = MakeRoundedBackground(bg, selected ? TextAccentWarm : BorderSubtle, 10);
     }
 

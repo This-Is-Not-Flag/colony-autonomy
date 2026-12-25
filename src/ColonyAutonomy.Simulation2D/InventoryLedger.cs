@@ -391,7 +391,7 @@ public sealed class InventoryLedger
         CargoKind.Stone => ResourceKind.Stone,
         CargoKind.RawFood => ResourceKind.RawFood,
         CargoKind.CookedMeal => ResourceKind.CookedMeal,
-        _ => ResourceKind.Wood,
+        _ => throw new ArgumentOutOfRangeException(nameof(cargo), cargo, "CargoKind does not map to a conserved ResourceKind."),
     };
 
     public static CargoKind ResourceToCargo(ResourceKind kind) => kind switch

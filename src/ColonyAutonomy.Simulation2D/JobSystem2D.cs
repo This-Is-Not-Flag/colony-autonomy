@@ -195,7 +195,8 @@ public sealed class JobCoordinator2D
         return count;
     }
 
-    public int CountHaulInTransitForBlueprint(int blueprintId, ResourceKind resourceKind, int excludePawnId = -1)
+    /// <summary>Sums reserved blueprint haul amounts claimed by haulers still travelling to Depot (before pickup).</summary>
+    public int CountHaulClaimedAtDepotForBlueprint(int blueprintId, ResourceKind resourceKind, int excludePawnId = -1)
     {
         int total = 0;
         for (int i = 0; i < _activeJobs.Count; i++)
@@ -205,7 +206,27 @@ public sealed class JobCoordinator2D
             if (job.Kind == JobKind.HaulBlueprintMaterials &&
                 job.TargetEntityId == blueprintId &&
                 job.ReservedResourceKind == resourceKind &&
-                job.State is JobLifecycleState.Reserved or JobLifecycleState.Travel or JobLifecycleState.Deliver)
+                job.State is JobLifecycleState.Reserved or JobLifecycleState.Travel)
+            {
+                total += job.ReservedResourceAmount;
+            }
+        }
+
+        return total;
+    }
+
+    /// <summary>Sums blueprint materials currently carried in Deliver state (already decremented from bp.Reserved).</summary>
+    public int CountHaulCarriedForBlueprint(int blueprintId, ResourceKind resourceKind, int excludePawnId = -1)
+    {
+        int total = 0;
+        for (int i = 0; i < _activeJobs.Count; i++)
+        {
+            ActiveJob2D job = _activeJobs[i];
+            if (job.PawnId == excludePawnId) continue;
+            if (job.Kind == JobKind.HaulBlueprintMaterials &&
+                job.TargetEntityId == blueprintId &&
+                job.ReservedResourceKind == resourceKind &&
+                job.State == JobLifecycleState.Deliver)
             {
                 total += job.ReservedResourceAmount;
             }
@@ -287,8 +308,33 @@ public sealed class JobCoordinator2D
         return list;
     }
 
+    public List<UnreachableBackoffSaveDto> ExportBackoffs(long currentTick)
+    {
+        var list = new List<UnreachableBackoffSaveDto>();
+        foreach (KeyValuePair<(int PawnId, int TargetEntityId), long> kv in _unreachableBackoffUntilTick)
+        {
+            if (kv.Value > currentTick)
+            {
+                list.Add(new UnreachableBackoffSaveDto
+                {
+                    PawnId = kv.Key.PawnId,
+                    TargetEntityId = kv.Key.TargetEntityId,
+                    UntilTick = kv.Value,
+                });
+            }
+        }
+
+        list.Sort(static (a, b) =>
+        {
+            int cmp = a.PawnId.CompareTo(b.PawnId);
+            return cmp != 0 ? cmp : a.TargetEntityId.CompareTo(b.TargetEntityId);
+        });
+        return list;
+    }
+
     public void RestoreSnapshot(
         IReadOnlyList<ActiveJob2D>? savedJobs,
+        IReadOnlyList<UnreachableBackoffSaveDto>? savedBackoffs,
         int nextJobId,
         int totalCreated,
         int totalCompleted,
@@ -307,6 +353,18 @@ public sealed class JobCoordinator2D
                 if (copy.JobId >= maxId)
                 {
                     maxId = copy.JobId + 1;
+                }
+            }
+        }
+
+        if (savedBackoffs is not null)
+        {
+            for (int i = 0; i < savedBackoffs.Count; i++)
+            {
+                UnreachableBackoffSaveDto b = savedBackoffs[i];
+                if (b is not null && b.PawnId > 0 && b.TargetEntityId >= 0 && b.UntilTick > 0L)
+                {
+                    _unreachableBackoffUntilTick[(b.PawnId, b.TargetEntityId)] = b.UntilTick;
                 }
             }
         }
@@ -359,13 +417,22 @@ public sealed class JobCoordinator2D
             ReasonKey: reasonKey);
     }
 
-    public static bool IsHardPriorityJob(JobKind kind) => kind is
-        JobKind.ExtinguishFire or
-        JobKind.TendWounded or
-        JobKind.DefendRaider or
-        JobKind.ShelterFromRaid or
-        JobKind.EatMeal or
-        JobKind.RestAndRecover;
+    /// <summary>
+    /// Tiered job preemption hierarchy:
+    /// 3 = Imminent Danger (Fire, Bleeding Triage, Raid Defense/Shelter),
+    /// 2 = Critical Individual Need (EatMeal),
+    /// 1 = Personal Recovery (RestAndRecover),
+    /// 0 = Routine / Opportunistic work.
+    /// </summary>
+    public static int GetJobPriorityTier(JobKind kind) => kind switch
+    {
+        JobKind.ExtinguishFire or JobKind.TendWounded or JobKind.DefendRaider or JobKind.ShelterFromRaid => 3,
+        JobKind.EatMeal => 2,
+        JobKind.RestAndRecover => 1,
+        _ => 0,
+    };
+
+    public static bool IsHardPriorityJob(JobKind kind) => GetJobPriorityTier(kind) >= 1;
 
     public static int GetJobCategoryId(JobKind kind) => kind switch
     {

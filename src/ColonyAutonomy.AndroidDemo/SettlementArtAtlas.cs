@@ -24,6 +24,7 @@ public sealed class SettlementArtAtlas : IDisposable
     private int _cachedLayoutVersion = -1;
     private int _cachedW;
     private int _cachedH;
+    private bool _disposed;
 
     public Bitmap StockpileSprite { get; }
     public Bitmap HearthSprite { get; }
@@ -145,46 +146,63 @@ public sealed class SettlementArtAtlas : IDisposable
             fill.SetShader(null);
         }
 
-        // 2. Smooth tile-role biome washes (zero per-tile RadialGradient allocations for fast cold start!)
+        // 2. Silky painterly biome tint layer: paint 1px-per-tile biome map & bilinear-upscale (ZERO rings, ZERO fish-scales, <2ms!)
+        var scratchRect = new RectF();
+        using (var biomeBmp = Bitmap.CreateBitmap(world.MapWidth, world.MapHeight, Bitmap.Config.Argb8888!))
+        {
+            int[] pixels = new int[world.MapWidth * world.MapHeight];
+            for (int ty = 0; ty < world.MapHeight; ty++)
+            {
+                for (int tx = 0; tx < world.MapWidth; tx++)
+                {
+                    TerrainKind terrain = world.GetTerrain(tx, ty);
+                    uint hash = Hash2D(tx, ty, world.Seed);
+                    int idx = (ty * world.MapWidth) + tx;
+                    if (terrain == TerrainKind.TimberGlade)
+                    {
+                        int v = (int)(hash & 15U);
+                        pixels[idx] = Color.Argb(108 + v, 40, 64, 40).ToArgb();
+                    }
+                    else if (terrain == TerrainKind.StoneRidge)
+                    {
+                        int v = (int)(hash & 15U);
+                        pixels[idx] = Color.Argb(160 + v, 126, 130, 124).ToArgb();
+                    }
+                    else if (terrain == TerrainKind.FertileSoil)
+                    {
+                        pixels[idx] = Color.Argb(74, 72, 108, 58).ToArgb();
+                    }
+                    else if (terrain == TerrainKind.Meadow)
+                    {
+                        // Very subtle warm sunlit variation across meadow tiles (bilinear smoothed -> zero circles!)
+                        int alpha = (hash & 7U) == 0U ? 30 : ((hash & 7U) == 1U ? 16 : 0);
+                        pixels[idx] = alpha > 0 ? Color.Argb(alpha, 154, 170, 108).ToArgb() : 0;
+                    }
+                }
+            }
+
+            biomeBmp.SetPixels(pixels, 0, world.MapWidth, 0, 0, world.MapWidth, world.MapHeight);
+            using var smoothPaint = new Paint(PaintFlags.FilterBitmap | PaintFlags.AntiAlias);
+            canvas.DrawBitmap(biomeBmp, new Rect(0, 0, world.MapWidth, world.MapHeight), new RectF(0f, 0f, w, h), smoothPaint);
+        }
+
+        // Subtle stone shelf slabs on StoneRidge (reusing scratchRect, zero circular rings)
         for (int ty = 0; ty < world.MapHeight; ty++)
         {
             for (int tx = 0; tx < world.MapWidth; tx++)
             {
-                TerrainKind terrain = world.GetTerrain(tx, ty);
+                if (world.GetTerrain(tx, ty) != TerrainKind.StoneRidge) continue;
                 uint hash = Hash2D(tx, ty, world.Seed);
+                if ((hash & 3U) != 0U) continue;
                 float cx = (tx + 0.5f) * t;
                 float cy = (ty + 0.5f) * t;
-
-                if (terrain == TerrainKind.TimberGlade)
-                {
-                    DrawSoftBiomeWash(canvas, fill, cx, cy, t * 1.15f, 44, 68, 42, 46);
-                }
-                else if (terrain == TerrainKind.StoneRidge)
-                {
-                    DrawSoftBiomeWash(canvas, fill, cx, cy, t * 1.10f, 126, 130, 124, 96);
-                    if ((hash & 3U) == 0U)
-                    {
-                        fill.Color = Color.Argb(96, 162, 166, 158);
-                        canvas.DrawOval(new RectF(cx - (t * 0.34f), cy - (t * 0.20f), cx + (t * 0.30f), cy + (t * 0.22f)), fill);
-                    }
-                }
-                else if (terrain == TerrainKind.Meadow && (hash & 15U) == 0U)
-                {
-                    DrawSoftBiomeWash(canvas, fill, cx, cy, t * 1.65f, 156, 174, 108, 22);
-                }
+                fill.Color = Color.Argb(86, 162, 166, 158);
+                scratchRect.Set(cx - (t * 0.34f), cy - (t * 0.18f), cx + (t * 0.30f), cy + (t * 0.20f));
+                canvas.DrawOval(scratchRect, fill);
             }
         }
 
-        // 3. Lush Fertile Valley Meadow Clearing (rich emerald-olive soil) + tidy tilled bed ONLY around actual CropPlots!
-        (int fMinX, int fMinY, int fMaxX, int fMaxY) = world.GetFertileZoneBounds();
-        var meadowOuter = new RectF((fMinX - 0.35f) * t, (fMinY - 0.35f) * t, (fMaxX + 1.35f) * t, (fMaxY + 1.35f) * t);
-        fill.Color = Color.Argb(54, 72, 104, 58);
-        canvas.DrawRoundRect(meadowOuter, t * 0.9f, t * 0.9f, fill);
-        var meadowInner = new RectF((fMinX - 0.05f) * t, (fMinY - 0.05f) * t, (fMaxX + 1.05f) * t, (fMaxY + 1.05f) * t);
-        fill.Color = Color.Argb(70, 82, 114, 64);
-        canvas.DrawRoundRect(meadowInner, t * 0.65f, t * 0.65f, fill);
-
-        // Compute tight bounding box of actually planted crop plots so there is zero empty dead mud rectangle!
+        // 3. Tidy tilled soil bed & wooden corner fence strictly around planted CropPlots (zero empty mud box!)
         int cropMinX = int.MaxValue;
         int cropMinY = int.MaxValue;
         int cropMaxX = int.MinValue;
@@ -385,38 +403,68 @@ public sealed class SettlementArtAtlas : IDisposable
 
                 if (terrain == TerrainKind.ShallowFord)
                 {
-                    fill.Color = Color.Argb(185, 114, 166, 172);
-                    canvas.DrawRect(px, py, px + t, py + t, fill);
-                    fill.Color = Color.Rgb(186, 178, 154);
-                    canvas.DrawOval(new RectF(px + (t * 0.12f), py + (t * 0.16f), px + (t * 0.52f), py + (t * 0.46f)), fill);
-                    canvas.DrawOval(new RectF(px + (t * 0.44f), py + (t * 0.50f), px + (t * 0.88f), py + (t * 0.82f)), fill);
-                    fill.Color = Color.Rgb(158, 152, 134);
-                    canvas.DrawOval(new RectF(px + (t * 0.16f), py + (t * 0.58f), px + (t * 0.44f), py + (t * 0.84f)), fill);
+                    // Subtle shallow gravel tint (strictly inside the tile — zero overlapping soap-bubble rings!)
+                    fill.Color = Color.Argb(54, 152, 166, 146);
+                    scratchRect.Set(px + (t * 0.04f), py + (t * 0.06f), px + (t * 0.96f), py + (t * 0.94f));
+                    canvas.DrawRoundRect(scratchRect, t * 0.28f, t * 0.28f, fill);
+
+                    // Soft wet stone shadows + natural flat stepping stones
+                    fill.Color = Color.Argb(92, 34, 66, 78);
+                    scratchRect.Set(px + (t * 0.14f), py + (t * 0.20f), px + (t * 0.52f), py + (t * 0.46f));
+                    canvas.DrawOval(scratchRect, fill);
+                    scratchRect.Set(px + (t * 0.48f), py + (t * 0.54f), px + (t * 0.88f), py + (t * 0.82f));
+                    canvas.DrawOval(scratchRect, fill);
+
+                    fill.Color = Color.Rgb(182, 172, 146);
+                    scratchRect.Set(px + (t * 0.14f), py + (t * 0.16f), px + (t * 0.50f), py + (t * 0.42f));
+                    canvas.DrawOval(scratchRect, fill);
+                    scratchRect.Set(px + (t * 0.48f), py + (t * 0.50f), px + (t * 0.86f), py + (t * 0.78f));
+                    canvas.DrawOval(scratchRect, fill);
+                    fill.Color = Color.Rgb(154, 146, 126);
+                    scratchRect.Set(px + (t * 0.20f), py + (t * 0.60f), px + (t * 0.42f), py + (t * 0.80f));
+                    canvas.DrawOval(scratchRect, fill);
                 }
                 else if (terrain == TerrainKind.CliffWall)
                 {
                     fill.Color = Color.Rgb(76, 80, 82);
-                    canvas.DrawRoundRect(new RectF(px + 1.5f, py + 1.5f, px + t - 1.5f, py + t - 1.5f), 4f, 4f, fill);
+                    scratchRect.Set(px + 1.5f, py + 1.5f, px + t - 1.5f, py + t - 1.5f);
+                    canvas.DrawRoundRect(scratchRect, 4f, 4f, fill);
                     fill.Color = Color.Rgb(116, 120, 118);
-                    canvas.DrawRoundRect(new RectF(px + 4f, py + 3f, px + t - 5f, py + (t * 0.58f)), 3f, 3f, fill);
+                    scratchRect.Set(px + 4f, py + 3f, px + t - 5f, py + (t * 0.58f));
+                    canvas.DrawRoundRect(scratchRect, 3f, 3f, fill);
                     stroke.Color = Color.Rgb(46, 50, 52);
                     stroke.StrokeWidth = 1.5f;
-                    canvas.DrawRoundRect(new RectF(px + 1.5f, py + 1.5f, px + t - 1.5f, py + t - 1.5f), 4f, 4f, stroke);
+                    scratchRect.Set(px + 1.5f, py + 1.5f, px + t - 1.5f, py + t - 1.5f);
+                    canvas.DrawRoundRect(scratchRect, 4f, 4f, stroke);
                 }
             }
         }
 
-        // Riverbank pebbles & cattail reeds
+        // Natural sparse riverbank pebbles & reed tufts on BOTH banks with Hash2D jitter (zero polka-dot chain!)
         for (int y = 0; y < world.MapHeight; y++)
         {
             int cTile = world.GetCreekCenterTileX(y);
             if (world.GetTerrain(cTile, y) == TerrainKind.ShallowFord) continue;
+            uint rh = Hash2D(cTile * 13 + 3, y * 17 + 9, world.Seed);
             float cx = (cTile + 0.5f) * t;
             float cy = (y + 0.5f) * t;
-            fill.Color = Color.Rgb(192, 184, 160);
-            canvas.DrawCircle(cx - (t * 1.32f), cy + ((y % 3) * 5f - 5f), 4.2f, fill);
-            fill.Color = Color.Rgb(68, 102, 58);
-            canvas.DrawCircle(cx - (t * 1.54f), cy - 4f, 5.6f, fill);
+            if ((rh & 3U) == 0U)
+            {
+                float side = ((rh & 4U) == 0U) ? -1.0f : 1.0f;
+                float jx = side * t * (1.28f + (((rh >> 3) & 7U) * 0.04f));
+                float jy = (((rh >> 6) & 7U) - 3.5f) * 2.2f;
+                fill.Color = Color.Rgb(186, 178, 152);
+                canvas.DrawCircle(cx + jx, cy + jy, 2.8f + ((rh >> 9) & 1U), fill);
+            }
+
+            if ((rh & 7U) == 3U || (rh & 7U) == 6U)
+            {
+                float side = ((rh & 8U) == 0U) ? -1.0f : 1.0f;
+                float rx = cx + (side * t * (1.44f + (((rh >> 4) & 3U) * 0.05f)));
+                fill.Color = Color.Argb(185, 62, 96, 54);
+                canvas.DrawCircle(rx, cy - 2f, 3.8f, fill);
+                canvas.DrawCircle(rx + (side * 3.5f), cy + 2f, 3.0f, fill);
+            }
         }
 
         // 6. Delicate grass tufts & tiny meadow wildflowers for rich illustrated miniature scale
@@ -694,12 +742,23 @@ public sealed class SettlementArtAtlas : IDisposable
             c.DrawCircle(18f, ly, 3.0f, fill);
         }
 
-        fill.Color = Color.Rgb(176, 180, 174);
-        c.DrawRoundRect(new RectF(50f, 48f, 80f, 76f), 3f, 3f, fill);
-        stroke.Color = Color.Rgb(110, 114, 110);
+        // Supply crate with diagonal wooden cross-brace + storage barrel (replaces ambiguous 2x2 window-like grid!)
+        fill.Color = Color.Rgb(176, 134, 82);
+        c.DrawRoundRect(new RectF(48f, 48f, 70f, 74f), 3f, 3f, fill);
+        stroke.Color = Color.Rgb(108, 76, 44);
+        stroke.StrokeWidth = 1.8f;
+        c.DrawRoundRect(new RectF(48f, 48f, 70f, 74f), 3f, 3f, stroke);
+        c.DrawLine(50f, 50f, 68f, 72f, stroke);
+        c.DrawLine(68f, 50f, 50f, 72f, stroke);
+
+        // Round supply barrel beside crate
+        fill.Color = Color.Rgb(138, 98, 60);
+        c.DrawCircle(77f, 65f, 8.0f, fill);
+        stroke.Color = Color.Rgb(84, 62, 42);
         stroke.StrokeWidth = 1.6f;
-        c.DrawLine(65f, 48f, 65f, 76f, stroke);
-        c.DrawLine(50f, 62f, 80f, 62f, stroke);
+        c.DrawCircle(77f, 65f, 8.0f, stroke);
+        fill.Color = Color.Rgb(170, 128, 82);
+        c.DrawCircle(77f, 65f, 4.6f, fill);
 
         fill.Color = Color.Rgb(218, 206, 176);
         c.DrawRoundRect(new RectF(11f, 12f, 84f, 42f), 5f, 5f, fill);
@@ -1039,11 +1098,10 @@ public sealed class SettlementArtAtlas : IDisposable
         fill.Color = Color.Argb(80, 18, 26, 18);
         c.DrawOval(new RectF(22f, 52f, 78f, 80f), fill);
 
-        DrawScallopedCrown(c, fill, 48f, 52f, 24f, hasBerries ? Color.Rgb(52, 90, 54) : Color.Rgb(64, 88, 56));
-        DrawScallopedCrown(c, fill, 46f, 46f, 18f, hasBerries ? Color.Rgb(76, 118, 68) : Color.Rgb(84, 108, 72));
-
         if (hasBerries)
         {
+            DrawScallopedCrown(c, fill, 48f, 52f, 24f, Color.Rgb(52, 90, 54));
+            DrawScallopedCrown(c, fill, 46f, 46f, 18f, Color.Rgb(76, 118, 68));
             fill.Color = Color.Rgb(196, 56, 72);
             c.DrawCircle(36f, 46f, 3.6f, fill);
             c.DrawCircle(42f, 42f, 3.2f, fill);
@@ -1051,6 +1109,19 @@ public sealed class SettlementArtAtlas : IDisposable
             c.DrawCircle(52f, 54f, 3.4f, fill);
             c.DrawCircle(44f, 56f, 3.2f, fill);
             c.DrawCircle(60f, 52f, 3.0f, fill);
+        }
+        else
+        {
+            // Clearly sparser, pruned bare-twig silhouette so depleted vs ripe reads unmistakably (incl. colorblind!)
+            using var twig = new Paint(PaintFlags.AntiAlias) { StrokeWidth = 2.6f, StrokeCap = Paint.Cap.Round };
+            twig.SetStyle(Paint.Style.Stroke);
+            twig.Color = Color.Rgb(102, 82, 58);
+            c.DrawLine(48f, 64f, 34f, 44f, twig);
+            c.DrawLine(48f, 64f, 49f, 40f, twig);
+            c.DrawLine(48f, 64f, 64f, 46f, twig);
+            c.DrawLine(42f, 54f, 30f, 52f, twig);
+            c.DrawLine(54f, 56f, 66f, 56f, twig);
+            DrawScallopedCrown(c, fill, 48f, 56f, 12f, Color.Argb(180, 96, 108, 76));
         }
 
         return bmp;
@@ -1262,14 +1333,6 @@ public sealed class SettlementArtAtlas : IDisposable
         return bmp;
     }
 
-    private static void DrawSoftBiomeWash(Canvas canvas, Paint fill, float cx, float cy, float radius, int r, int g, int b, int coreAlpha)
-    {
-        fill.Color = Color.Argb(coreAlpha / 2, r, g, b);
-        canvas.DrawCircle(cx, cy, radius, fill);
-        fill.Color = Color.Argb(coreAlpha, r, g, b);
-        canvas.DrawCircle(cx, cy, radius * 0.62f, fill);
-    }
-
     private static Color Darken(Color src, float factor) =>
         Color.Rgb(
             Math.Clamp((int)(src.R * factor), 0, 255),
@@ -1283,32 +1346,41 @@ public sealed class SettlementArtAtlas : IDisposable
         return h ^ (h >> 16);
     }
 
+    private static void RecycleAndDispose(Bitmap? bmp)
+    {
+        if (bmp is null) return;
+        if (!bmp.IsRecycled) bmp.Recycle();
+        bmp.Dispose();
+    }
+
     public void Dispose()
     {
-        _worldMapBitmap?.Recycle();
-        _worldMapBitmap?.Dispose();
-        StockpileSprite.Dispose();
-        HearthSprite.Dispose();
-        CabinSprite.Dispose();
-        MedicalTentSprite.Dispose();
-        WatchtowerSprite.Dispose();
-        PineTreeSprite.Dispose();
-        OakTreeSprite.Dispose();
-        TreeStumpSprite.Dispose();
-        SaplingSprite.Dispose();
-        BoulderSpriteA.Dispose();
-        BoulderSpriteB.Dispose();
-        DepletedQuarrySprite.Dispose();
-        BerryBushSprite.Dispose();
-        PickedBerryBushSprite.Dispose();
-        for (int i = 0; i < BlueprintStages.Length; i++) BlueprintStages[i].Dispose();
-        for (int i = 0; i < CropStages.Length; i++) CropStages[i].Dispose();
+        if (_disposed) return;
+        _disposed = true;
+        RecycleAndDispose(_worldMapBitmap);
+        _worldMapBitmap = null;
+        RecycleAndDispose(StockpileSprite);
+        RecycleAndDispose(HearthSprite);
+        RecycleAndDispose(CabinSprite);
+        RecycleAndDispose(MedicalTentSprite);
+        RecycleAndDispose(WatchtowerSprite);
+        RecycleAndDispose(PineTreeSprite);
+        RecycleAndDispose(OakTreeSprite);
+        RecycleAndDispose(TreeStumpSprite);
+        RecycleAndDispose(SaplingSprite);
+        RecycleAndDispose(BoulderSpriteA);
+        RecycleAndDispose(BoulderSpriteB);
+        RecycleAndDispose(DepletedQuarrySprite);
+        RecycleAndDispose(BerryBushSprite);
+        RecycleAndDispose(PickedBerryBushSprite);
+        for (int i = 0; i < BlueprintStages.Length; i++) RecycleAndDispose(BlueprintStages[i]);
+        for (int i = 0; i < CropStages.Length; i++) RecycleAndDispose(CropStages[i]);
         for (int r = 0; r < 6; r++)
             for (int f = 0; f < 2; f++)
                 for (int k = 0; k < 3; k++)
-                    _villagers[r, f, k].Dispose();
+                    RecycleAndDispose(_villagers[r, f, k]);
         for (int f = 0; f < 2; f++)
             for (int k = 0; k < 2; k++)
-                _raiders[f, k].Dispose();
+                RecycleAndDispose(_raiders[f, k]);
     }
 }

@@ -32,6 +32,13 @@ public sealed class ColonyCanvasView : View, ScaleGestureDetector.IOnScaleGestur
     private float _zoom = 1.15f;
     private bool _cameraInitialized;
     private bool _hasStartupCameraOverride;
+    private int _insetTopPx;
+    private int _insetBottomPx;
+    private int _insetRightPx;
+    private bool _hasOffscreenCrisisPill;
+    private float _offscreenCrisisWorldX;
+    private float _offscreenCrisisWorldY;
+    private readonly RectF _offscreenPillRect = new();
 
     public bool ShowTileGridOverlay { get; set; }
     public int FollowPawnId => _followPawnId;
@@ -49,6 +56,8 @@ public sealed class ColonyCanvasView : View, ScaleGestureDetector.IOnScaleGestur
     private readonly Paint _fillPaint = new(PaintFlags.AntiAlias);
     private readonly Paint _strokePaint = new(PaintFlags.AntiAlias);
     private readonly Paint _pathLinePaint = new(PaintFlags.AntiAlias);
+    private readonly Paint _pathOutlinePaint = new(PaintFlags.AntiAlias);
+    private readonly DashPathEffect _pathDashEffect = new([12f, 7f], 0f);
     private readonly Paint _labelPaint = new(PaintFlags.AntiAlias) { TextAlign = Paint.Align.Center };
     private readonly Paint _cuePaint = new(PaintFlags.AntiAlias) { TextAlign = Paint.Align.Center };
     private readonly Path _waypointPathScratch = new();
@@ -74,12 +83,18 @@ public sealed class ColonyCanvasView : View, ScaleGestureDetector.IOnScaleGestur
         _fillPaint.SetStyle(Paint.Style.Fill);
         _strokePaint.SetStyle(Paint.Style.Stroke);
 
+        _pathOutlinePaint.SetStyle(Paint.Style.Stroke);
+        _pathOutlinePaint.StrokeWidth = 6.2f;
+        _pathOutlinePaint.StrokeCap = Paint.Cap.Round;
+        _pathOutlinePaint.StrokeJoin = Paint.Join.Round;
+        _pathOutlinePaint.Color = Color.Argb(185, 22, 26, 20);
+
         _pathLinePaint.SetStyle(Paint.Style.Stroke);
-        _pathLinePaint.StrokeWidth = 3.2f;
+        _pathLinePaint.StrokeWidth = 3.4f;
         _pathLinePaint.StrokeCap = Paint.Cap.Round;
         _pathLinePaint.StrokeJoin = Paint.Join.Round;
-        _pathLinePaint.Color = Color.Argb(215, 242, 206, 118);
-        _pathLinePaint.SetPathEffect(new DashPathEffect([11f, 7f], 0f));
+        _pathLinePaint.Color = Color.Argb(245, 248, 214, 116);
+        _pathLinePaint.SetPathEffect(_pathDashEffect);
 
         _labelPaint.Color = Color.Rgb(250, 244, 226);
         _labelPaint.FakeBoldText = true;
@@ -108,6 +123,19 @@ public sealed class ColonyCanvasView : View, ScaleGestureDetector.IOnScaleGestur
             _zoom = 1.05f;
         }
 
+        Invalidate();
+    }
+
+    /// <summary>Sets occluded UI margins so followed/focused targets stay centered in the open canvas above cards/sheets.</summary>
+    public void SetActiveViewportInsets(int topPx, int bottomPx, int rightPx)
+    {
+        int t = Math.Max(0, topPx);
+        int b = Math.Max(0, bottomPx);
+        int r = Math.Max(0, rightPx);
+        if (_insetTopPx == t && _insetBottomPx == b && _insetRightPx == r) return;
+        _insetTopPx = t;
+        _insetBottomPx = b;
+        _insetRightPx = r;
         Invalidate();
     }
 
@@ -243,7 +271,15 @@ public sealed class ColonyCanvasView : View, ScaleGestureDetector.IOnScaleGestur
             case MotionEventActions.Up:
                 if (!_isDragging && !_wasScaling)
                 {
-                    ScreenToWorldTile(e.GetX(), e.GetY(), out float wx, out float wy);
+                    float ux = e.GetX();
+                    float uy = e.GetY();
+                    if (_hasOffscreenCrisisPill && _offscreenPillRect.Contains(ux, uy))
+                    {
+                        FocusOnWorldTile(_offscreenCrisisWorldX, _offscreenCrisisWorldY, zoomInSlightly: true);
+                        return true;
+                    }
+
+                    ScreenToWorldTile(ux, uy, out float wx, out float wy);
                     WorldTileTapped?.Invoke(wx, wy);
                     Invalidate();
                 }
@@ -265,10 +301,7 @@ public sealed class ColonyCanvasView : View, ScaleGestureDetector.IOnScaleGestur
                 CenterOnSettlement();
             }
         }
-        else if (w > 0 && h > 0 && oldw > 0 && oldh > 0 && ((w > h) != (oldw > oldh)))
-        {
-            CenterOnSettlement();
-        }
+        // Preserve player camera pan, zoom, and follow target across orientation changes!
     }
 
     protected override void OnDraw(Canvas canvas)
@@ -314,8 +347,10 @@ public sealed class ColonyCanvasView : View, ScaleGestureDetector.IOnScaleGestur
         }
 
         float tilePx = BaseTileSizePx * _zoom;
-        float originX = (viewW * 0.5f) - (_cameraCenterTileX * tilePx);
-        float originY = (viewH * 0.5f) - (_cameraCenterTileY * tilePx);
+        float visibleW = Math.Max(120f, viewW - _insetRightPx);
+        float visibleH = Math.Max(120f, viewH - _insetTopPx - _insetBottomPx);
+        float originX = (visibleW * 0.5f) - (_cameraCenterTileX * tilePx);
+        float originY = _insetTopPx + (visibleH * 0.5f) - (_cameraCenterTileY * tilePx);
 
         long tick = world.GameTick;
         float pulse = 0.5f + (0.5f * MathF.Sin(tick * 0.16f));
@@ -366,6 +401,68 @@ public sealed class ColonyCanvasView : View, ScaleGestureDetector.IOnScaleGestur
 
         // 11. Floating cues
         DrawFloatingCues(canvas, world, originX, originY, tilePx);
+        DrawOffscreenCrisisIndicator(canvas, world, originX, originY, tilePx, viewW, viewH, pulse);
+    }
+
+    private void DrawOffscreenCrisisIndicator(Canvas canvas, ColonySettlement2D world, float originX, float originY, float tilePx, int viewW, int viewH, float pulse)
+    {
+        _hasOffscreenCrisisPill = false;
+        float bestDistSq = float.MaxValue;
+        float targetWX = 0f;
+        float targetWY = 0f;
+        float pad = 28f;
+        float minVisX = pad;
+        float maxVisX = Math.Max(pad + 60f, viewW - _insetRightPx - pad);
+        float minVisY = _insetTopPx + pad;
+        float maxVisY = Math.Max(minVisY + 60f, viewH - _insetBottomPx - pad);
+
+        for (int i = 0; i < world.Fires.Count; i++)
+        {
+            FireHazard2D f = world.Fires[i];
+            float sx = originX + ((f.TileX + 0.5f) * tilePx);
+            float sy = originY + ((f.TileY + 0.5f) * tilePx);
+            if (sx >= minVisX && sx <= maxVisX && sy >= minVisY && sy <= maxVisY) continue;
+            float d2 = ((f.TileX + 0.5f - _cameraCenterTileX) * (f.TileX + 0.5f - _cameraCenterTileX)) +
+                       ((f.TileY + 0.5f - _cameraCenterTileY) * (f.TileY + 0.5f - _cameraCenterTileY));
+            if (d2 < bestDistSq) { bestDistSq = d2; targetWX = f.TileX + 0.5f; targetWY = f.TileY + 0.5f; _hasOffscreenCrisisPill = true; }
+        }
+
+        for (int i = 0; i < world.Raiders.Count; i++)
+        {
+            Raider2D r = world.Raiders[i];
+            float sx = originX + (r.X * tilePx);
+            float sy = originY + (r.Y * tilePx);
+            if (sx >= minVisX && sx <= maxVisX && sy >= minVisY && sy <= maxVisY) continue;
+            float d2 = ((r.X - _cameraCenterTileX) * (r.X - _cameraCenterTileX)) +
+                       ((r.Y - _cameraCenterTileY) * (r.Y - _cameraCenterTileY));
+            if (d2 < bestDistSq) { bestDistSq = d2; targetWX = r.X; targetWY = r.Y; _hasOffscreenCrisisPill = true; }
+        }
+
+        if (!_hasOffscreenCrisisPill) return;
+        _offscreenCrisisWorldX = targetWX;
+        _offscreenCrisisWorldY = targetWY;
+
+        float tx = originX + (targetWX * tilePx);
+        float ty = originY + (targetWY * tilePx);
+        string arrow = tx < minVisX ? "◀ " : (tx > maxVisX ? " ▶" : (ty < minVisY ? "▲ " : "▼ "));
+        string label = tx > maxVisX
+            ? $"{_session.Localization.T("CA.Demo.Hud.OffscreenCrisis")}{arrow}"
+            : $"{arrow}{_session.Localization.T("CA.Demo.Hud.OffscreenCrisis")}";
+
+        _cuePaint.TextSize = 26f;
+        float pillW = _cuePaint.MeasureText(label) + 34f;
+        float pillH = 54f;
+        float px = Math.Clamp(tx - (pillW * 0.5f), minVisX, Math.Max(minVisX, maxVisX - pillW));
+        float py = Math.Clamp(ty - (pillH * 0.5f), minVisY, Math.Max(minVisY, maxVisY - pillH));
+        _offscreenPillRect.Set(px, py, px + pillW, py + pillH);
+
+        _fillPaint.Color = Color.Argb((int)(215 + (35 * pulse)), 176, 42, 38);
+        canvas.DrawRoundRect(_offscreenPillRect, 22f, 22f, _fillPaint);
+        _strokePaint.Color = Color.Rgb(252, 220, 146);
+        _strokePaint.StrokeWidth = 2.6f;
+        canvas.DrawRoundRect(_offscreenPillRect, 22f, 22f, _strokePaint);
+        _cuePaint.Color = Color.Rgb(255, 250, 240);
+        canvas.DrawText(label, _offscreenPillRect.CenterX(), _offscreenPillRect.CenterY() + 9f, _cuePaint);
     }
 
     private void DrawWaterRipples(Canvas canvas, ColonySettlement2D world, float originX, float originY, float tilePx, long tick)
@@ -596,9 +693,14 @@ public sealed class ColonyCanvasView : View, ScaleGestureDetector.IOnScaleGestur
             _waypointPathScratch.LineTo(lastX, lastY);
         }
 
+        // High-contrast dark casing stroke + bright gold dashed path + ringed destination pin
+        canvas.DrawPath(_waypointPathScratch, _pathOutlinePaint);
         canvas.DrawPath(_waypointPathScratch, _pathLinePaint);
+        float pinR = Math.Max(5.5f, tilePx * 0.10f);
+        _fillPaint.Color = Color.Argb(220, 24, 28, 22);
+        canvas.DrawCircle(lastX, lastY, pinR + 2.2f, _fillPaint);
         _fillPaint.Color = _selectionGold;
-        canvas.DrawCircle(lastX, lastY, Math.Max(5.0f, tilePx * 0.09f), _fillPaint);
+        canvas.DrawCircle(lastX, lastY, pinR, _fillPaint);
     }
 
     private void DrawVillagers(
@@ -702,11 +804,34 @@ public sealed class ColonyCanvasView : View, ScaleGestureDetector.IOnScaleGestur
 
         if (p.Activity is InhabitantActivity.ChoppingWood or InhabitantActivity.MiningStone or InhabitantActivity.Building)
         {
+            // Draw crisp angled axe/pickaxe/mallet ONLY when actively working (not a lollipop while walking!)
+            if (p.TaskProgress <= 0.01f) return;
             _strokePaint.Color = Color.Rgb(126, 86, 52);
             _strokePaint.StrokeWidth = Math.Max(2.2f, size * 0.045f);
             canvas.DrawLine(cx + (dirSign * size * 0.10f), cy - (size * 0.12f), tx, ty, _strokePaint);
-            _fillPaint.Color = p.Activity == InhabitantActivity.Building ? Color.Rgb(176, 132, 76) : Color.Rgb(196, 202, 208);
-            canvas.DrawCircle(tx, ty, size * 0.065f, _fillPaint);
+            if (p.Activity == InhabitantActivity.Building)
+            {
+                _fillPaint.Color = Color.Rgb(186, 138, 78);
+                _barRectScratch.Set(tx - (size * 0.08f), ty - (size * 0.05f), tx + (size * 0.08f), ty + (size * 0.05f));
+                canvas.DrawRoundRect(_barRectScratch, 2f, 2f, _fillPaint);
+            }
+            else if (p.Activity == InhabitantActivity.MiningStone)
+            {
+                _strokePaint.Color = Color.Rgb(206, 212, 218);
+                _strokePaint.StrokeWidth = Math.Max(2.8f, size * 0.055f);
+                canvas.DrawLine(tx - (size * 0.08f), ty - (size * 0.06f), tx + (size * 0.08f), ty + (size * 0.06f), _strokePaint);
+            }
+            else
+            {
+                // Sharp axe blade wedge
+                _fillPaint.Color = Color.Rgb(210, 216, 222);
+                _barRectScratch.Set(tx - (size * 0.04f), ty - (size * 0.07f), tx + (dirSign * size * 0.10f), ty + (size * 0.05f));
+                if (_barRectScratch.Left > _barRectScratch.Right)
+                {
+                    (_barRectScratch.Left, _barRectScratch.Right) = (_barRectScratch.Right, _barRectScratch.Left);
+                }
+                canvas.DrawRoundRect(_barRectScratch, 2f, 2f, _fillPaint);
+            }
         }
         else if (p.Activity is InhabitantActivity.Cooking or InhabitantActivity.Eating)
         {
@@ -840,7 +965,7 @@ public sealed class ColonyCanvasView : View, ScaleGestureDetector.IOnScaleGestur
     private void DrawFloatingCues(Canvas canvas, ColonySettlement2D world, float originX, float originY, float tilePx)
     {
         ReadOnlySpan<FloatingCue2D> cues = world.FloatingCues;
-        _cuePaint.TextSize = Math.Clamp(tilePx * 0.25f, 13f, 19f);
+        _cuePaint.TextSize = Math.Clamp(tilePx * 0.25f, 14f, 20f);
         for (int i = 0; i < cues.Length; i++)
         {
             ref readonly FloatingCue2D cue = ref cues[i];
@@ -848,18 +973,22 @@ public sealed class ColonyCanvasView : View, ScaleGestureDetector.IOnScaleGestur
 
             float sx = originX + (cue.WorldX * tilePx);
             float sy = originY + (cue.WorldY * tilePx) - (tilePx * 0.35f);
-            int alpha = Math.Clamp(cue.RemainingTicks * 7, 0, 235);
+            // Hold full crisp opacity for first 70% of lifetime, fade smoothly only in final 12 ticks
+            int alpha = cue.RemainingTicks >= 12 ? 245 : Math.Clamp(cue.RemainingTicks * 20, 0, 245);
             string text = cue.NumericAmount > 1
                 ? $"{_session.Localization.T(cue.LabelKey)} ({cue.NumericAmount})"
                 : _session.Localization.T(cue.LabelKey);
 
             float textW = _cuePaint.MeasureText(text);
-            _fillPaint.Color = Color.Argb((int)(alpha * 0.68f), 20, 24, 20);
-            _barRectScratch.Set(sx - (textW * 0.5f) - 7f, sy - _cuePaint.TextSize - 1f, sx + (textW * 0.5f) + 7f, sy + 5f);
+            _fillPaint.Color = Color.Argb((int)(alpha * 0.86f), 18, 22, 18);
+            _barRectScratch.Set(sx - (textW * 0.5f) - 8f, sy - _cuePaint.TextSize - 2f, sx + (textW * 0.5f) + 8f, sy + 6f);
             canvas.DrawRoundRect(_barRectScratch, 7f, 7f, _fillPaint);
 
             int rgb = unchecked((int)(cue.ColorArgb & 0x00FFFFFFU));
-            _cuePaint.Color = Color.Argb(alpha, (rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF);
+            int cr = Math.Min(255, ((rgb >> 16) & 0xFF) + 32);
+            int cg = Math.Min(255, ((rgb >> 8) & 0xFF) + 32);
+            int cb = Math.Min(255, (rgb & 0xFF) + 32);
+            _cuePaint.Color = Color.Argb(alpha, cr, cg, cb);
             canvas.DrawText(text, sx, sy, _cuePaint);
         }
     }
@@ -867,8 +996,10 @@ public sealed class ColonyCanvasView : View, ScaleGestureDetector.IOnScaleGestur
     private void ScreenToWorldTile(float screenX, float screenY, out float tileX, out float tileY)
     {
         float tilePx = BaseTileSizePx * _zoom;
-        float originX = (Width * 0.5f) - (_cameraCenterTileX * tilePx);
-        float originY = (Height * 0.5f) - (_cameraCenterTileY * tilePx);
+        float visibleW = Math.Max(120f, Width - _insetRightPx);
+        float visibleH = Math.Max(120f, Height - _insetTopPx - _insetBottomPx);
+        float originX = (visibleW * 0.5f) - (_cameraCenterTileX * tilePx);
+        float originY = _insetTopPx + (visibleH * 0.5f) - (_cameraCenterTileY * tilePx);
         tileX = (screenX - originX) / tilePx;
         tileY = (screenY - originY) / tilePx;
     }
@@ -878,6 +1009,16 @@ public sealed class ColonyCanvasView : View, ScaleGestureDetector.IOnScaleGestur
         if (disposing)
         {
             _atlas.Dispose();
+            _scaleDetector.Dispose();
+            _bitmapPaint.Dispose();
+            _fillPaint.Dispose();
+            _strokePaint.Dispose();
+            _pathLinePaint.Dispose();
+            _pathOutlinePaint.Dispose();
+            _pathDashEffect.Dispose();
+            _labelPaint.Dispose();
+            _cuePaint.Dispose();
+            _waypointPathScratch.Dispose();
         }
 
         base.Dispose(disposing);

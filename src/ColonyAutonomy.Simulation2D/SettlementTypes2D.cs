@@ -127,6 +127,16 @@ public enum CauseOfDeath : byte
     UntreatedInjury = 2,
 }
 
+public enum SkillKind : byte
+{
+    Gathering = 0,
+    Farming = 1,
+    Cooking = 2,
+    Construction = 3,
+    Medical = 4,
+    Defense = 5,
+}
+
 public sealed class PioneerSkills
 {
     public int Gathering { get; set; } = 5;
@@ -142,6 +152,41 @@ public sealed class PioneerSkills
     public float ConstructionXp { get; set; }
     public float MedicalXp { get; set; }
     public float DefenseXp { get; set; }
+
+    /// <summary>Zero-allocation XP gain helper; returns true and sets <paramref name="newLevel"/> on level-up.</summary>
+    public bool AddXp(SkillKind kind, float xpGain, out int newLevel)
+    {
+        newLevel = 0;
+        switch (kind)
+        {
+            case SkillKind.Gathering:
+                GatheringXp += xpGain;
+                if (GatheringXp >= 100.0f && Gathering < 10) { GatheringXp -= 100.0f; Gathering++; newLevel = Gathering; return true; }
+                return false;
+            case SkillKind.Farming:
+                FarmingXp += xpGain;
+                if (FarmingXp >= 100.0f && Farming < 10) { FarmingXp -= 100.0f; Farming++; newLevel = Farming; return true; }
+                return false;
+            case SkillKind.Cooking:
+                CookingXp += xpGain;
+                if (CookingXp >= 100.0f && Cooking < 10) { CookingXp -= 100.0f; Cooking++; newLevel = Cooking; return true; }
+                return false;
+            case SkillKind.Construction:
+                ConstructionXp += xpGain;
+                if (ConstructionXp >= 100.0f && Construction < 10) { ConstructionXp -= 100.0f; Construction++; newLevel = Construction; return true; }
+                return false;
+            case SkillKind.Medical:
+                MedicalXp += xpGain;
+                if (MedicalXp >= 100.0f && Medical < 10) { MedicalXp -= 100.0f; Medical++; newLevel = Medical; return true; }
+                return false;
+            case SkillKind.Defense:
+                DefenseXp += xpGain;
+                if (DefenseXp >= 100.0f && Defense < 10) { DefenseXp -= 100.0f; Defense++; newLevel = Defense; return true; }
+                return false;
+            default:
+                return false;
+        }
+    }
 
     public PioneerSkills Clone() => new()
     {
@@ -245,6 +290,7 @@ public sealed class Inhabitant2D
     public string NameKey { get; set; } = string.Empty;
     public string DisplayNameEn { get; set; } = string.Empty;
     public string DisplayNameRu { get; set; } = string.Empty;
+    public bool IsFemale { get; set; }
     public string RoleTitleKey { get; set; } = "CA.Role.Generalist";
     public int RoleColorIndex { get; set; }
 
@@ -295,6 +341,7 @@ public sealed class Inhabitant2D
     public List<GridTile> ActivePath { get; set; } = [];
     public int PathCursor { get; set; }
     public int PathNavVersion { get; set; }
+    public bool PathNeedsReplan { get; set; }
 
     public List<PersonalHistoryEntry> PersonalHistory { get; set; } = [];
 
@@ -367,6 +414,13 @@ public readonly record struct SaveSlotSummary(
     long SavedUtcUnixSeconds,
     string ErrorDetail);
 
+public sealed class UnreachableBackoffSaveDto
+{
+    public int PawnId { get; set; }
+    public int TargetEntityId { get; set; }
+    public long UntilTick { get; set; }
+}
+
 public sealed class SettlementSaveDocument
 {
     public const int LegacySchemaVersionV1 = 1;
@@ -408,11 +462,14 @@ public sealed class SettlementSaveDocument
     public int TotalRaidersRepelled { get; set; }
     public int TotalResourcesGathered { get; set; }
     public int TotalColonistDeaths { get; set; }
+    public int TotalAcceptedActions { get; set; }
+    public int TotalRejectedActions { get; set; }
     public int NextEntityId { get; set; }
 
     // CA-S01 conserved inventory & job/reservation state
     public List<ResourceBucketState>? InventoryBuckets { get; set; }
     public List<ActiveJob2D>? ActiveJobs { get; set; }
+    public List<UnreachableBackoffSaveDto>? UnreachableBackoffs { get; set; }
     public int NextJobId { get; set; } = 1;
     public int TotalJobsCreated { get; set; }
     public int TotalJobsCompleted { get; set; }

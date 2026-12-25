@@ -115,25 +115,25 @@ public sealed partial class ColonySettlement2D
             currentJob = null;
         }
 
-        // Hard-priority interrupts can preempt routine jobs (never cause oscillation when already on a hard-priority job)
-        bool canPreemptCurrent = currentJob is null || !JobCoordinator2D.IsHardPriorityJob(currentJob.Kind);
-        if (canPreemptCurrent && pawn.CarriedAmount == 0)
+        // Tiered preemption: Imminent Danger (3) > Critical Need Eat (2) > Rest (1) > Routine (0)
+        int currentTier = currentJob is null ? 0 : JobCoordinator2D.GetJobPriorityTier(currentJob.Kind);
+        if (currentTier < 3 && pawn.CarriedAmount == 0)
         {
-            if (TryAssignHardPriorityJob(pawn, operatingMode, isEmergencyStopped, currentJob))
+            if (TryAssignHardPriorityJob(pawn, operatingMode, isEmergencyStopped, currentJob, currentTier))
             {
                 currentJob = _jobs.FindJobForPawn(pawn.PawnId);
             }
         }
 
-        // 3. If carrying cargo with no active Deliver job, assign DeliverCarriedCargo to Depot
+        // 3. If carrying cargo with no active Deliver job, assign DeliverCarriedCargo to Depot (bounded by backoff)
         if (currentJob is null && pawn.CarriedCargo != CargoKind.None && pawn.CarriedAmount > 0)
         {
             TryAssignDeliverCarriedCargoJob(pawn);
             currentJob = _jobs.FindJobForPawn(pawn.PawnId);
         }
 
-        // 4. If still idle, pick next valid job (according to operating mode & multi-factor score)
-        if (currentJob is null)
+        // 4. If still idle AND not holding undelivered cargo, pick next valid job (guard prevents cargo overwrite!)
+        if (currentJob is null && pawn.CarriedAmount == 0)
         {
             TryAssignRoutineOrManualJob(pawn, operatingMode, isEmergencyStopped);
             currentJob = _jobs.FindJobForPawn(pawn.PawnId);
@@ -193,7 +193,9 @@ public sealed partial class ColonySettlement2D
             subjectNameRu: pawn.DisplayNameRu);
     }
 
-    public void CancelAutonomousJobsForClassicMode()
+    public void CancelAutonomousJobsForClassicMode() => CancelAutonomousRoutineJobs("classic_mode");
+
+    public void CancelAutonomousRoutineJobs(string reason)
     {
         for (int i = 0; i < _inhabitants.Count; i++)
         {
@@ -203,7 +205,7 @@ public sealed partial class ColonySettlement2D
             if (job is null) continue;
             if (job.Kind is not (JobKind.EatMeal or JobKind.RestAndRecover or JobKind.DeliverCarriedCargo or JobKind.SocialRest))
             {
-                CancelPawnJob(p, unreachable: false, reason: "classic_mode");
+                CancelPawnJob(p, unreachable: false, reason: reason);
             }
         }
     }
@@ -227,11 +229,11 @@ public sealed partial class ColonySettlement2D
         {
             if (job.ReservedMovedToInProgress)
             {
-                _ledger.TryReleaseInProgressToAvailable(job.ReservedResourceKind, job.ReservedResourceAmount, _gameTick, job.JobId, $"cancel_{reason}");
+                _ledger.TryReleaseInProgressToAvailable(job.ReservedResourceKind, job.ReservedResourceAmount, _gameTick, job.JobId, "cancel_job_release");
             }
             else
             {
-                _ledger.TryReleaseReservationToAvailable(job.ReservedResourceKind, job.ReservedResourceAmount, _gameTick, job.JobId, $"cancel_{reason}");
+                _ledger.TryReleaseReservationToAvailable(job.ReservedResourceKind, job.ReservedResourceAmount, _gameTick, job.JobId, "cancel_job_release");
             }
 
             job.HasResourceReservation = false;
@@ -264,10 +266,12 @@ public sealed partial class ColonySettlement2D
             JobKind.DefendRaider => FindRaiderById(job.TargetEntityId) is { Health: > 0.0f },
             JobKind.ShelterFromRaid => _raiders.Count > 0 && CiviliansSheltered,
             JobKind.CookMeals => FindStructureById(job.TargetEntityId) is { IsBlueprint: false, Kind: StructureKind.HearthKitchen },
-            JobKind.HarvestCrop => FindStructureById(job.TargetEntityId) is { IsBlueprint: false, Kind: StructureKind.CropPlot, IsSown: true, GrowthProgress: >= 0.92f },
+            JobKind.HarvestCrop => (job.State == JobLifecycleState.Deliver && FindStructureById(job.TargetEntityId) is not null) ||
+                                   FindStructureById(job.TargetEntityId) is { IsBlueprint: false, Kind: StructureKind.CropPlot, IsSown: true, GrowthProgress: >= 0.92f },
             JobKind.SowOrTendCrop => FindStructureById(job.TargetEntityId) is { IsBlueprint: false, Kind: StructureKind.CropPlot } plot && (!plot.IsSown || plot.GrowthProgress < 0.92f),
             JobKind.HaulBlueprintMaterials => FindStructureById(job.TargetEntityId) is { IsBlueprint: true } bp &&
-                                              (job.State == JobLifecycleState.Deliver || bp.ReservedWood > 0 || bp.ReservedStone > 0),
+                                              (job.State == JobLifecycleState.Deliver ||
+                                               (job.ReservedResourceKind == ResourceKind.Wood ? bp.ReservedWood > 0 : bp.ReservedStone > 0)),
             JobKind.ConstructBlueprint => FindStructureById(job.TargetEntityId) is { IsBlueprint: true } bp && bp.HasAllMaterialsDelivered,
             JobKind.ChopWood or JobKind.MineStone or JobKind.ForageBerries =>
                 job.State == JobLifecycleState.Deliver || FindResourceNodeById(job.TargetEntityId) is { RemainingYield: > 0 },
@@ -282,16 +286,17 @@ public sealed partial class ColonySettlement2D
         Inhabitant2D pawn,
         AutonomyOperatingMode operatingMode,
         bool isEmergencyStopped,
-        ActiveJob2D? existingJob)
+        ActiveJob2D? existingJob,
+        int currentTier)
     {
         bool emergencyResponseAllowed = !isEmergencyStopped && operatingMode != AutonomyOperatingMode.Classic;
         bool manualAllowsEmergency = pawn.ManualOrder == InhabitantManualOrder.Autonomous;
 
-        // Priority 1A: Imminent Fire Hazard
-        if (emergencyResponseAllowed && manualAllowsEmergency && _fires.Count > 0)
+        // Tier 3A: Imminent Fire Hazard (can preempt Routine, Rest, and Eat!)
+        if (currentTier < 3 && emergencyResponseAllowed && manualAllowsEmergency && _fires.Count > 0)
         {
             FireHazard2D? fire = FindBestReachableFire(pawn);
-            if (fire is not null)
+            if (fire is not null && CanReachTargetTile(pawn, fire.TileX, fire.TileY, allowTargetTile: false, fire.Id))
             {
                 if (existingJob is not null) CancelPawnJob(pawn, false, "preempt_fire");
                 return TryCommitJob(
@@ -308,56 +313,66 @@ public sealed partial class ColonySettlement2D
             }
         }
 
-        // Priority 1B: Critical Medical Triage for Bleeding Colonist
-        if (emergencyResponseAllowed && !pawn.IsBleedingCritically && CountBleedingColonists() > 0 &&
+        // Tier 3B: Critical Medical Triage for Bleeding Colonist
+        if (currentTier < 3 && emergencyResponseAllowed && !pawn.IsBleedingCritically && CountBleedingColonists() > 0 &&
             (pawn.CanDoctor || pawn.Skills.Medical >= 5))
         {
             Inhabitant2D? patient = FindBestReachableBleedingPatient(pawn);
             if (patient is not null)
             {
-                if (existingJob is not null) CancelPawnJob(pawn, false, "preempt_medical");
-                int workTicks = (int)MathF.Round((SimulationCatalog.MedicalTendWorkHours * SimulationCatalog.TicksPerHour) /
-                    SimulationCatalog.ComputeSkillSpeedMultiplier(pawn.Skills.Medical));
-                return TryCommitJob(
-                    pawn,
-                    JobKind.TendWounded,
-                    patient.PawnId,
-                    Math.Clamp((int)MathF.Floor(patient.X), 0, MapWidth - 1),
-                    Math.Clamp((int)MathF.Floor(patient.Y), 0, MapHeight - 1),
-                    allowTargetTile: true,
-                    JobReservationSlotKind.MedicalPatient,
-                    patient.PawnId,
-                    requiredWorkTicks: Math.Max(20, workTicks),
-                    new JobScoreBreakdown(0.99f, 1.0f, SimulationCatalog.NormalizeSkill(pawn.Skills.Medical), 0.9f, 0.9f, 0.0f, "CA.Reason.EmergencyMedical"));
+                int ptx = Math.Clamp((int)MathF.Floor(patient.X), 0, MapWidth - 1);
+                int pty = Math.Clamp((int)MathF.Floor(patient.Y), 0, MapHeight - 1);
+                if (CanReachTargetTile(pawn, ptx, pty, allowTargetTile: true, patient.PawnId))
+                {
+                    if (existingJob is not null) CancelPawnJob(pawn, false, "preempt_medical");
+                    int workTicks = (int)MathF.Round((SimulationCatalog.MedicalTendWorkHours * SimulationCatalog.TicksPerHour) /
+                        SimulationCatalog.ComputeSkillSpeedMultiplier(pawn.Skills.Medical));
+                    return TryCommitJob(
+                        pawn,
+                        JobKind.TendWounded,
+                        patient.PawnId,
+                        ptx,
+                        pty,
+                        allowTargetTile: true,
+                        JobReservationSlotKind.MedicalPatient,
+                        patient.PawnId,
+                        requiredWorkTicks: Math.Max(20, workTicks),
+                        new JobScoreBreakdown(0.99f, 1.0f, SimulationCatalog.NormalizeSkill(pawn.Skills.Medical), 0.9f, 0.9f, 0.0f, "CA.Reason.EmergencyMedical"));
+                }
             }
         }
 
-        // Priority 1C: Active Perimeter Raid Defense or Civilian Sheltering
-        if (emergencyResponseAllowed && _raiders.Count > 0)
+        // Tier 3C: Active Perimeter Raid Defense or Civilian Sheltering
+        if (currentTier < 3 && emergencyResponseAllowed && _raiders.Count > 0)
         {
             if (pawn.CanFight && !pawn.IsBleedingCritically &&
                 (DefendersDrafted || ManualWorkDirective == WorkDirectiveOverride.DefendPerimeter || ActiveWorkFocus == WorkFocusTarget.None || pawn.Skills.Defense >= 5))
             {
-                Raider2D? raider = FindNearestRaider(pawn.X, pawn.Y);
+                Raider2D? raider = FindNearestReachableRaider(pawn);
                 if (raider is not null)
                 {
-                    if (existingJob is not null) CancelPawnJob(pawn, false, "preempt_raid");
-                    return TryCommitJob(
-                        pawn,
-                        JobKind.DefendRaider,
-                        raider.Id,
-                        Math.Clamp((int)MathF.Floor(raider.X), 0, MapWidth - 1),
-                        Math.Clamp((int)MathF.Floor(raider.Y), 0, MapHeight - 1),
-                        allowTargetTile: true,
-                        JobReservationSlotKind.None,
-                        -1,
-                        requiredWorkTicks: 60,
-                        new JobScoreBreakdown(0.98f, 1.0f, SimulationCatalog.NormalizeSkill(pawn.Skills.Defense), 0.9f, 0.9f, 0.0f, "CA.Reason.EmergencyRaid"));
+                    int rtx = Math.Clamp((int)MathF.Floor(raider.X), 0, MapWidth - 1);
+                    int rty = Math.Clamp((int)MathF.Floor(raider.Y), 0, MapHeight - 1);
+                    if (CanReachTargetTile(pawn, rtx, rty, allowTargetTile: true, raider.Id))
+                    {
+                        if (existingJob is not null) CancelPawnJob(pawn, false, "preempt_raid");
+                        return TryCommitJob(
+                            pawn,
+                            JobKind.DefendRaider,
+                            raider.Id,
+                            rtx,
+                            rty,
+                            allowTargetTile: true,
+                            JobReservationSlotKind.None,
+                            -1,
+                            requiredWorkTicks: 60,
+                            new JobScoreBreakdown(0.98f, 1.0f, SimulationCatalog.NormalizeSkill(pawn.Skills.Defense), 0.9f, 0.9f, 0.0f, "CA.Reason.EmergencyRaid"));
+                    }
                 }
             }
             else if (CiviliansSheltered)
             {
-                Structure2D? safe = FindNearestBuiltStructure(StructureKind.ShelterCabin, pawn.X, pawn.Y) ?? FindPrimaryStructureOrNull(StructureKind.StockpileDepot);
+                Structure2D? safe = FindReachableStructureFallback(pawn, StructureKind.ShelterCabin, StructureKind.StockpileDepot, StructureKind.HearthKitchen);
                 if (safe is not null)
                 {
                     if (existingJob is not null) CancelPawnJob(pawn, false, "preempt_shelter");
@@ -376,10 +391,11 @@ public sealed partial class ColonySettlement2D
             }
         }
 
-        // Priority 2A: Critical Personal Hunger (or Cautious safety margin) -> Eat Meal at Depot/Hearth!
+        // Tier 2: Critical Personal Hunger -> Eat Meal (can preempt Routine AND RestAndRecover/RestAndHeal so resting pawns never starve!)
         float cautiousBonus = pawn.HasTrait(PioneerTrait.Cautious) ? 0.06f : 0.0f;
-        bool mustEat = pawn.Hunger <= (SimulationCatalog.UrgentNeedHungerThreshold + cautiousBonus) ||
-                       (existingJob is null && pawn.Hunger <= (SimulationCatalog.NormalEatHungerThreshold + cautiousBonus));
+        bool mustEat = currentTier < 2 &&
+                       (pawn.Hunger <= (SimulationCatalog.UrgentNeedHungerThreshold + cautiousBonus) ||
+                        (existingJob is null && pawn.Hunger <= (SimulationCatalog.NormalEatHungerThreshold + cautiousBonus)));
         if (mustEat)
         {
             ResourceKind foodKind = ResourceKind.CookedMeal;
@@ -392,7 +408,7 @@ public sealed partial class ColonySettlement2D
 
             if (canEat)
             {
-                Structure2D? foodSite = FindPrimaryStructureOrNull(StructureKind.HearthKitchen) ?? FindPrimaryStructureOrNull(StructureKind.StockpileDepot);
+                Structure2D? foodSite = FindReachableStructureFallback(pawn, StructureKind.HearthKitchen, StructureKind.StockpileDepot);
                 if (foodSite is not null)
                 {
                     if (existingJob is not null) CancelPawnJob(pawn, false, "preempt_eat");
@@ -426,14 +442,15 @@ public sealed partial class ColonySettlement2D
             }
         }
 
-        // Priority 2B: Manual Rest/Heal, Critical Bleeding Patient Resting, or Critical Exhaustion
-        bool needRestNow = pawn.ManualOrder == InhabitantManualOrder.RestAndHeal ||
-                           pawn.IsBleedingCritically ||
-                           pawn.Energy <= (SimulationCatalog.EnergyCriticalTrigger + cautiousBonus) ||
-                           (existingJob is null && pawn.Energy <= (SimulationCatalog.EnergyRestTrigger + cautiousBonus));
+        // Tier 1: Manual Rest/Heal, Critical Bleeding Patient Resting, or Critical Exhaustion (only preempts Routine tier 0)
+        bool needRestNow = currentTier < 1 &&
+                           (pawn.ManualOrder == InhabitantManualOrder.RestAndHeal ||
+                            pawn.IsBleedingCritically ||
+                            pawn.Energy <= (SimulationCatalog.EnergyCriticalTrigger + cautiousBonus) ||
+                            (existingJob is null && pawn.Energy <= (SimulationCatalog.EnergyRestTrigger + cautiousBonus)));
         if (needRestNow)
         {
-            Structure2D? restTarget = FindBestRestStructure(pawn);
+            Structure2D? restTarget = FindBestReachableRestStructure(pawn);
             if (restTarget is not null)
             {
                 if (existingJob is not null) CancelPawnJob(pawn, false, "preempt_rest");
@@ -465,6 +482,7 @@ public sealed partial class ColonySettlement2D
     {
         Structure2D? depot = FindPrimaryStructureOrNull(StructureKind.StockpileDepot);
         if (depot is null) return;
+        if (_jobs.IsTargetInBackoff(pawn.PawnId, depot.Id, _gameTick)) return;
         TryCommitJob(
             pawn,
             JobKind.DeliverCarriedCargo,
@@ -476,6 +494,58 @@ public sealed partial class ColonySettlement2D
             -1,
             requiredWorkTicks: 8,
             new JobScoreBreakdown(0.88f, 0.88f, 0.6f, 0.7f, 0.9f, 1.0f, "CA.Reason.DeliverCargo"));
+    }
+
+    private bool CanReachTargetTile(Inhabitant2D pawn, int targetTileX, int targetTileY, bool allowTargetTile, int targetEntityId)
+    {
+        if (targetEntityId >= 0 && _jobs.IsTargetInBackoff(pawn.PawnId, targetEntityId, _gameTick))
+        {
+            return false;
+        }
+
+        GridTile start = _navigation.FindNearestWalkableTile(pawn.X, pawn.Y);
+        if (_navigation.TryFindPathToEntity(start, new GridTile(targetTileX, targetTileY), allowTargetTile, _pathScratch, out _))
+        {
+            return true;
+        }
+
+        if (targetEntityId >= 0)
+        {
+            _jobs.MarkTargetUnreachable(pawn.PawnId, targetEntityId, _gameTick);
+        }
+
+        return false;
+    }
+
+    private Structure2D? FindReachableStructureFallback(Inhabitant2D pawn, params StructureKind[] preferenceOrder)
+    {
+        for (int k = 0; k < preferenceOrder.Length; k++)
+        {
+            StructureKind kind = preferenceOrder[k];
+            Structure2D? best = null;
+            float bestD2 = float.MaxValue;
+            for (int i = 0; i < _structures.Count; i++)
+            {
+                Structure2D s = _structures[i];
+                if (s.Kind != kind || s.IsBlueprint) continue;
+                if (_jobs.IsTargetInBackoff(pawn.PawnId, s.Id, _gameTick)) continue;
+                float dx = (s.TileX + 0.5f) - pawn.X;
+                float dy = (s.TileY + 0.5f) - pawn.Y;
+                float d2 = (dx * dx) + (dy * dy);
+                if (d2 < bestD2)
+                {
+                    bestD2 = d2;
+                    best = s;
+                }
+            }
+
+            if (best is not null && CanReachTargetTile(pawn, best.TileX, best.TileY, allowTargetTile: false, best.Id))
+            {
+                return best;
+            }
+        }
+
+        return null;
     }
 
     private void TryAssignRoutineOrManualJob(Inhabitant2D pawn, AutonomyOperatingMode operatingMode, bool isEmergencyStopped)
@@ -496,12 +566,19 @@ public sealed partial class ColonySettlement2D
             return;
         }
 
+        // Respect per-tick routine A* solve budget to eliminate tick-1 thundering-herd spikes on 30/50 pawns
+        if (_routineAStarBudgetRemaining <= 0)
+        {
+            return;
+        }
+
         // Guard watchtower when DefendPerimeter manual directive is active
         if (ManualWorkDirective == WorkDirectiveOverride.DefendPerimeter && pawn.ManualOrder == InhabitantManualOrder.Autonomous)
         {
             Structure2D? tower = FindNearestBuiltStructure(StructureKind.Watchtower, pawn.X, pawn.Y);
-            if (tower is not null)
+            if (tower is not null && !_jobs.IsTargetInBackoff(pawn.PawnId, tower.Id, _gameTick))
             {
+                _routineAStarBudgetRemaining--;
                 TryCommitJob(
                     pawn,
                     JobKind.GuardWatchtower,
@@ -517,25 +594,25 @@ public sealed partial class ColonySettlement2D
             }
         }
 
-        // Build bounded candidate set (max SimulationCatalog.MaxJobCandidatesPerEval)
-        var candidates = new List<JobCandidate>(SimulationCatalog.MaxJobCandidatesPerEval);
-        CollectJobCandidates(pawn, classicMode, candidates);
+        // Reuse pre-allocated scratch candidate list (zero per-tick heap allocation!)
+        _jobCandidatesScratch.Clear();
+        CollectJobCandidates(pawn, classicMode, _jobCandidatesScratch);
 
-        if (candidates.Count == 0)
+        if (_jobCandidatesScratch.Count == 0)
         {
             return;
         }
 
         // Deterministic sort by TotalScore descending (tie-break by TargetEntityId)
-        candidates.Sort(static (a, b) =>
+        _jobCandidatesScratch.Sort(static (a, b) =>
         {
             int cmp = b.Score.TotalScore.CompareTo(a.Score.TotalScore);
             return cmp != 0 ? cmp : a.TargetEntityId.CompareTo(b.TargetEntityId);
         });
 
-        for (int i = 0; i < candidates.Count; i++)
+        for (int i = 0; i < _jobCandidatesScratch.Count && _routineAStarBudgetRemaining > 0; i++)
         {
-            JobCandidate c = candidates[i];
+            JobCandidate c = _jobCandidatesScratch[i];
             if (c.Kind == JobKind.CookMeals)
             {
                 if (!_ledger.TryReserveFromAvailable(ResourceKind.RawFood, SimulationCatalog.HearthRecipeRawInputPortions, _gameTick, pawn.PawnId, "cook_reserve"))
@@ -543,6 +620,7 @@ public sealed partial class ColonySettlement2D
                     continue;
                 }
 
+                _routineAStarBudgetRemaining--;
                 if (TryCommitJob(
                     pawn,
                     c.Kind,
@@ -568,7 +646,8 @@ public sealed partial class ColonySettlement2D
             if (c.Kind == JobKind.HaulBlueprintMaterials)
             {
                 Structure2D? depot = FindPrimaryStructureOrNull(StructureKind.StockpileDepot);
-                if (depot is null) continue;
+                if (depot is null || _jobs.IsTargetInBackoff(pawn.PawnId, depot.Id, _gameTick)) continue;
+                _routineAStarBudgetRemaining--;
                 if (TryCommitJob(
                     pawn,
                     c.Kind,
@@ -591,6 +670,7 @@ public sealed partial class ColonySettlement2D
                 continue;
             }
 
+            _routineAStarBudgetRemaining--;
             if (TryCommitJob(
                 pawn,
                 c.Kind,
@@ -621,8 +701,8 @@ public sealed partial class ColonySettlement2D
         bool manualBuild = pawn.ManualOrder == InhabitantManualOrder.FocusBuild || ManualWorkDirective == WorkDirectiveOverride.BuildStructures;
         bool manualFood = ManualWorkDirective == WorkDirectiveOverride.FarmAndCook && pawn.ManualOrder == InhabitantManualOrder.Autonomous;
 
-        // 1. Cooking candidate(s) — high urgency when cooked meals low or food urgency active
-        if (!classicMode && !manualGather && !manualBuild && RawFoodPortions >= SimulationCatalog.HearthRecipeRawInputPortions)
+        // 1. Cooking candidate(s) — allowed in Classic when player sets FarmAndCook directive!
+        if ((!classicMode || manualFood) && !manualGather && !manualBuild && RawFoodPortions >= SimulationCatalog.HearthRecipeRawInputPortions)
         {
             int desiredCooked = Math.Max(12, living * 4);
             if (CookedMeals < desiredCooked || manualFood || ActiveWorkFocus == WorkFocusTarget.Cooking)
@@ -669,10 +749,10 @@ public sealed partial class ColonySettlement2D
 
                 if (!bp.HasAllMaterialsDelivered)
                 {
-                    int woodInTransit = _jobs.CountHaulInTransitForBlueprint(bp.Id, ResourceKind.Wood, pawn.PawnId);
-                    int stoneInTransit = _jobs.CountHaulInTransitForBlueprint(bp.Id, ResourceKind.Stone, pawn.PawnId);
-                    int availResWood = bp.ReservedWood - woodInTransit;
-                    int availResStone = bp.ReservedStone - stoneInTransit;
+                    int woodClaimedAtDepot = _jobs.CountHaulClaimedAtDepotForBlueprint(bp.Id, ResourceKind.Wood, pawn.PawnId);
+                    int stoneClaimedAtDepot = _jobs.CountHaulClaimedAtDepotForBlueprint(bp.Id, ResourceKind.Stone, pawn.PawnId);
+                    int availResWood = bp.ReservedWood - woodClaimedAtDepot;
+                    int availResStone = bp.ReservedStone - stoneClaimedAtDepot;
 
                     if (availResWood > 0 || availResStone > 0)
                     {
@@ -711,8 +791,8 @@ public sealed partial class ColonySettlement2D
             }
         }
 
-        // 3. Crop Harvesting & Sowing/Tending candidates
-        if (!classicMode && !manualGather && !manualBuild)
+        // 3. Crop Harvesting & Sowing/Tending candidates (allowed in Classic when player sets FarmAndCook directive!)
+        if ((!classicMode || manualFood) && !manualGather && !manualBuild)
         {
             int cropAdded = 0;
             for (int i = 0; i < _structures.Count && cropAdded < 6 && candidates.Count < SimulationCatalog.MaxJobCandidatesPerEval; i++)
@@ -774,7 +854,7 @@ public sealed partial class ColonySettlement2D
         }
 
         // 4. Gathering candidates (Timber, Finite Stone, Wild Berries)
-        if (!classicMode || manualGather)
+        if (!classicMode || manualGather || manualFood)
         {
             bool needRawUrgently = RawFoodPortions < living * 2 || reserveDays <= SimulationCatalog.FoodUrgencyEnterReserveDays || manualFood;
             bool needWood = WoodStockpile < Math.Max(120, living * 18) || manualGather || ActiveWorkFocus == WorkFocusTarget.MaterialGathering;
@@ -984,7 +1064,7 @@ public sealed partial class ColonySettlement2D
                 {
                     job.TargetTileX = rx;
                     job.TargetTileY = ry;
-                    pawn.PathNavVersion = -1;
+                    pawn.PathNeedsReplan = true;
                 }
             }
             else if (job.Kind == JobKind.TendWounded)
@@ -1002,7 +1082,25 @@ public sealed partial class ColonySettlement2D
                 {
                     job.TargetTileX = px;
                     job.TargetTileY = py;
-                    pawn.PathNavVersion = -1;
+                    pawn.PathNeedsReplan = true;
+                }
+            }
+            else if (job.Kind == JobKind.SocialRest)
+            {
+                Inhabitant2D? partner = FindInhabitantById(job.TargetEntityId);
+                if (partner is null || !partner.IsLiving)
+                {
+                    CancelPawnJob(pawn, false, "social_partner_gone");
+                    return;
+                }
+
+                int sx = Math.Clamp((int)MathF.Floor(partner.X), 0, MapWidth - 1);
+                int sy = Math.Clamp((int)MathF.Floor(partner.Y), 0, MapHeight - 1);
+                if (Math.Abs(sx - job.TargetTileX) >= 2 || Math.Abs(sy - job.TargetTileY) >= 2)
+                {
+                    job.TargetTileX = sx;
+                    job.TargetTileY = sy;
+                    pawn.PathNeedsReplan = true;
                 }
             }
 
@@ -1076,6 +1174,12 @@ public sealed partial class ColonySettlement2D
                 return;
             }
 
+            if (pawn.CarriedAmount > 0)
+            {
+                CancelPawnJob(pawn, false, "already_carrying");
+                return;
+            }
+
             int availReserved = job.ReservedResourceKind == ResourceKind.Wood ? bp.ReservedWood : bp.ReservedStone;
             int pickup = Math.Min(job.ReservedResourceAmount, availReserved);
             if (pickup <= 0 || !_ledger.TryMoveReservedToCarry(job.ReservedResourceKind, pickup, _gameTick, pawn.PawnId, "bp_haul_pickup"))
@@ -1104,7 +1208,7 @@ public sealed partial class ColonySettlement2D
 
         if (job.Kind == JobKind.DeliverCarriedCargo)
         {
-            DepositCarriedCargoToDepot(pawn);
+            DepositCarriedCargoToDepot(pawn, countAsFreshGather: false);
             CompletePawnJob(pawn, job);
             return;
         }
@@ -1136,7 +1240,7 @@ public sealed partial class ColonySettlement2D
         }
 
         // Normal gathered cargo delivered to StockpileDepot
-        DepositCarriedCargoToDepot(pawn);
+        DepositCarriedCargoToDepot(pawn, countAsFreshGather: true);
         CompletePawnJob(pawn, job);
     }
 
@@ -1144,15 +1248,15 @@ public sealed partial class ColonySettlement2D
     {
         pawn.Activity = MapJobKindToActivity(job.Kind, isDelivering: false);
 
-        // Work efficiency modifier from starvation/fatigue
+        // Work efficiency modifier from starvation, fatigue, and injury (honest CA-S01 A2 coupling)
         int workStep = 1;
         if (pawn.TicksWithoutFood >= SimulationCatalog.StarvationDamageGraceTicks && (_gameTick & 1L) == 1L)
         {
             workStep = 0; // 50% capacity when severely starving
         }
-        else if (pawn.Hunger <= 0.15f && (_gameTick % 4L) == 0L)
+        else if ((pawn.Hunger <= 0.15f || pawn.Energy <= 0.22f || pawn.Health < 0.65f) && (_gameTick % 4L) == 0L)
         {
-            workStep = 0; // 75% capacity when very hungry
+            workStep = 0; // 75% capacity when very hungry, fatigued, or injured
         }
 
         switch (job.Kind)
@@ -1208,6 +1312,15 @@ public sealed partial class ColonySettlement2D
                 if (partner is null || !partner.IsLiving)
                 {
                     CancelPawnJob(pawn, false, "social_partner_gone");
+                    return;
+                }
+
+                if (Distance(pawn.X, pawn.Y, partner.X, partner.Y) > 2.4f)
+                {
+                    job.TargetTileX = Math.Clamp((int)MathF.Floor(partner.X), 0, MapWidth - 1);
+                    job.TargetTileY = Math.Clamp((int)MathF.Floor(partner.Y), 0, MapHeight - 1);
+                    job.State = JobLifecycleState.Travel;
+                    if (!TryReplanPathForJob(pawn, job)) CancelPawnJob(pawn, unreachable: true, reason: "social_partner_unreachable");
                     return;
                 }
 
@@ -1279,6 +1392,15 @@ public sealed partial class ColonySettlement2D
                     return;
                 }
 
+                if (Distance(pawn.X, pawn.Y, patient.X, patient.Y) > 2.4f)
+                {
+                    job.TargetTileX = Math.Clamp((int)MathF.Floor(patient.X), 0, MapWidth - 1);
+                    job.TargetTileY = Math.Clamp((int)MathF.Floor(patient.Y), 0, MapHeight - 1);
+                    job.State = JobLifecycleState.Travel;
+                    if (!TryReplanPathForJob(pawn, job)) CancelPawnJob(pawn, unreachable: true, reason: "patient_unreachable");
+                    return;
+                }
+
                 job.CompletedWorkTicks++;
                 pawn.TaskProgress = job.WorkProgress;
                 if (job.CompletedWorkTicks >= job.RequiredWorkTicks)
@@ -1288,7 +1410,7 @@ public sealed partial class ColonySettlement2D
                     patient.NeedsMedicalTending = false;
                     patient.Health = Math.Min(1.0f, patient.Health + (usedMed ? SimulationCatalog.MedicalTendHealWithMedicine : SimulationCatalog.MedicalTendHealFieldBandage));
                     TotalWoundsTended++;
-                    GrantSkillXp(pawn, () => pawn.Skills.MedicalXp, x => pawn.Skills.MedicalXp = x, () => pawn.Skills.Medical, v => pawn.Skills.Medical = v, 24.0f);
+                    GrantSkillXp(pawn, SkillKind.Medical, 24.0f);
                     pawn.AppendPersonalHistory(_gameTick, "CA.History.Tended", partnerEn: patient.DisplayNameEn, partnerRu: patient.DisplayNameRu);
                     SpawnCue(patient.X, patient.Y, 0xFF81C784, "CA.Demo.Cue.Tended", 1);
                     _chronicle.Record(
@@ -1319,7 +1441,7 @@ public sealed partial class ColonySettlement2D
                     job.TargetTileX = Math.Clamp((int)MathF.Floor(raider.X), 0, MapWidth - 1);
                     job.TargetTileY = Math.Clamp((int)MathF.Floor(raider.Y), 0, MapHeight - 1);
                     job.State = JobLifecycleState.Travel;
-                    TryReplanPathForJob(pawn, job);
+                    if (!TryReplanPathForJob(pawn, job)) CancelPawnJob(pawn, unreachable: true, reason: "raider_unreachable");
                     return;
                 }
 
@@ -1328,7 +1450,7 @@ public sealed partial class ColonySettlement2D
                 pawn.TaskProgress = Math.Clamp(1.0f - raider.Health, 0.0f, 1.0f);
                 if (raider.Health <= 0.0f)
                 {
-                    GrantSkillXp(pawn, () => pawn.Skills.DefenseXp, x => pawn.Skills.DefenseXp = x, () => pawn.Skills.Defense, v => pawn.Skills.Defense = v, 20.0f);
+                    GrantSkillXp(pawn, SkillKind.Defense, 20.0f);
                     CompletePawnJob(pawn, job);
                 }
 
@@ -1366,7 +1488,7 @@ public sealed partial class ColonySettlement2D
                         job.ReservedResourceAmount = 0;
                         int outMeals = SimulationCatalog.HearthRecipeCookedOutputPortions;
                         _ledger.ProduceToAvailable(ResourceKind.CookedMeal, outMeals, _gameTick, job.TargetEntityId, "cook_output");
-                        GrantSkillXp(pawn, () => pawn.Skills.CookingXp, x => pawn.Skills.CookingXp = x, () => pawn.Skills.Cooking, v => pawn.Skills.Cooking = v, 14.0f);
+                        GrantSkillXp(pawn, SkillKind.Cooking, 14.0f);
                         SpawnCue(pawn.X, pawn.Y - 0.3f, 0xFFFFB74D, "CA.Demo.Cue.Meals", outMeals);
                     }
 
@@ -1383,6 +1505,7 @@ public sealed partial class ColonySettlement2D
                 pawn.TaskProgress = job.WorkProgress;
                 if (job.CompletedWorkTicks >= job.RequiredWorkTicks)
                 {
+                    if (pawn.CarriedAmount > 0) { CancelPawnJob(pawn, false, "already_carrying"); return; }
                     plot.GrowthProgress = 0.0f;
                     plot.IsSown = false;
                     plot.IsTendedThisCycle = false;
@@ -1390,7 +1513,7 @@ public sealed partial class ColonySettlement2D
                     _ledger.ProduceToCarry(ResourceKind.RawFood, yield, _gameTick, pawn.PawnId, "crop_harvest");
                     pawn.CarriedCargo = CargoKind.RawFood;
                     pawn.CarriedAmount = yield;
-                    GrantSkillXp(pawn, () => pawn.Skills.FarmingXp, x => pawn.Skills.FarmingXp = x, () => pawn.Skills.Farming, v => pawn.Skills.Farming = v, 14.0f);
+                    GrantSkillXp(pawn, SkillKind.Farming, 14.0f);
                     TransitionToDepotDelivery(pawn, job);
                 }
 
@@ -1414,10 +1537,10 @@ public sealed partial class ColonySettlement2D
                     else
                     {
                         plot.IsTendedThisCycle = true;
-                        plot.GrowthProgress = Math.Min(0.92f, plot.GrowthProgress + 0.08f);
+                        plot.GrowthProgress = Math.Min(0.92f, plot.GrowthProgress + SimulationCatalog.CropTendGrowthBonus);
                     }
 
-                    GrantSkillXp(pawn, () => pawn.Skills.FarmingXp, x => pawn.Skills.FarmingXp = x, () => pawn.Skills.Farming, v => pawn.Skills.Farming = v, 10.0f);
+                    GrantSkillXp(pawn, SkillKind.Farming, 10.0f);
                     CompletePawnJob(pawn, job);
                 }
 
@@ -1457,9 +1580,26 @@ public sealed partial class ColonySettlement2D
                     bp.Integrity = 1.0f;
                     TotalStructuresBuilt++;
                     RebuildNavigationGrid();
+                    // Relocate any living inhabitant standing on the newly solid footprint to an adjacent walkable tile
+                    if (SimulationCatalog.GetStructureSpec(bp.Kind).BlocksTraversal)
+                    {
+                        for (int k = 0; k < _inhabitants.Count; k++)
+                        {
+                            Inhabitant2D other = _inhabitants[k];
+                            if (!other.IsLiving) continue;
+                            if ((int)MathF.Floor(other.X) == bp.TileX && (int)MathF.Floor(other.Y) == bp.TileY)
+                            {
+                                GridTile safe = _navigation.FindNearestWalkableTile(other.X, other.Y);
+                                other.X = safe.X + 0.5f;
+                                other.Y = safe.Y + 0.5f;
+                                other.PathNeedsReplan = true;
+                            }
+                        }
+                    }
+
                     TerrainLayoutVersion++;
                     pawn.Mood = Math.Min(1.0f, pawn.Mood + 0.05f);
-                    GrantSkillXp(pawn, () => pawn.Skills.ConstructionXp, x => pawn.Skills.ConstructionXp = x, () => pawn.Skills.Construction, v => pawn.Skills.Construction = v, 24.0f);
+                    GrantSkillXp(pawn, SkillKind.Construction, 24.0f);
                     pawn.AppendPersonalHistory(_gameTick, "CA.History.BuiltStructure");
                     SpawnCue(bp.TileX + 0.5f, bp.TileY + 0.5f, 0xFFFFD54F, "CA.Demo.Cue.Built", 1);
 
@@ -1502,6 +1642,7 @@ public sealed partial class ColonySettlement2D
                 pawn.TaskProgress = job.WorkProgress;
                 if (job.CompletedWorkTicks >= job.RequiredWorkTicks)
                 {
+                    if (pawn.CarriedAmount > 0) { CancelPawnJob(pawn, false, "already_carrying"); return; }
                     int batch = node.Kind switch
                     {
                         ResourceNodeKind.TimberTree => SimulationCatalog.TimberChopBatchSize,
@@ -1529,7 +1670,7 @@ public sealed partial class ColonySettlement2D
                     _ledger.ProduceToCarry(res, harvest, _gameTick, pawn.PawnId, "gather_node");
                     pawn.CarriedCargo = InventoryLedger.ResourceToCargo(res);
                     pawn.CarriedAmount = harvest;
-                    GrantSkillXp(pawn, () => pawn.Skills.GatheringXp, x => pawn.Skills.GatheringXp = x, () => pawn.Skills.Gathering, v => pawn.Skills.Gathering = v, 14.0f);
+                    GrantSkillXp(pawn, SkillKind.Gathering, 14.0f);
                     TransitionToDepotDelivery(pawn, job);
                 }
 
@@ -1555,6 +1696,7 @@ public sealed partial class ColonySettlement2D
         job.TargetTileY = depot.TileY;
         job.AllowTargetTile = false;
         job.State = JobLifecycleState.Deliver;
+        pawn.AssignedEntityId = depot.Id;
         pawn.TaskProgress = 0.0f;
         pawn.Activity = InhabitantActivity.Hauling;
 
@@ -1564,7 +1706,7 @@ public sealed partial class ColonySettlement2D
         }
     }
 
-    private void DepositCarriedCargoToDepot(Inhabitant2D pawn)
+    private void DepositCarriedCargoToDepot(Inhabitant2D pawn, bool countAsFreshGather)
     {
         if (pawn.CarriedCargo == CargoKind.None || pawn.CarriedAmount <= 0) return;
 
@@ -1572,15 +1714,19 @@ public sealed partial class ColonySettlement2D
         ResourceKind res = InventoryLedger.CargoToResource(pawn.CarriedCargo);
         if (_ledger.TryDeliverCarryToAvailable(res, amount, _gameTick, pawn.PawnId, "depot_deliver"))
         {
-            TotalResourcesGathered += amount;
-            (uint color, string key) = res switch
+            if (countAsFreshGather)
             {
-                ResourceKind.Wood => (0xFFBCAA94U, "CA.Demo.Cue.Wood"),
-                ResourceKind.Stone => (0xFFB0BEC5U, "CA.Demo.Cue.Stone"),
-                ResourceKind.RawFood => (0xFFA5D6A7U, "CA.Demo.Cue.Food"),
-                _ => (0xFFFFB74DU, "CA.Demo.Cue.Meals"),
-            };
-            SpawnCue(pawn.X, pawn.Y, color, key, amount);
+                TotalResourcesGathered += amount;
+                (uint color, string key) = res switch
+                {
+                    ResourceKind.Wood => (0xFFBCAA94U, "CA.Demo.Cue.Wood"),
+                    ResourceKind.Stone => (0xFFB0BEC5U, "CA.Demo.Cue.Stone"),
+                    ResourceKind.RawFood => (0xFFA5D6A7U, "CA.Demo.Cue.Food"),
+                    _ => (0xFFFFB74DU, "CA.Demo.Cue.Meals"),
+                };
+                SpawnCue(pawn.X, pawn.Y, color, key, amount);
+            }
+
             pawn.CarriedCargo = CargoKind.None;
             pawn.CarriedAmount = 0;
         }
@@ -1653,13 +1799,17 @@ public sealed partial class ColonySettlement2D
         }
         else
         {
-            if (pawn.PathNavVersion != _navigation.NavVersion)
+            if (pawn.PathNeedsReplan ||
+                (pawn.PathNavVersion != _navigation.NavVersion && !_navigation.IsRemainingPathStillClear(pawn.ActivePath, pawn.PathCursor)) ||
+                !_navigation.IsWalkable(pawn.ActivePath[pawn.PathCursor].X, pawn.ActivePath[pawn.PathCursor].Y))
             {
                 pawn.ActivePath.Clear();
                 pawn.PathCursor = 0;
+                pawn.PathNeedsReplan = false;
                 return;
             }
 
+            pawn.PathNavVersion = _navigation.NavVersion;
             StepWaypointRaw(pawn, 0.052f);
         }
     }
@@ -1673,7 +1823,21 @@ public sealed partial class ColonySettlement2D
 
     private PathFollowResult StepAlongActivePath(Inhabitant2D pawn, ActiveJob2D job, float speedPerTick)
     {
-        if (pawn.PathNavVersion != _navigation.NavVersion || pawn.ActivePath.Count == 0)
+        bool needsReplan = pawn.PathNeedsReplan || pawn.ActivePath.Count == 0;
+        if (!needsReplan && pawn.PathNavVersion != _navigation.NavVersion)
+        {
+            // O(pathLen) check: avoid global A* stampede when an unrelated tile changed elsewhere on the map!
+            if (_navigation.IsRemainingPathStillClear(pawn.ActivePath, pawn.PathCursor))
+            {
+                pawn.PathNavVersion = _navigation.NavVersion;
+            }
+            else
+            {
+                needsReplan = true;
+            }
+        }
+
+        if (needsReplan)
         {
             if (!TryReplanPathForJob(pawn, job))
             {
@@ -1681,27 +1845,40 @@ public sealed partial class ColonySettlement2D
             }
         }
 
-        if (pawn.PathCursor >= pawn.ActivePath.Count)
+        if (pawn.PathCursor < pawn.ActivePath.Count)
         {
-            return PathFollowResult.Arrived;
+            GridTile wp = pawn.ActivePath[pawn.PathCursor];
+            if (!_navigation.IsWalkable(wp.X, wp.Y))
+            {
+                if (!TryReplanPathForJob(pawn, job))
+                {
+                    return PathFollowResult.BlockedUnreachable;
+                }
+            }
         }
 
-        GridTile wp = pawn.ActivePath[pawn.PathCursor];
-        if (!_navigation.IsWalkable(wp.X, wp.Y))
+        bool reachedEndOfSegment = pawn.PathCursor >= pawn.ActivePath.Count || StepWaypointRaw(pawn, speedPerTick);
+        if (!reachedEndOfSegment)
+        {
+            return PathFollowResult.Moving;
+        }
+
+        // Verify actual proximity to the goal tile so >128-waypoint paths chain segments instead of arriving remotely!
+        int curTileX = Math.Clamp((int)MathF.Floor(pawn.X), 0, MapWidth - 1);
+        int curTileY = Math.Clamp((int)MathF.Floor(pawn.Y), 0, MapHeight - 1);
+        int manhattan = Math.Abs(curTileX - job.TargetTileX) + Math.Abs(curTileY - job.TargetTileY);
+        bool closeEnough = job.AllowTargetTile ? manhattan <= 1 : (Math.Abs(curTileX - job.TargetTileX) <= 1 && Math.Abs(curTileY - job.TargetTileY) <= 1 && manhattan <= 2);
+        if (!closeEnough)
         {
             if (!TryReplanPathForJob(pawn, job))
             {
                 return PathFollowResult.BlockedUnreachable;
             }
 
-            if (pawn.PathCursor >= pawn.ActivePath.Count)
-            {
-                return PathFollowResult.Arrived;
-            }
+            return PathFollowResult.Moving;
         }
 
-        bool finished = StepWaypointRaw(pawn, speedPerTick);
-        return finished ? PathFollowResult.Arrived : PathFollowResult.Moving;
+        return PathFollowResult.Arrived;
     }
 
     private bool StepWaypointRaw(Inhabitant2D pawn, float speedPerTick)
@@ -1775,6 +1952,7 @@ public sealed partial class ColonySettlement2D
         // Skip waypoint 0 if we are already standing on that tile and there is a next step
         pawn.PathCursor = (waypoints.Count > 1 && Distance(pawn.X, pawn.Y, waypoints[0].X + 0.5f, waypoints[0].Y + 0.5f) < 0.45f) ? 1 : 0;
         pawn.PathNavVersion = _navigation.NavVersion;
+        pawn.PathNeedsReplan = false;
         if (pawn.PathCursor < waypoints.Count)
         {
             pawn.TargetX = waypoints[pawn.PathCursor].X + 0.5f;
@@ -1782,19 +1960,13 @@ public sealed partial class ColonySettlement2D
         }
     }
 
-    private void GrantSkillXp(Inhabitant2D pawn, Func<float> getXp, Action<float> setXp, Func<int> getter, Action<int> setter, float xpGain)
+    private void GrantSkillXp(Inhabitant2D pawn, SkillKind skillKind, float xpGain)
     {
         float mult = pawn.HasTrait(PioneerTrait.Adaptable) ? 1.20f : 1.0f;
-        float xp = getXp() + (xpGain * mult);
-        int curLevel = getter();
-        if (xp >= 100.0f && curLevel < 10)
+        if (pawn.Skills.AddXp(skillKind, xpGain * mult, out int newLevel))
         {
-            xp -= 100.0f;
-            setter(curLevel + 1);
-            pawn.AppendPersonalHistory(_gameTick, "CA.History.SkillUp", paramA: curLevel + 1);
+            pawn.AppendPersonalHistory(_gameTick, "CA.History.SkillUp", paramA: newLevel);
         }
-
-        setXp(xp);
     }
 
     private FireHazard2D? FindBestReachableFire(Inhabitant2D pawn)
@@ -1830,28 +2002,55 @@ public sealed partial class ColonySettlement2D
         return best;
     }
 
-    private Structure2D? FindBestRestStructure(Inhabitant2D pawn)
+    private Structure2D? FindBestReachableRestStructure(Inhabitant2D pawn)
     {
         if (pawn.IsBleedingCritically)
         {
             Structure2D? med = FindPrimaryStructureOrNull(StructureKind.MedicalTent);
-            if (med is not null) return med;
+            if (med is not null && CanReachTargetTile(pawn, med.TileX, med.TileY, allowTargetTile: false, med.Id))
+            {
+                return med;
+            }
         }
 
-        // Prefer a ShelterCabin with an unreserved bed slot!
+        // Prefer a reachable ShelterCabin with an unreserved bed slot!
+        int bedCap = SimulationCatalog.GetStructureSpec(StructureKind.ShelterCabin).BedCapacity;
         Structure2D? bestCabin = null;
         float bestDist = float.MaxValue;
-        int bedCap = SimulationCatalog.GetStructureSpec(StructureKind.ShelterCabin).BedCapacity;
         for (int i = 0; i < _structures.Count; i++)
         {
             Structure2D s = _structures[i];
             if (s.Kind != StructureKind.ShelterCabin || s.IsBlueprint) continue;
+            if (_jobs.IsTargetInBackoff(pawn.PawnId, s.Id, _gameTick)) continue;
             if (!_jobs.HasCapacity(JobReservationSlotKind.BedSlot, s.Id, bedCap, pawn.PawnId)) continue;
             float d = Distance(pawn.X, pawn.Y, s.TileX + 0.5f, s.TileY + 0.5f);
             if (d < bestDist) { bestDist = d; bestCabin = s; }
         }
 
-        return bestCabin ?? FindPrimaryStructureOrNull(StructureKind.HearthKitchen) ?? FindPrimaryStructureOrNull(StructureKind.StockpileDepot);
+        if (bestCabin is not null && CanReachTargetTile(pawn, bestCabin.TileX, bestCabin.TileY, allowTargetTile: false, bestCabin.Id))
+        {
+            return bestCabin;
+        }
+
+        return FindReachableStructureFallback(pawn, StructureKind.HearthKitchen, StructureKind.StockpileDepot, StructureKind.MedicalTent);
+    }
+
+    private Raider2D? FindNearestReachableRaider(Inhabitant2D pawn)
+    {
+        Raider2D? best = null;
+        float bestD2 = float.MaxValue;
+        for (int i = 0; i < _raiders.Count; i++)
+        {
+            Raider2D r = _raiders[i];
+            if (r.Health <= 0.0f) continue;
+            if (_jobs.IsTargetInBackoff(pawn.PawnId, r.Id, _gameTick)) continue;
+            float dx = r.X - pawn.X;
+            float dy = r.Y - pawn.Y;
+            float d2 = (dx * dx) + (dy * dy);
+            if (d2 < bestD2) { bestD2 = d2; best = r; }
+        }
+
+        return best;
     }
 
     private Inhabitant2D? FindNearbySocialPartner(Inhabitant2D pawn)

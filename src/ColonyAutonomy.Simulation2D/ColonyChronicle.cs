@@ -260,8 +260,9 @@ public sealed class ColonyChronicle
             int start = Math.Max(0, savedRecent.Count - MaxEntries);
             for (int i = start; i < savedRecent.Count; i++)
             {
+                if (savedRecent[i] is null) continue;
                 ChronicleEntry copy = savedRecent[i].Clone();
-                copy.GameTick *= scale;
+                copy.GameTick = checked(Math.Max(0L, copy.GameTick) * scale);
                 _entries.Add(copy);
                 if (copy.Id >= _nextId) _nextId = copy.Id + 1;
             }
@@ -272,8 +273,9 @@ public sealed class ColonyChronicle
             int start = Math.Max(0, savedMilestones.Count - MaxDurableMilestones);
             for (int i = start; i < savedMilestones.Count; i++)
             {
+                if (savedMilestones[i] is null) continue;
                 ChronicleEntry copy = savedMilestones[i].Clone();
-                copy.GameTick *= scale;
+                copy.GameTick = checked(Math.Max(0L, copy.GameTick) * scale);
                 _durableMilestones.Add(copy);
                 if (copy.Id >= _nextId) _nextId = copy.Id + 1;
             }
@@ -379,8 +381,8 @@ public sealed class ColonyChronicle
         DayTimePhase phase = hour switch
         {
             >= 5 and < 8 => DayTimePhase.Dawn,
-            >= 8 and < 13 => DayTimePhase.Morning,
-            >= 13 and < 18 => DayTimePhase.Afternoon,
+            >= 8 and < 12 => DayTimePhase.Morning,
+            >= 12 and < 18 => DayTimePhase.Afternoon,
             >= 18 and < 21 => DayTimePhase.Dusk,
             _ => DayTimePhase.Night,
         };
@@ -518,14 +520,16 @@ public sealed class ColonyChronicle
         // Urgent food shortage takes top non-combat attention when below critical threshold (<= 1.0 day)
         if (reserveDays <= SimulationCatalog.FoodCriticalReserveDays)
         {
-            Structure2D hearth = world.FindPrimaryStructureOrNull(StructureKind.HearthKitchen) ?? world.Structures[0];
+            Structure2D? hearth = world.FindPrimaryStructureOrNull(StructureKind.HearthKitchen) ?? (world.Structures.Count > 0 ? world.Structures[0] : null);
+            float fx = hearth is not null ? hearth.TileX + 0.5f : hubX;
+            float fy = hearth is not null ? hearth.TileY + 0.5f : hubY;
             return new ColonyCausalSummary(
                 goalKey, "CA.Causal.Try.SecureFood", "CA.Causal.Why.FoodCritical",
                 world.CookedMeals, world.RawFoodPortions,
                 "CA.Causal.State.CrisisResponding",
                 Math.Clamp((int)MathF.Round((reserveDays / SimulationCatalog.FoodUrgencyExitReserveDays) * 100f), 0, 100),
                 IsCrisis: true, IsBlocked: world.CookedMeals == 0 && world.RawFoodPortions == 0, HasManualOverride: false,
-                bld, gath, farm, cook, emg, rest, idle, hearth.TileX + 0.5f, hearth.TileY + 0.5f, reserveDays);
+                bld, gath, farm, cook, emg, rest, idle, fx, fy, reserveDays);
         }
 
         // Active blueprint construction in progress
@@ -596,14 +600,16 @@ public sealed class ColonyChronicle
 
         if (world.FoodUrgencyActive || reserveDays < SimulationCatalog.FoodUrgencyExitReserveDays)
         {
-            Structure2D hearth = world.FindPrimaryStructureOrNull(StructureKind.HearthKitchen) ?? world.Structures[0];
+            Structure2D? hearth = world.FindPrimaryStructureOrNull(StructureKind.HearthKitchen) ?? (world.Structures.Count > 0 ? world.Structures[0] : null);
+            float fx = hearth is not null ? hearth.TileX + 0.5f : hubX;
+            float fy = hearth is not null ? hearth.TileY + 0.5f : hubY;
             return new ColonyCausalSummary(
                 goalKey, "CA.Causal.Try.SecureFood", "CA.Causal.Why.FoodBuffer",
                 world.CookedMeals, (int)MathF.Round(reserveDays),
                 "CA.Causal.State.ActiveWork",
                 Math.Clamp((int)MathF.Round((reserveDays / 5.0f) * 100f), 0, 100),
                 IsCrisis: false, IsBlocked: false, HasManualOverride: false,
-                bld, gath, farm, cook, emg, rest, idle, hearth.TileX + 0.5f, hearth.TileY + 0.5f, reserveDays);
+                bld, gath, farm, cook, emg, rest, idle, fx, fy, reserveDays);
         }
 
         if (policy.PrimaryProfile == ProfileId.MilitaryPower && world.ComputePerimeterDefenseReadiness() < 0.85f)

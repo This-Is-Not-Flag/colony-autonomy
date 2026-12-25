@@ -38,6 +38,8 @@ public sealed partial class ColonySettlement2D : IGameWorldReader, IMainThreadAc
     private readonly InventoryLedger _ledger = new();
     private readonly JobCoordinator2D _jobs = new();
     private readonly List<GridTile> _pathScratch = new(WorldNavigation2D.MaxPathWaypoints);
+    private readonly List<JobCandidate> _jobCandidatesScratch = new(SimulationCatalog.MaxJobCandidatesPerEval);
+    private int _routineAStarBudgetRemaining;
 
     private bool _foodUrgencyActive;
     private bool _foodShortageActive;
@@ -858,10 +860,14 @@ public sealed partial class ColonySettlement2D : IGameWorldReader, IMainThreadAc
         // 7. Update food reserve hysteresis state (enter <= 2.0d, critical <= 1.0d, release >= 3.2d)
         UpdateFoodUrgencyHysteresis();
 
-        // 8. Step every living inhabitant (metabolism, mortality, A* pathing, job reservation & execution)
-        for (int i = 0; i < _inhabitants.Count; i++)
+        // 8. Step every living inhabitant (metabolism, mortality, bounded A* budget, job reservation & execution)
+        // Rotate starting index deterministically by tick so per-tick routine A* budget serves all pawns fairly without tick-1 spikes.
+        _routineAStarBudgetRemaining = SimulationCatalog.MaxNewRoutineAStarSolvesPerTick;
+        int pawnCount = _inhabitants.Count;
+        int startIndex = pawnCount > 0 ? (int)(_gameTick % pawnCount) : 0;
+        for (int offset = 0; offset < pawnCount; offset++)
         {
-            Inhabitant2D pawn = _inhabitants[i];
+            Inhabitant2D pawn = _inhabitants[(startIndex + offset) % pawnCount];
             if (!pawn.IsLiving) continue;
             StepInhabitant(pawn, operatingMode, isEmergencyStopped);
         }
@@ -950,9 +956,9 @@ public sealed partial class ColonySettlement2D : IGameWorldReader, IMainThreadAc
             int px = Math.Clamp((int)MathF.Floor(p.X), 0, MapWidth - 1);
             int py = Math.Clamp((int)MathF.Floor(p.Y), 0, MapHeight - 1);
             TerrainKind tile = GetTerrain(px, py);
-            if (!SimulationCatalog.IsTerrainWalkable(tile))
+            if (!SimulationCatalog.IsTerrainWalkable(tile) || !_navigation.IsWalkable(px, py))
             {
-                errorDetail = $"Living inhabitant {p.PawnId} stands on impassable terrain {tile} at ({px},{py}).";
+                errorDetail = $"Living inhabitant {p.PawnId} stands on impassable tile {tile} at ({px},{py}).";
                 return false;
             }
         }
@@ -1007,7 +1013,8 @@ public sealed partial class ColonySettlement2D : IGameWorldReader, IMainThreadAc
         if (bpReservedWood + jobReserved[(int)ResourceKind.Wood] != _ledger.GetReserved(ResourceKind.Wood) ||
             bpReservedStone + jobReserved[(int)ResourceKind.Stone] != _ledger.GetReserved(ResourceKind.Stone) ||
             jobReserved[(int)ResourceKind.RawFood] != _ledger.GetReserved(ResourceKind.RawFood) ||
-            jobReserved[(int)ResourceKind.CookedMeal] != _ledger.GetReserved(ResourceKind.CookedMeal))
+            jobReserved[(int)ResourceKind.CookedMeal] != _ledger.GetReserved(ResourceKind.CookedMeal) ||
+            jobReserved[(int)ResourceKind.Medicine] != _ledger.GetReserved(ResourceKind.Medicine))
         {
             errorDetail = "Reserved ledger buckets do not reconcile with active blueprints and jobs.";
             return false;
@@ -1015,7 +1022,9 @@ public sealed partial class ColonySettlement2D : IGameWorldReader, IMainThreadAc
 
         if (bpDeliveredWood != _ledger.GetInProgress(ResourceKind.Wood) ||
             bpDeliveredStone != _ledger.GetInProgress(ResourceKind.Stone) ||
-            jobInProgress[(int)ResourceKind.RawFood] != _ledger.GetInProgress(ResourceKind.RawFood))
+            jobInProgress[(int)ResourceKind.RawFood] != _ledger.GetInProgress(ResourceKind.RawFood) ||
+            jobInProgress[(int)ResourceKind.CookedMeal] != _ledger.GetInProgress(ResourceKind.CookedMeal) ||
+            jobInProgress[(int)ResourceKind.Medicine] != _ledger.GetInProgress(ResourceKind.Medicine))
         {
             errorDetail = "InProgress ledger buckets do not reconcile with blueprints and cooking workstations.";
             return false;
@@ -1171,10 +1180,13 @@ public sealed partial class ColonySettlement2D : IGameWorldReader, IMainThreadAc
     public ColonyStateSnapshot CaptureSnapshotSlice(int maxEntitiesToScan)
     {
         SyncRosterScratch();
-        int scanned = _observer.ScanSlice(_rosterScratch, maxEntitiesToScan, _gameTick, RealizedToTargetTpsRatio);
+        // Complete a deterministic single-pass roster scan for settlement sizes <= 64 so continuous runs
+        // and save/reload restores never diverge on IncrementalColonistObserver cursor phase.
+        int effectiveSlice = _rosterScratch.Length <= 64 ? Math.Max(maxEntitiesToScan, _rosterScratch.Length) : maxEntitiesToScan;
+        int scanned = _observer.ScanSlice(_rosterScratch, effectiveSlice, _gameTick, RealizedToTargetTpsRatio);
         if (!_observer.HasCompletedAtLeastOneCycle)
         {
-            PrimeObserverFullCycle(maxEntitiesToScan);
+            PrimeObserverFullCycle(effectiveSlice);
         }
 
         _generationValue = checked(_generationValue + 1UL);
@@ -1519,8 +1531,9 @@ public sealed partial class ColonySettlement2D : IGameWorldReader, IMainThreadAc
 
     private void TopUpBlueprintReservations(Structure2D bp)
     {
-        int woodInTransit = _jobs.CountHaulInTransitForBlueprint(bp.Id, ResourceKind.Wood);
-        int woodAccounted = bp.DeliveredWood + bp.ReservedWood + woodInTransit;
+        // Only count materials already picked up and carried in Deliver state (ReservedWood was already decremented on pickup).
+        int woodCarried = _jobs.CountHaulCarriedForBlueprint(bp.Id, ResourceKind.Wood);
+        int woodAccounted = bp.DeliveredWood + bp.ReservedWood + woodCarried;
         if (woodAccounted < bp.RequiredWood)
         {
             int deficit = bp.RequiredWood - woodAccounted;
@@ -1531,8 +1544,8 @@ public sealed partial class ColonySettlement2D : IGameWorldReader, IMainThreadAc
             }
         }
 
-        int stoneInTransit = _jobs.CountHaulInTransitForBlueprint(bp.Id, ResourceKind.Stone);
-        int stoneAccounted = bp.DeliveredStone + bp.ReservedStone + stoneInTransit;
+        int stoneCarried = _jobs.CountHaulCarriedForBlueprint(bp.Id, ResourceKind.Stone);
+        int stoneAccounted = bp.DeliveredStone + bp.ReservedStone + stoneCarried;
         if (stoneAccounted < bp.RequiredStone)
         {
             int deficit = bp.RequiredStone - stoneAccounted;
@@ -1685,18 +1698,21 @@ public sealed partial class ColonySettlement2D : IGameWorldReader, IMainThreadAc
             SimulationCatalog.PioneerArchetypeSpec arch = SimulationCatalog.StarterSixArchetypes[i % SimulationCatalog.StarterSixArchetypes.Length];
             string en;
             string ru;
+            bool isFemale;
             if (i < SimulationCatalog.StarterSixArchetypes.Length)
             {
                 en = arch.NameEn;
                 ru = arch.NameRu;
+                isFemale = arch.IsFemale;
             }
             else
             {
                 int extIdx = (i - SimulationCatalog.StarterSixArchetypes.Length) % SimulationCatalog.ExtendedPioneerNames.Length;
                 int cohort = ((i - SimulationCatalog.StarterSixArchetypes.Length) / SimulationCatalog.ExtendedPioneerNames.Length) + 1;
-                (string baseEn, string baseRu) = SimulationCatalog.ExtendedPioneerNames[extIdx];
+                (string baseEn, string baseRu, bool extFemale) = SimulationCatalog.ExtendedPioneerNames[extIdx];
                 en = cohort == 1 ? baseEn : $"{baseEn} {cohort}";
                 ru = cohort == 1 ? baseRu : $"{baseRu} {cohort}";
+                isFemale = extFemale;
             }
 
             float angle = (i / (float)Math.Max(1, count)) * 6.283185f;
@@ -1721,6 +1737,7 @@ public sealed partial class ColonySettlement2D : IGameWorldReader, IMainThreadAc
                 NameKey = $"pioneer_{i}",
                 DisplayNameEn = en,
                 DisplayNameRu = ru,
+                IsFemale = isFemale,
                 RoleTitleKey = arch.RoleTitleKey,
                 RoleColorIndex = arch.RoleColorIndex,
                 X = walkable.X + 0.5f,

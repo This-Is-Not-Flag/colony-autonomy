@@ -434,13 +434,14 @@ public sealed class S01ASimulationGateTests
             Assert.True(session.World.LastStartReachability.IsValid, $"Seed {seed} start invalid: {session.World.LastStartReachability.FailureDetail}");
 
             int day18Meals = -1;
-            int day18Tick = 18 * SimulationCatalog.TicksPerDay;
+            float day18Reserve = -1.0f;
             for (int day = 1; day <= targetDays; day++)
             {
                 session.StepExactTicks(SimulationCatalog.TicksPerDay);
                 if (day == 18)
                 {
                     day18Meals = session.World.CookedMeals;
+                    day18Reserve = session.World.ComputeUsableFoodReserveDays();
                 }
 
                 if (day == 15 || day == 30)
@@ -450,7 +451,8 @@ public sealed class S01ASimulationGateTests
             }
 
             Assert.Equal(totalTicks, session.World.GameTick);
-            Assert.True(day18Tick > 0);
+            Assert.True(day18Meals >= 6, $"Seed {seed} Day-18 cooked meals regression: {day18Meals}.");
+            Assert.True(day18Reserve >= 1.8f, $"Seed {seed} Day-18 reserve regression: {day18Reserve:F2}d.");
             float reserveDays = session.World.ComputeUsableFoodReserveDays();
             bool passed = session.World.LivingColonistCount == 6 &&
                           session.World.TotalColonistDeaths == 0 &&

@@ -49,17 +49,20 @@ public sealed partial class ColonySettlement2D
         doc.TotalRaidersRepelled = TotalRaidersRepelled;
         doc.TotalResourcesGathered = TotalResourcesGathered;
         doc.TotalColonistDeaths = TotalColonistDeaths;
+        doc.TotalAcceptedActions = TotalAcceptedActions;
+        doc.TotalRejectedActions = TotalRejectedActions;
         doc.NextEntityId = _nextEntityId;
 
         doc.InventoryBuckets = _ledger.ExportBuckets();
         doc.ActiveJobs = _jobs.ExportSnapshot();
+        doc.UnreachableBackoffs = _jobs.ExportBackoffs(_gameTick);
         doc.NextJobId = _jobs.NextJobId;
         doc.TotalJobsCreated = _jobs.TotalJobsCreated;
         doc.TotalJobsCompleted = _jobs.TotalJobsCompleted;
         doc.TotalJobsCancelled = _jobs.TotalJobsCancelled;
         doc.TotalJobsFailedUnreachable = _jobs.TotalJobsFailedUnreachable;
 
-        doc.Inhabitants = CloneInhabitants(_inhabitants);
+        doc.Inhabitants = CloneInhabitants(_inhabitants, _navigation.NavVersion);
         doc.Structures = CloneStructures(_structures);
         doc.ResourceNodes = CloneResourceNodes(_resourceNodes);
         doc.Fires = CloneFires(_fires);
@@ -81,14 +84,13 @@ public sealed partial class ColonySettlement2D
     /// BEFORE mutating live simulation state. Cleanly migrates v0.1/v0.2 (<c>SchemaVersion == 1</c>)
     /// saves preserving elapsed in-game days and 32x24 dimensions while rejecting corrupted files fail-closed.
     /// </summary>
-    public bool TryValidateAndRestoreSaveDocument(
-        SettlementSaveDocument? doc,
-        out bool migratedFromV1,
-        out string errorDetail)
+    /// <summary>
+    /// Shared fail-closed pre-validation of a deserialized save document (used by both save restoration and
+    /// menu slot inspection so they never disagree). Runs 100% before mutating any live state.
+    /// </summary>
+    public static bool ValidateSaveDocumentMetadata(SettlementSaveDocument? doc, out string errorDetail)
     {
-        migratedFromV1 = false;
         errorDetail = string.Empty;
-
         if (doc is null)
         {
             errorDetail = "Save document is null.";
@@ -101,6 +103,9 @@ public sealed partial class ColonySettlement2D
             errorDetail = $"Unsupported save schema version {doc.SchemaVersion}.";
             return false;
         }
+
+        bool isLegacyV1 = doc.SchemaVersion == SettlementSaveDocument.LegacySchemaVersionV1;
+        long tickScale = isLegacyV1 ? SimulationCatalog.LegacyToCurrentTickScale : 1L;
 
         if (doc.MapWidth < SimulationCatalog.MinValidMapSize || doc.MapHeight < SimulationCatalog.MinValidMapSize ||
             doc.MapWidth > SimulationCatalog.MaxValidMapSize || doc.MapHeight > SimulationCatalog.MaxValidMapSize)
@@ -124,10 +129,12 @@ public sealed partial class ColonySettlement2D
             }
         }
 
-        if (doc.GameTick < 0 || doc.CookedMeals < 0 || doc.MedicineUnits < 0 ||
-            doc.WoodStockpile < 0 || doc.StoneStockpile < 0 || !float.IsFinite(doc.RawFoodNutrition) || doc.RawFoodNutrition < 0.0f)
+        if (doc.GameTick < 0 || doc.GameTick > (long.MaxValue / tickScale) ||
+            doc.CookedMeals < 0 || doc.MedicineUnits < 0 ||
+            doc.WoodStockpile < 0 || doc.StoneStockpile < 0 ||
+            !float.IsFinite(doc.RawFoodNutrition) || doc.RawFoodNutrition < 0.0f)
         {
-            errorDetail = "Negative or non-finite resource/tick values in save document.";
+            errorDetail = "Negative, overflowing, or non-finite resource/tick values in save document.";
             return false;
         }
 
@@ -147,7 +154,7 @@ public sealed partial class ColonySettlement2D
             return false;
         }
 
-        // Validate unique IDs, valid enums, and finite in-bounds coordinates across all entities
+        var livingPawnIds = new HashSet<int>();
         var pawnIds = new HashSet<int>();
         for (int i = 0; i < doc.Inhabitants.Count; i++)
         {
@@ -158,23 +165,53 @@ public sealed partial class ColonySettlement2D
                 return false;
             }
 
+            if (p.IsLiving) livingPawnIds.Add(p.PawnId);
+
             if (!Enum.IsDefined(typeof(InhabitantActivity), p.Activity) ||
                 !Enum.IsDefined(typeof(InhabitantManualOrder), p.ManualOrder) ||
                 !Enum.IsDefined(typeof(CargoKind), p.CarriedCargo) ||
                 !Enum.IsDefined(typeof(PioneerTrait), p.TraitPrimary) ||
                 !Enum.IsDefined(typeof(PioneerTrait), p.TraitSecondary) ||
-                !Enum.IsDefined(typeof(CauseOfDeath), p.DeathCause))
+                !Enum.IsDefined(typeof(CauseOfDeath), p.DeathCause) ||
+                !Enum.IsDefined(typeof(JobKind), p.CurrentJobKind))
             {
                 errorDetail = $"Undefined inhabitant enum value for PawnId {p.PawnId}.";
                 return false;
             }
 
-            if (!float.IsFinite(p.X) || !float.IsFinite(p.Y) || !float.IsFinite(p.Health) ||
-                !float.IsFinite(p.Hunger) || !float.IsFinite(p.Energy) || !float.IsFinite(p.Mood) ||
-                p.X < 0f || p.Y < 0f || p.X > doc.MapWidth || p.Y > doc.MapHeight || p.CarriedAmount < 0)
+            if (!float.IsFinite(p.X) || !float.IsFinite(p.Y) || !float.IsFinite(p.TargetX) || !float.IsFinite(p.TargetY) ||
+                !float.IsFinite(p.FacingX) || !float.IsFinite(p.FacingY) || !float.IsFinite(p.TaskProgress) ||
+                !float.IsFinite(p.CurrentJobScore) || !float.IsFinite(p.Health) || !float.IsFinite(p.Hunger) ||
+                !float.IsFinite(p.Energy) || !float.IsFinite(p.Mood) || !float.IsFinite(p.Social) ||
+                p.X < 0f || p.Y < 0f || p.X > doc.MapWidth || p.Y > doc.MapHeight ||
+                p.Health < 0f || p.Hunger < 0f || p.Energy < 0f || p.Mood < 0f || p.Social < 0f ||
+                p.TicksWithoutFood < 0 || p.PathCursor < 0 || p.CarriedAmount < 0)
             {
                 errorDetail = $"Corrupted coordinates or metrics for PawnId {p.PawnId}.";
                 return false;
+            }
+
+            if (p.Skills is not null &&
+                (!float.IsFinite(p.Skills.GatheringXp) || !float.IsFinite(p.Skills.FarmingXp) ||
+                 !float.IsFinite(p.Skills.CookingXp) || !float.IsFinite(p.Skills.ConstructionXp) ||
+                 !float.IsFinite(p.Skills.MedicalXp) || !float.IsFinite(p.Skills.DefenseXp) ||
+                 p.Skills.Gathering < 0 || p.Skills.Farming < 0 || p.Skills.Cooking < 0 ||
+                 p.Skills.Construction < 0 || p.Skills.Medical < 0 || p.Skills.Defense < 0))
+            {
+                errorDetail = $"Corrupted skills for PawnId {p.PawnId}.";
+                return false;
+            }
+
+            if (p.PersonalHistory is not null)
+            {
+                for (int h = 0; h < p.PersonalHistory.Count; h++)
+                {
+                    if (p.PersonalHistory[h] is null || p.PersonalHistory[h].GameTick < 0)
+                    {
+                        errorDetail = $"Corrupted PersonalHistory entry for PawnId {p.PawnId}.";
+                        return false;
+                    }
+                }
             }
         }
 
@@ -221,17 +258,118 @@ public sealed partial class ColonySettlement2D
         {
             Raider2D r = doc.Raiders[i];
             if (r is null || r.Id <= 0 || !entityIds.Add(r.Id) ||
-                !float.IsFinite(r.X) || !float.IsFinite(r.Y) || !float.IsFinite(r.Health))
+                !float.IsFinite(r.X) || !float.IsFinite(r.Y) || !float.IsFinite(r.TargetX) || !float.IsFinite(r.TargetY) ||
+                !float.IsFinite(r.Health) || r.Health < 0f ||
+                r.X < 0f || r.Y < 0f || r.X > doc.MapWidth || r.Y > doc.MapHeight)
             {
                 errorDetail = $"Corrupted Raider2D at index {i}.";
                 return false;
             }
         }
 
-        bool isLegacyV1 = doc.SchemaVersion == SettlementSaveDocument.LegacySchemaVersionV1;
-        migratedFromV1 = isLegacyV1;
+        if (!isLegacyV1)
+        {
+            if (doc.InventoryBuckets is null)
+            {
+                errorDetail = "Missing InventoryBuckets in v2 save document.";
+                return false;
+            }
 
-        // Validate staged InventoryLedger before committing anything
+            var probeLedger = new InventoryLedger();
+            if (!probeLedger.TryRestoreBuckets(doc.InventoryBuckets, out errorDetail))
+            {
+                return false;
+            }
+
+            if (doc.ActiveJobs is not null)
+            {
+                var seenJobIds = new HashSet<int>();
+                var seenJobPawns = new HashSet<int>();
+                for (int i = 0; i < doc.ActiveJobs.Count; i++)
+                {
+                    ActiveJob2D j = doc.ActiveJobs[i];
+                    if (j is null || j.JobId <= 0 || !seenJobIds.Add(j.JobId) ||
+                        !livingPawnIds.Contains(j.PawnId) || !seenJobPawns.Add(j.PawnId) ||
+                        !Enum.IsDefined(typeof(JobKind), j.Kind) ||
+                        !Enum.IsDefined(typeof(JobLifecycleState), j.State) ||
+                        !Enum.IsDefined(typeof(JobReservationSlotKind), j.SlotKind) ||
+                        !Enum.IsDefined(typeof(ResourceKind), j.ReservedResourceKind) ||
+                        j.TargetTileX < 0 || j.TargetTileY < 0 || j.TargetTileX >= doc.MapWidth || j.TargetTileY >= doc.MapHeight ||
+                        j.RequiredWorkTicks <= 0 || j.CompletedWorkTicks < 0 || j.ReservedResourceAmount < 0)
+                    {
+                        errorDetail = $"Corrupted or inconsistent ActiveJob2D at index {i}.";
+                        return false;
+                    }
+                }
+            }
+
+            if (doc.UnreachableBackoffs is not null)
+            {
+                for (int i = 0; i < doc.UnreachableBackoffs.Count; i++)
+                {
+                    UnreachableBackoffSaveDto b = doc.UnreachableBackoffs[i];
+                    if (b is null || b.PawnId <= 0 || b.TargetEntityId < 0 || b.UntilTick < 0)
+                    {
+                        errorDetail = $"Corrupted UnreachableBackoff at index {i}.";
+                        return false;
+                    }
+                }
+            }
+        }
+
+        if (!ValidateChronicleList(doc.ChronicleEntries, tickScale, out errorDetail) ||
+            !ValidateChronicleList(doc.DurableMilestones, tickScale, out errorDetail))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    private static bool ValidateChronicleList(IReadOnlyList<ChronicleEntry>? list, long tickScale, out string errorDetail)
+    {
+        errorDetail = string.Empty;
+        if (list is null) return true;
+        for (int i = 0; i < list.Count; i++)
+        {
+            ChronicleEntry e = list[i];
+            if (e is null || e.GameTick < 0 || e.GameTick > (long.MaxValue / tickScale) ||
+                !Enum.IsDefined(typeof(ChroniclePriority), e.Priority) ||
+                !Enum.IsDefined(typeof(ChronicleEventKind), e.Kind) ||
+                !Enum.IsDefined(typeof(InspectionTargetKind), e.FocusKind) ||
+                !float.IsFinite(e.FocusX) || !float.IsFinite(e.FocusY))
+            {
+                errorDetail = $"Corrupted ChronicleEntry at index {i}.";
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    public bool TryValidateAndRestoreSaveDocument(
+        SettlementSaveDocument? doc,
+        out bool migratedFromV1,
+        out string errorDetail)
+    {
+        migratedFromV1 = false;
+        if (!ValidateSaveDocumentMetadata(doc, out errorDetail))
+        {
+            return false;
+        }
+
+        bool isLegacyV1 = doc!.SchemaVersion == SettlementSaveDocument.LegacySchemaVersionV1;
+        migratedFromV1 = isLegacyV1;
+        long tickScale = isLegacyV1 ? SimulationCatalog.LegacyToCurrentTickScale : 1L;
+        long scaledGameTick = checked(doc.GameTick * tickScale);
+
+        // Pre-compute max existing entity ID so _nextEntityId can NEVER collide even on omitted/low values
+        int maxEntityId = 0;
+        for (int i = 0; i < doc.Structures.Count; i++) if (doc.Structures[i].Id > maxEntityId) maxEntityId = doc.Structures[i].Id;
+        for (int i = 0; i < doc.ResourceNodes.Count; i++) if (doc.ResourceNodes[i].Id > maxEntityId) maxEntityId = doc.ResourceNodes[i].Id;
+        for (int i = 0; i < doc.Fires.Count; i++) if (doc.Fires[i].Id > maxEntityId) maxEntityId = doc.Fires[i].Id;
+        for (int i = 0; i < doc.Raiders.Count; i++) if (doc.Raiders[i].Id > maxEntityId) maxEntityId = doc.Raiders[i].Id;
+
         var stagedLedger = new InventoryLedger();
         if (!isLegacyV1 && doc.InventoryBuckets is not null)
         {
@@ -240,43 +378,13 @@ public sealed partial class ColonySettlement2D
                 return false;
             }
         }
-        else
-        {
-            stagedLedger.Reset(
-                wood: doc.WoodStockpile,
-                stone: doc.StoneStockpile,
-                rawFood: Math.Max(0, (int)MathF.Round(doc.RawFoodNutrition)),
-                cookedMeals: doc.CookedMeals,
-                medicine: doc.MedicineUnits,
-                gameTick: doc.GameTick);
-        }
 
-        // Validate active jobs in v2 saves
-        if (!isLegacyV1 && doc.ActiveJobs is not null)
-        {
-            for (int i = 0; i < doc.ActiveJobs.Count; i++)
-            {
-                ActiveJob2D j = doc.ActiveJobs[i];
-                if (j is null || j.JobId <= 0 || !pawnIds.Contains(j.PawnId) ||
-                    !Enum.IsDefined(typeof(JobKind), j.Kind) ||
-                    !Enum.IsDefined(typeof(JobLifecycleState), j.State) ||
-                    !Enum.IsDefined(typeof(JobReservationSlotKind), j.SlotKind) ||
-                    !Enum.IsDefined(typeof(ResourceKind), j.ReservedResourceKind) ||
-                    j.ReservedResourceAmount < 0)
-                {
-                    errorDetail = $"Corrupted ActiveJob2D at index {i}.";
-                    return false;
-                }
-            }
-        }
-
-        // ---- Validation succeeded: commit atomically to live world state ----
-        long tickScale = isLegacyV1 ? SimulationCatalog.LegacyToCurrentTickScale : 1L;
+        // ---- 100% Validation succeeded: commit cleanly to live world state ----
         Seed = doc.Seed;
         Preset = doc.Preset;
         _worldId = new WorldId(doc.WorldId == 0UL ? 88000UL + (ulong)(uint)doc.Seed : doc.WorldId);
         _mapId = new MapId(doc.MapId == 0U ? 1U : doc.MapId);
-        _gameTick = checked(doc.GameTick * tickScale);
+        _gameTick = scaledGameTick;
         _generationValue = doc.GenerationValue;
         _rngState = doc.RngState != 0U ? doc.RngState : unchecked((uint)(doc.Seed == 0 ? 20261225 : doc.Seed));
         MapWidth = doc.MapWidth;
@@ -296,10 +404,12 @@ public sealed partial class ColonySettlement2D
         TotalRaidersRepelled = Math.Max(0, doc.TotalRaidersRepelled);
         TotalResourcesGathered = Math.Max(0, doc.TotalResourcesGathered);
         TotalColonistDeaths = Math.Max(0, doc.TotalColonistDeaths);
-        _nextEntityId = Math.Max(1, doc.NextEntityId);
+        TotalAcceptedActions = isLegacyV1 ? 0 : Math.Max(0, doc.TotalAcceptedActions);
+        TotalRejectedActions = isLegacyV1 ? 0 : Math.Max(0, doc.TotalRejectedActions);
+        _nextEntityId = Math.Max(Math.Max(1, doc.NextEntityId), maxEntityId + 1);
 
         _inhabitants.Clear();
-        _inhabitants.AddRange(CloneInhabitants(doc.Inhabitants));
+        _inhabitants.AddRange(CloneInhabitants(doc.Inhabitants, currentNavVersion: -1));
         _structures.Clear();
         _structures.AddRange(CloneStructures(doc.Structures));
         _resourceNodes.Clear();
@@ -320,7 +430,7 @@ public sealed partial class ColonySettlement2D
             for (int i = 0; i < _inhabitants.Count; i++)
             {
                 Inhabitant2D p = _inhabitants[i];
-                BackfillLegacyPioneerMetadata(p, i);
+                BackfillLegacyPioneerMetadata(p, i, isLegacyV1: true);
                 if (p.IsLiving)
                 {
                     GridTile safe = _navigation.FindNearestWalkableTile(p.X, p.Y);
@@ -352,6 +462,7 @@ public sealed partial class ColonySettlement2D
                 p.CurrentJobKind = JobKind.None;
                 p.ActivePath.Clear();
                 p.PathCursor = 0;
+                p.PathNeedsReplan = false;
             }
 
             // Legacy blueprints already paid materials up front; mark them delivered into InProgress cleanly
@@ -402,25 +513,27 @@ public sealed partial class ColonySettlement2D
             _ledger.TryRestoreBuckets(stagedLedger.ExportBuckets(), out _);
             _jobs.RestoreSnapshot(
                 doc.ActiveJobs,
+                doc.UnreachableBackoffs,
                 doc.NextJobId,
                 doc.TotalJobsCreated,
                 doc.TotalJobsCompleted,
                 doc.TotalJobsCancelled,
                 doc.TotalJobsFailedUnreachable);
 
-            // Sync restored paths with freshly rebuilt NavVersion so exact waypoints continue without unnecessary replan
+            // Preserve exact PathNeedsReplan semantics instead of blindly overwriting NavVersion!
             for (int i = 0; i < _inhabitants.Count; i++)
             {
-                if (_inhabitants[i].ActivePath.Count > 0)
+                Inhabitant2D p = _inhabitants[i];
+                if (p.ActivePath.Count > 0)
                 {
-                    _inhabitants[i].PathNavVersion = _navigation.NavVersion;
+                    p.PathNavVersion = p.PathNeedsReplan ? -1 : _navigation.NavVersion;
                 }
             }
         }
 
         _rosterScratch = new PawnObservationSample[_inhabitants.Count];
         SyncRosterScratch();
-        PrimeObserverFullCycle();
+        PrimeObserverFullCycle(Math.Max(16, _rosterScratch.Length));
         _chronicle.RestoreSnapshot(doc.ChronicleEntries, doc.DurableMilestones, tickScaleFactor: tickScale);
 
         if (isLegacyV1)
@@ -506,12 +619,17 @@ public sealed partial class ColonySettlement2D
         return Convert.ToHexString(hash).ToLowerInvariant();
     }
 
-    private static void BackfillLegacyPioneerMetadata(Inhabitant2D p, int index)
+    private static void BackfillLegacyPioneerMetadata(Inhabitant2D p, int index, bool isLegacyV1)
     {
         SimulationCatalog.PioneerArchetypeSpec arch = SimulationCatalog.StarterSixArchetypes[index % SimulationCatalog.StarterSixArchetypes.Length];
-        if (string.IsNullOrWhiteSpace(p.RoleTitleKey))
+        if (string.IsNullOrWhiteSpace(p.RoleTitleKey) || isLegacyV1)
         {
             p.RoleTitleKey = arch.RoleTitleKey;
+        }
+
+        if (isLegacyV1)
+        {
+            p.IsFemale = arch.IsFemale;
         }
 
         if (p.TraitPrimary == PioneerTrait.None)
@@ -520,19 +638,23 @@ public sealed partial class ColonySettlement2D
             p.TraitSecondary = arch.TraitSecondary;
         }
 
-        p.Skills ??= new PioneerSkills
+        if (isLegacyV1 || p.Skills is null)
         {
-            Gathering = arch.GatheringSkill,
-            Farming = p.CanGrow ? Math.Max(6, arch.FarmingSkill) : arch.FarmingSkill,
-            Cooking = p.CanCook ? Math.Max(6, arch.CookingSkill) : arch.CookingSkill,
-            Construction = p.CanConstruct ? Math.Max(6, arch.ConstructionSkill) : arch.ConstructionSkill,
-            Medical = p.CanDoctor ? Math.Max(6, arch.MedicalSkill) : arch.MedicalSkill,
-            Defense = p.CanFight ? Math.Max(5, arch.DefenseSkill) : arch.DefenseSkill,
-        };
+            p.Skills = new PioneerSkills
+            {
+                Gathering = arch.GatheringSkill,
+                Farming = p.CanGrow ? Math.Max(6, arch.FarmingSkill) : arch.FarmingSkill,
+                Cooking = p.CanCook ? Math.Max(6, arch.CookingSkill) : arch.CookingSkill,
+                Construction = p.CanConstruct ? Math.Max(6, arch.ConstructionSkill) : arch.ConstructionSkill,
+                Medical = p.CanDoctor ? Math.Max(6, arch.MedicalSkill) : arch.MedicalSkill,
+                Defense = p.CanFight ? Math.Max(5, arch.DefenseSkill) : arch.DefenseSkill,
+            };
+        }
+
         if (p.Social <= 0.0f) p.Social = 0.78f;
     }
 
-    private static List<Inhabitant2D> CloneInhabitants(List<Inhabitant2D> src)
+    private static List<Inhabitant2D> CloneInhabitants(List<Inhabitant2D> src, int currentNavVersion)
     {
         var list = new List<Inhabitant2D>(src.Count);
         for (int i = 0; i < src.Count; i++)
@@ -546,9 +668,12 @@ public sealed partial class ColonySettlement2D
             {
                 for (int h = 0; h < p.PersonalHistory.Count; h++)
                 {
-                    historyCopy.Add(p.PersonalHistory[h].Clone());
+                    if (p.PersonalHistory[h] is not null) historyCopy.Add(p.PersonalHistory[h].Clone());
                 }
             }
+
+            bool needsReplan = p.PathNeedsReplan ||
+                               (currentNavVersion >= 0 && pathCopy.Count > 0 && p.PathNavVersion != currentNavVersion);
 
             list.Add(new Inhabitant2D
             {
@@ -556,6 +681,7 @@ public sealed partial class ColonySettlement2D
                 NameKey = p.NameKey,
                 DisplayNameEn = p.DisplayNameEn,
                 DisplayNameRu = p.DisplayNameRu,
+                IsFemale = p.IsFemale,
                 RoleTitleKey = p.RoleTitleKey,
                 RoleColorIndex = p.RoleColorIndex,
                 X = p.X,
@@ -598,6 +724,7 @@ public sealed partial class ColonySettlement2D
                 ActivePath = pathCopy,
                 PathCursor = p.PathCursor,
                 PathNavVersion = p.PathNavVersion,
+                PathNeedsReplan = needsReplan,
                 PersonalHistory = historyCopy,
             });
         }
