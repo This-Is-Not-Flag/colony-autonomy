@@ -144,9 +144,9 @@ public sealed class ObserverControlsAndLocalizationTests
     [Fact]
     public void LocalizationCatalog_EnAndRuModXmlFilesHaveFullKeyParity_AndInspectorZeroWorkWhenClosed()
     {
-        string repoRoot = LocateRepositoryRoot();
-        string enPath = Path.Combine(repoRoot, "mods", "ColonyAutonomy.Game", "Languages", "English", "Keyed", "ColonyAutonomy_Keys.xml");
-        string ruPath = Path.Combine(repoRoot, "mods", "ColonyAutonomy.Game", "Languages", "Russian", "Keyed", "ColonyAutonomy_Keys.xml");
+        string languagesDir = LocateModLanguagesDirectory();
+        string enPath = Path.Combine(languagesDir, "English", "Keyed", "ColonyAutonomy_Keys.xml");
+        string ruPath = Path.Combine(languagesDir, "Russian", "Keyed", "ColonyAutonomy_Keys.xml");
 
         LocalizationCatalog en = LocalizationCatalog.LoadFromRimWorldKeyedXml("en", enPath);
         LocalizationCatalog ru = LocalizationCatalog.LoadFromRimWorldKeyedXml("ru", ruPath);
@@ -218,27 +218,66 @@ public sealed class ObserverControlsAndLocalizationTests
         Assert.Equal("Survival", controller.FormattedDecisions[0].ProfileTitle);
     }
 
-    private static string LocateRepositoryRoot([CallerFilePath] string callerFilePath = "")
+    private static string LocateModLanguagesDirectory([CallerFilePath] string callerFilePath = "")
     {
-        string? startDir = Path.GetDirectoryName(callerFilePath);
-        DirectoryInfo? dir = !string.IsNullOrEmpty(startDir) ? new DirectoryInfo(startDir) : new DirectoryInfo(AppContext.BaseDirectory);
+        string?[] repoRootsToProbe =
+        [
+            Environment.GetEnvironmentVariable("GITHUB_WORKSPACE"),
+            Directory.GetCurrentDirectory(),
+            Path.GetDirectoryName(callerFilePath),
+            AppContext.BaseDirectory,
+        ];
+
+        foreach (string? candidate in repoRootsToProbe)
+        {
+            string? resolved = TryFindRepoModLanguages(candidate);
+            if (resolved is not null)
+            {
+                return resolved;
+            }
+        }
+
+        string stagedLanguages = Path.Combine(AppContext.BaseDirectory, "ModLanguages");
+        if (HasEnAndRuKeyFiles(stagedLanguages))
+        {
+            return stagedLanguages;
+        }
+
+        throw new DirectoryNotFoundException("Could not locate Colony Autonomy mod Languages directory from repository or test output.");
+    }
+
+    private static string? TryFindRepoModLanguages(string? startPath)
+    {
+        if (string.IsNullOrWhiteSpace(startPath) ||
+            startPath.StartsWith("/_/", StringComparison.Ordinal) ||
+            startPath.StartsWith("\\_\\", StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        if (!Directory.Exists(startPath))
+        {
+            return null;
+        }
+
+        DirectoryInfo? dir = new(startPath);
         while (dir is not null)
         {
-            if (File.Exists(Path.Combine(dir.FullName, "AGENTS.md")) &&
-                Directory.Exists(Path.Combine(dir.FullName, "mods")))
+            string candidate = Path.Combine(dir.FullName, "mods", "ColonyAutonomy.Game", "Languages");
+            if (File.Exists(Path.Combine(dir.FullName, "AGENTS.md")) && HasEnAndRuKeyFiles(candidate))
             {
-                return dir.FullName;
+                return candidate;
             }
 
             dir = dir.Parent;
         }
 
-        string cwd = Directory.GetCurrentDirectory();
-        if (File.Exists(Path.Combine(cwd, "AGENTS.md")))
-        {
-            return cwd;
-        }
+        return null;
+    }
 
-        throw new DirectoryNotFoundException("Could not locate Colony Autonomy repository root from test runtime directory.");
+    private static bool HasEnAndRuKeyFiles(string languagesDir)
+    {
+        return File.Exists(Path.Combine(languagesDir, "English", "Keyed", "ColonyAutonomy_Keys.xml")) &&
+               File.Exists(Path.Combine(languagesDir, "Russian", "Keyed", "ColonyAutonomy_Keys.xml"));
     }
 }
