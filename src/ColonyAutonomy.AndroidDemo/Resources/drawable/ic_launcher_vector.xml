@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+        android:width="108dp"
+        android:height="108dp"
+        android:viewportWidth="108"
+        android:viewportHeight="108">
+  <!-- Original clean-room vector emblem: deep pine badge, timber roof cabin, glowing hearth -->
+  <path android:fillColor="#16231D"
+        android:pathData="M0,0h108v108h-108z" />
+  <path android:fillColor="#264034"
+        android:pathData="M54,10 L92,32 L92,76 L54,98 L16,76 L16,32 Z" />
+  <path android:fillColor="#D98A3C"
+        android:pathData="M54,28 L80,50 L74,50 L74,74 L34,74 L34,50 L28,50 Z" />
+  <path android:fillColor="#593B25"
+        android:pathData="M40,52 L68,52 L68,74 L40,74 Z" />
+  <path android:fillColor="#FFD54F"
+        android:pathData="M49,59 L59,59 L59,74 L49,74 Z" />
+  <path android:fillColor="#4FC3F7"
+        android:pathData="M54,16 L58,23 L50,23 Z" />
+</vector>
