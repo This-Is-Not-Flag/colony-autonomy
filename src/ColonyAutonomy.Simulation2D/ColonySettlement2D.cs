@@ -262,7 +262,7 @@ public sealed partial class ColonySettlement2D : IGameWorldReader, IMainThreadAc
             }
         }
 
-        // Renewable fertile crop plots (8 staggered plots for Starter6; scaled for larger presets)
+        // Renewable fertile crop plots (tidy 4x2 sunlit garden right below the hearth for Starter6; scales for larger presets)
         (int fMinX, int fMinY, int fMaxX, int fMaxY) = GetFertileZoneBounds();
         int desiredPlots = popCount <= 6
             ? SimulationCatalog.StarterCropPlotsFor6
@@ -270,9 +270,11 @@ public sealed partial class ColonySettlement2D : IGameWorldReader, IMainThreadAc
 
         float[] starterStagger = [0.95f, 0.86f, 0.74f, 0.62f, 0.50f, 0.38f, 0.26f, 0.16f];
         int placedPlots = 0;
+        int plotStartX = popCount <= 6 ? Math.Clamp(hubX - 5, fMinX, Math.Max(fMinX, fMaxX - 3)) : fMinX;
+        int plotEndX = popCount <= 6 ? Math.Min(fMaxX, plotStartX + 3) : fMaxX;
         for (int py = fMinY; py <= fMaxY && placedPlots < desiredPlots; py++)
         {
-            for (int px = fMinX; px <= fMaxX && placedPlots < desiredPlots; px++)
+            for (int px = plotStartX; px <= plotEndX && placedPlots < desiredPlots; px++)
             {
                 if (IsTileOccupied(px, py) || GetTerrain(px, py) == TerrainKind.WaterCreek) continue;
                 float g = placedPlots < starterStagger.Length
@@ -306,7 +308,7 @@ public sealed partial class ColonySettlement2D : IGameWorldReader, IMainThreadAc
         }
 
         // Initial north perimeter watchtower
-        AddStructure(StructureKind.Watchtower, hubX, Math.Max(5, hubY - 9), isBlueprint: false);
+        AddStructure(StructureKind.Watchtower, hubX, Math.Max(5, hubY - 7), isBlueprint: false);
 
         // Paint worn footpaths connecting central courtyard to starter cabins, farm edge, watchtower & creek ford
         PaintStarterPaths(hubX, hubY);
@@ -1603,9 +1605,11 @@ public sealed partial class ColonySettlement2D : IGameWorldReader, IMainThreadAc
     private void PaintStarterPaths(int hubX, int hubY)
     {
         // North lane to cabins and watchtower
-        PaintLineTerrain(hubX, hubY - 1, hubX, Math.Max(5, hubY - 8), TerrainKind.WornPath);
-        // South-west lane to fertile crop plots
-        PaintLineTerrain(hubX - 2, hubY + 1, hubX - 5, hubY + 4, TerrainKind.WornPath);
+        PaintLineTerrain(hubX, hubY - 1, hubX, Math.Max(5, hubY - 6), TerrainKind.WornPath);
+        // Short spur from north lane to starter cabin #1
+        PaintLineTerrain(hubX, hubY - 4, hubX - 2, hubY - 4, TerrainKind.WornPath);
+        // South garden walk from Hearth toward the sunlit 4x2 crop garden
+        PaintLineTerrain(hubX - 3, hubY + 1, hubX - 3, hubY + 2, TerrainKind.WornPath);
         // East lane toward shallow creek ford
         int creekAtHub = GetCreekCenterTileX(hubY);
         PaintLineTerrain(hubX + 4, hubY, creekAtHub - 2, hubY, TerrainKind.WornPath);
@@ -1868,7 +1872,7 @@ public sealed partial class ColonySettlement2D : IGameWorldReader, IMainThreadAc
     }
 
     private bool IsInVillageCore(int x, int y, int hubX, int hubY) =>
-        Math.Abs(x - hubX) <= 7 && Math.Abs(y - hubY) <= 7;
+        Math.Abs(x - hubX) <= 6 && Math.Abs(y - hubY) <= 5;
 
     private bool HasStructureAt(int x, int y)
     {
@@ -1931,6 +1935,7 @@ public sealed partial class ColonySettlement2D : IGameWorldReader, IMainThreadAc
                     if (!SimulationCatalog.IsTerrainWalkable(terrain) || terrain == TerrainKind.ShallowFord || IsTileOccupied(cx, cy)) continue;
                     if (preferFertile && radius <= 6 && terrain != TerrainKind.FertileSoil) continue;
                     if (!preferFertile && terrain == TerrainKind.FertileSoil && radius <= 8) continue;
+                    if (!preferFertile && terrain == TerrainKind.WornPath && radius <= 6) continue;
 
                     // Keep a 1-tile walking gap around solid non-crop structures so doors are never sealed shut
                     if (!preferFertile && HasAdjacentSolidStructure(cx, cy)) continue;

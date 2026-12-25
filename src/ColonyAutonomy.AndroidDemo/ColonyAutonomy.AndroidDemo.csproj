@@ -5,9 +5,9 @@
     <AssemblyName>ColonyAutonomy.AndroidDemo</AssemblyName>
     <RootNamespace>ColonyAutonomy.AndroidDemo</RootNamespace>
     <ApplicationId>org.colonyautonomy.standalone.demo</ApplicationId>
-    <ApplicationTitle>Colony Autonomy 2D</ApplicationTitle>
-    <ApplicationVersion>2</ApplicationVersion>
-    <ApplicationDisplayVersion>0.2.0-visual-slice</ApplicationDisplayVersion>
+    <ApplicationTitle>Colony Autonomy</ApplicationTitle>
+    <ApplicationVersion>3</ApplicationVersion>
+    <ApplicationDisplayVersion>0.3.0-first-village</ApplicationDisplayVersion>
     <SupportedOSPlatformVersion>26.0</SupportedOSPlatformVersion>
     <AndroidPackageFormat>apk</AndroidPackageFormat>
     <RuntimeIdentifiers Condition="'$(RuntimeIdentifier)' == ''">android-arm64;android-x64</RuntimeIdentifiers>

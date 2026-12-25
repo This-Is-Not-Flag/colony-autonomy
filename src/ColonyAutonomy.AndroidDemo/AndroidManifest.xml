@@ -4,7 +4,7 @@
   <application android:allowBackup="false"
                android:hardwareAccelerated="true"
                android:icon="@drawable/ic_launcher_vector"
-               android:label="Colony Autonomy 2D"
+               android:label="Colony Autonomy"
                android:supportsRtl="false"
                android:theme="@style/ColonyAutonomyTheme" />
 </manifest>
