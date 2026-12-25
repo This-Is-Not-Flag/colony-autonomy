@@ -1,0 +1,49 @@
+name: Device Lab Unit and Dry-Run CI
+
+on:
+  push:
+    branches:
+      - "perf/**"
+  pull_request:
+    branches:
+      - develop
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: device-lab-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  device-lab-tests:
+    name: Device Lab Unit, Safety Guard & Dry-Run Verification
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Run CA Device Lab unit, safety, parser, redaction & failure-path tests
+        run: python3 -m unittest tests.test_device_lab -v
+
+      - name: Verify Device Lab public-safe CLI dry-run commands
+        run: |
+          LAB_TMP=/tmp/ca-device-lab-ci
+          python3 -m tools.device_lab --lab-home "$LAB_TMP" preflight --public-safe --json > /tmp/dl_preflight.json
+          python3 -m tools.device_lab --lab-home "$LAB_TMP" build --dry-run --json > /tmp/dl_build_1.json
+          python3 -m tools.device_lab --lab-home "$LAB_TMP" build --dry-run --json > /tmp/dl_build_2.json
+          cmp -s /tmp/dl_build_1.json /tmp/dl_build_2.json
+          python3 -m tools.device_lab --lab-home "$LAB_TMP" stage-smoke-mod --dry-run --json > /tmp/dl_mod.json
+          python3 -m tools.device_lab --lab-home "$LAB_TMP" smoke --dry-run --json > /tmp/dl_smoke.json
+          python3 -m tools.device_lab --lab-home "$LAB_TMP" benchmark --dry-run --tier 10 --repeats 3 --json > /tmp/dl_bench.json
+          python3 -m tools.device_lab --lab-home "$LAB_TMP" cleanup --dry-run --json > /tmp/dl_cleanup.json
+          echo "All Device Lab dry-run CLI commands and determinism checks passed."
