@@ -1,0 +1,3 @@
+<Project>
+  <Import Project="..\..\src\ColonyAutonomy.Core\Directory.Build.props" />
+</Project>

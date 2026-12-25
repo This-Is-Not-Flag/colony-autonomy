@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>ColonyAutonomy.Core.Benchmarks</AssemblyName>
+    <RootNamespace>ColonyAutonomy.Core.Benchmarks</RootNamespace>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\ColonyAutonomy.Core\ColonyAutonomy.Core.csproj" />
+  </ItemGroup>
+</Project>
