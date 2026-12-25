@@ -8,6 +8,7 @@ import platform
 import shutil
 from typing import Any
 
+from .apk_verify import build_java_tool_env, resolve_host_jdk_home, resolve_pinned_sdk_tools
 from .command_runner import CommandRunner, SubprocessRunner
 from .integrity import verify_port17_checkout, verify_rimworld_installation
 from .models import DEFAULT_MIN_DISK_FREE_GIB, LabPaths, REPO_ROOT
@@ -154,6 +155,61 @@ def _detect_vs2022_msvc(runner: CommandRunner) -> dict[str, Any]:
     }
 
 
+def _probe_apk_signing_and_java_tools(runner: CommandRunner, deps_dir: Path) -> dict[str, Any]:
+    """Execute real host/pinned `keytool`, `apksigner` (with `JAVA_HOME` injection), and `aapt2` verification probes."""
+    pinned = resolve_pinned_sdk_tools(deps_dir)
+    resolved_jdk_home = resolve_host_jdk_home(deps_dir)
+    java_env = build_java_tool_env(resolved_jdk_home)
+
+    host_apksigner: Path | None = pinned["apksigner"]
+    host_aapt2: Path | None = pinned["aapt2"]
+    host_keytool: Path | None = pinned["keytool"]
+
+    if host_keytool is None and resolved_jdk_home is not None:
+        cand_kt = resolved_jdk_home / "bin" / ("keytool.exe" if os.name == "nt" else "keytool")
+        if cand_kt.is_file():
+            host_keytool = cand_kt
+
+    if (host_apksigner is None or host_aapt2 is None) and os.name == "nt":
+        sdk_root = Path(r"C:\Program Files (x86)\Android\android-sdk\build-tools")
+        if sdk_root.is_dir():
+            for bt_sub in sorted(sdk_root.iterdir(), reverse=True):
+                if bt_sub.is_dir():
+                    if host_apksigner is None and (bt_sub / "apksigner.bat").is_file():
+                        host_apksigner = bt_sub / "apksigner.bat"
+                    if host_aapt2 is None and (bt_sub / "aapt2.exe").is_file():
+                        host_aapt2 = bt_sub / "aapt2.exe"
+
+    apksigner_ver: str | None = None
+    if host_apksigner is not None and host_apksigner.is_file():
+        r_sig = runner.run([str(host_apksigner), "--version"], timeout=10.0, env=java_env)
+        if r_sig.returncode == 0 and (r_sig.stdout or r_sig.stderr).strip():
+            apksigner_ver = (r_sig.stdout or r_sig.stderr).strip().splitlines()[0].strip()
+
+    aapt2_ver: str | None = None
+    if host_aapt2 is not None and host_aapt2.is_file():
+        r_aapt = runner.run([str(host_aapt2), "version"], timeout=10.0)
+        if r_aapt.returncode == 0 and (r_aapt.stdout or r_aapt.stderr).strip():
+            aapt2_ver = (r_aapt.stdout or r_aapt.stderr).strip().splitlines()[0].strip()
+
+    keytool_ok = False
+    if host_keytool is not None and host_keytool.is_file():
+        r_kt = runner.run([str(host_keytool), "-help"], timeout=10.0, env=java_env)
+        keytool_ok = r_kt.returncode == 0
+
+    return {
+        "java_home_env_set": bool(os.environ.get("JAVA_HOME", "").strip()),
+        "java_home_resolved": resolved_jdk_home is not None,
+        "pinned_deps_sdk_34_ready": bool(pinned["apksigner"] and pinned["aapt2"]),
+        "pinned_deps_temurin_11_ready": bool(pinned["keytool"] and pinned["jdk_home"]),
+        "apksigner_executable_verified": apksigner_ver is not None,
+        "apksigner_version": apksigner_ver,
+        "aapt2_executable_verified": aapt2_ver is not None,
+        "aapt2_version": aapt2_ver,
+        "keytool_executable_verified": keytool_ok,
+    }
+
+
 def _detect_jdk(runner: CommandRunner, deps_dir: Path) -> dict[str, Any]:
     temurin_11_javac = deps_dir / "jdk-11.0.14.1+1" / "bin" / ("javac.exe" if os.name == "nt" else "javac")
     candidates: list[Path] = []
@@ -204,6 +260,13 @@ def run_preflight(
     dotnet = _detect_dotnet(cmd_runner)
     vs2022 = _detect_vs2022_msvc(cmd_runner)
     jdk = _detect_jdk(cmd_runner, lab_paths.deps_dir)
+    apk_java_tools = _probe_apk_signing_and_java_tools(cmd_runner, lab_paths.deps_dir)
+    roslyn_csc = lab_paths.deps_dir / "roslyn" / "pkg" / "tools" / "net8.0" / "any" / "csc.dll"
+    smoke_mod_compiler = {
+        "has_net10_sdk": bool(dotnet["has_net10_sdk"]),
+        "has_pinned_roslyn_4_11": roslyn_csc.is_file(),
+        "ready": bool(dotnet["has_net10_sdk"] or (dotnet["has_net8_runtime"] and roslyn_csc.is_file())),
+    }
 
     resolved_rw = rimworld_dir
     if resolved_rw is None and os.environ.get("RIMWORLD_DIR"):
@@ -315,6 +378,8 @@ def run_preflight(
             "dotnet": dotnet,
             "visual_studio_2022": vs2022,
             "jdk": jdk,
+            "apk_signing_and_java_tools": apk_java_tools,
+            "smoke_mod_compiler": smoke_mod_compiler,
             "android_sdk": android,
             "adb": {
                 "present": adb_bin is not None,

@@ -11,7 +11,7 @@ import shlex
 import tempfile
 from typing import Any, Literal
 
-from .apk_verify import verify_apk_before_install
+from .apk_verify import PORT_SETUP_RULES_HASH_RE, verify_apk_before_install
 from .command_runner import CommandRunner, SubprocessRunner
 from .models import (
     CommandResult,
@@ -95,7 +95,7 @@ READABLE_SETUP_PROBE_FILES: frozenset[str] = frozenset(
     }
 )
 
-PM_PATH_APK_RE = re.compile(r"^package:(/data/app/[^\r\n;'\"`$\\]+\.apk)$", re.MULTILINE)
+PM_PATH_APK_RE = re.compile(r"^package:(/data/app/[^\r\n;'\"`$\\]+\.apk)$")
 WM_SIZE_RE = re.compile(r"(?:Override|Physical)\s+size:\s*(\d+)x(\d+)", re.IGNORECASE)
 
 MALI_G720_RISK_RE = re.compile(r"(mali[\s\-_]*g720|mt6989|dimensity\s*9300)", re.IGNORECASE)
@@ -1201,10 +1201,12 @@ class SafeAdbClient:
         trusted_signing_cert_sha256: str | None = None,
         apksigner_binary: Path | None = None,
         aapt2_binary: Path | None = None,
+        jdk_home: Path | None = None,
         require_apksigner: bool = True,
         require_aapt2: bool = True,
+        require_port_setup_asset: bool = True,
     ) -> dict[str, Any]:
-        """Read-only verify the actually installed on-device lab APK's package ID, digest, and signature."""
+        """Read-only verify the actually installed monolithic on-device lab APK (rejecting split APKs)."""
         safe_serial = validate_adb_serial(serial)
         safe_pkg = self._assert_safe_package(package_id)
         pm_res = self._run_adb(["shell", "pm", "path", safe_pkg], serial=safe_serial, timeout=10.0)
@@ -1212,10 +1214,16 @@ class SafeAdbClient:
             raise FileNotFoundError(
                 f"Isolated lab package '{safe_pkg}' is not installed on target device (pm path empty or failed)."
             )
-        m_path = PM_PATH_APK_RE.search(pm_res.stdout.strip())
+        pm_lines = [ln.strip() for ln in pm_res.stdout.splitlines() if ln.strip()]
+        if len(pm_lines) != 1:
+            raise PermissionError(
+                f"Refused split or multi-part APK installation for '{safe_pkg}' "
+                f"({len(pm_lines)} package paths returned by `pm path`); CA Device Lab requires a single verified monolithic APK."
+            )
+        m_path = PM_PATH_APK_RE.fullmatch(pm_lines[0])
         if not m_path:
             raise PermissionError(
-                f"Unexpected `pm path {safe_pkg}` output ({pm_res.stdout.strip()!r}); refusing unverified installed path."
+                f"Unexpected `pm path {safe_pkg}` output ({pm_lines[0]!r}); refusing unverified installed path."
             )
         device_apk_path = m_path.group(1)
         with tempfile.TemporaryDirectory(prefix="ca_verify_inst_") as tmpdir:
@@ -1233,8 +1241,10 @@ class SafeAdbClient:
                 trusted_signing_cert_sha256=trusted_signing_cert_sha256,
                 apksigner_binary=apksigner_binary,
                 aapt2_binary=aapt2_binary,
+                jdk_home=jdk_home,
                 require_apksigner=require_apksigner,
                 require_aapt2=require_aapt2,
+                require_port_setup_asset=require_port_setup_asset,
                 runner=self.runner,
             )
 
@@ -1244,26 +1254,41 @@ class SafeAdbClient:
         package_id: str,
         *,
         expected_rimworld_version_full: str,
+        expected_port_setup_rules_hash: str | None = None,
+        require_expected_rules_hash: bool = True,
     ) -> dict[str, Any]:
         """Read-only verify that owner-controlled on-device Port17 game import completed (`PAYLOAD=port` setup gate).
 
-        Never copies proprietary game assemblies or `Assets.zip` off the device; inspects small setup
-        marker text files (`setup/result.txt`, `game/port-setup.txt`, `game/Version.txt`) and verifies
-        non-empty presence of required game artifacts.
+        Verifies `setup/result.txt == 'ok'`, `game/Version.txt`, non-empty game files, and exact match between
+        `game/port-setup.txt` rules hash and the installed APK's `assets/version.txt` rules hash.
         """
         safe_serial = validate_adb_serial(serial)
         safe_pkg = self._assert_safe_package(package_id)
         base_remote = f"/sdcard/Android/data/{safe_pkg}/files"
         blockers: list[str] = []
 
+        expected_rules_norm = (
+            expected_port_setup_rules_hash.strip().lower()
+            if isinstance(expected_port_setup_rules_hash, str) and expected_port_setup_rules_hash.strip()
+            else None
+        )
+        if require_expected_rules_hash and (
+            expected_rules_norm is None or not PORT_SETUP_RULES_HASH_RE.fullmatch(expected_rules_norm)
+        ):
+            blockers.append(
+                "Expected PortSetup rules hash from verified APK assets/version.txt is missing or invalid."
+            )
+
         with tempfile.TemporaryDirectory(prefix="ca_setup_check_") as tmpdir:
             tmp = Path(tmpdir)
             result_local = tmp / "result.txt"
             port_setup_local = tmp / "port-setup.txt"
+            setup_ver_local = tmp / "setup_version.txt"
             version_local = tmp / "Version.txt"
 
             setup_result_state = self.probe_remote_path_state(safe_serial, f"{base_remote}/setup/result.txt", safe_pkg)
             port_setup_state = self.probe_remote_path_state(safe_serial, f"{base_remote}/game/port-setup.txt", safe_pkg)
+            setup_ver_state = self.probe_remote_path_state(safe_serial, f"{base_remote}/setup/version.txt", safe_pkg)
             version_state = self.probe_remote_path_state(safe_serial, f"{base_remote}/game/Version.txt", safe_pkg)
 
             setup_status_line: str | None = None
@@ -1286,9 +1311,27 @@ class SafeAdbClient:
                 if ps_pull.returncode == 0 and port_setup_local.is_file():
                     ps_lines = [ln.strip() for ln in port_setup_local.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
                     if len(ps_lines) >= 2:
-                        setup_rules_hash, port_setup_version = ps_lines[0], ps_lines[1]
+                        setup_rules_hash, port_setup_version = ps_lines[0].lower(), ps_lines[1]
             if not setup_rules_hash or not port_setup_version:
                 blockers.append("Missing or incomplete `game/port-setup.txt` from PortSetup on-device preparation.")
+            elif not PORT_SETUP_RULES_HASH_RE.fullmatch(setup_rules_hash):
+                blockers.append(f"On-device `game/port-setup.txt` contains malformed rules hash '{setup_rules_hash}'.")
+            elif expected_rules_norm is not None and setup_rules_hash != expected_rules_norm:
+                blockers.append(
+                    f"On-device `game/port-setup.txt` rules hash '{setup_rules_hash}' does not match verified APK "
+                    f"`assets/version.txt` rules hash '{expected_rules_norm}'; launch '{safe_pkg}' once on device so "
+                    "PortSetup re-prepares assemblies for the currently installed APK."
+                )
+
+            if setup_ver_state == "file" and expected_rules_norm is not None:
+                sv_pull = self.pull_isolated_file(safe_serial, f"{base_remote}/setup/version.txt", setup_ver_local, safe_pkg)
+                if sv_pull.returncode == 0 and setup_ver_local.is_file():
+                    sv_lines = [ln.strip() for ln in setup_ver_local.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+                    if sv_lines and sv_lines[0].lower() != expected_rules_norm:
+                        blockers.append(
+                            f"Unpacked `setup/version.txt` rules hash '{sv_lines[0].lower()}' lags installed APK "
+                            f"`assets/version.txt` '{expected_rules_norm}'."
+                        )
 
             imported_version_full: str | None = None
             if version_state == "file":
@@ -1319,6 +1362,7 @@ class SafeAdbClient:
             "imported_rimworld_version_full": imported_version_full,
             "imported_rimworld_build": imported_version_full.split()[0] if imported_version_full else None,
             "port_setup_rules_hash": setup_rules_hash,
+            "expected_port_setup_rules_hash": expected_rules_norm,
             "blockers": blockers,
         }
 
@@ -1358,8 +1402,10 @@ class SafeAdbClient:
         trusted_signing_cert_sha256: str | None = None,
         apksigner_binary: Path | None = None,
         aapt2_binary: Path | None = None,
+        jdk_home: Path | None = None,
         require_apksigner: bool = True,
         require_aapt2: bool = True,
+        require_port_setup_asset: bool = True,
     ) -> Any:
         """Cryptographically verify APK manifest package ID, trusted digest, and lab signing cert BEFORE installing."""
         safe_serial = validate_adb_serial(serial)
@@ -1374,8 +1420,10 @@ class SafeAdbClient:
             trusted_signing_cert_sha256=trusted_signing_cert_sha256,
             apksigner_binary=apksigner_binary,
             aapt2_binary=aapt2_binary,
+            jdk_home=jdk_home,
             require_apksigner=require_apksigner,
             require_aapt2=require_aapt2,
+            require_port_setup_asset=require_port_setup_asset,
             runner=self.runner,
         )
         return self._run_adb(["install", "-r", str(apk_file)], serial=safe_serial, timeout=180.0)

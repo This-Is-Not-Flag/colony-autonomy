@@ -12,7 +12,7 @@ from typing import Any
 
 from . import DEVICE_LAB_VERSION
 from .adb import SafeAdbClient
-from .apk_verify import resolve_pinned_sdk_tools
+from .apk_verify import load_trusted_build_manifest, resolve_host_jdk_home, resolve_pinned_sdk_tools, verify_build_manifest_against_lock
 from .builder import build_port17_test_apk, stage_smoke_test_mod
 from .integrity import load_port17_lock, verify_port17_checkout
 from .models import (
@@ -264,33 +264,67 @@ def main(argv: list[str] | None = None) -> int:
             _emit({"ok": False, "status": sel["status"], "errors": [sel["reason"]]}, args.json)
             return 1
         sdk_tools = resolve_pinned_sdk_tools(lab_paths.deps_dir)
+        eff_jdk_home = sdk_tools["jdk_home"] or resolve_host_jdk_home(lab_paths.deps_dir)
         manifest_path = lab_paths.build_manifest_path(policy.test_package)
         lock = load_port17_lock(REPO_ROOT)
         expected_rw_full = str(lock.get("supported_rimworld_versions", {}).get("official_release_revision", "1.7.5028 rev893"))
+        if not manifest_path.is_file() or manifest_path.is_symlink():
+            _emit(
+                {
+                    "ok": False,
+                    "status": "BLOCKED",
+                    "official_evidence_eligible": False,
+                    "errors": [
+                        f"Verified local build manifest ({manifest_path.name}) is missing; official device setup verification requires keystore-bound build manifest provenance."
+                    ],
+                },
+                args.json,
+            )
+            return 1
         try:
+            loaded_manifest = load_trusted_build_manifest(manifest_path)
+            manifest_ok, manifest_errs = verify_build_manifest_against_lock(
+                loaded_manifest, lock, expected_package_id=policy.test_package
+            )
+            if not manifest_ok:
+                _emit(
+                    {
+                        "ok": False,
+                        "status": "BLOCKED",
+                        "official_evidence_eligible": False,
+                        "errors": manifest_errs,
+                    },
+                    args.json,
+                )
+                return 1
             apk_ver = adb.verify_installed_lab_apk(
                 sel["serial"],
                 policy.test_package,
-                build_manifest_path=manifest_path if manifest_path.is_file() else None,
+                build_manifest_path=manifest_path,
                 expected_apk_sha256=args.expected_apk_sha256,
                 trusted_signing_cert_sha256=args.trusted_signing_cert_sha256,
                 apksigner_binary=sdk_tools["apksigner"],
                 aapt2_binary=sdk_tools["aapt2"],
+                jdk_home=eff_jdk_home,
                 require_apksigner=True,
                 require_aapt2=True,
+                require_port_setup_asset=True,
             )
             setup_ver = adb.verify_imported_game_setup(
                 sel["serial"],
                 policy.test_package,
                 expected_rimworld_version_full=expected_rw_full,
+                expected_port_setup_rules_hash=apk_ver["port_setup_rules_hash"],
+                require_expected_rules_hash=True,
             )
         except (FileNotFoundError, PermissionError, RuntimeError, ValueError) as exc:
-            _emit({"ok": False, "status": "BLOCKED", "errors": [str(exc)]}, args.json)
+            _emit({"ok": False, "status": "BLOCKED", "official_evidence_eligible": False, "errors": [str(exc)]}, args.json)
             return 1
         overall_ok = bool(apk_ver["verified"] and setup_ver["ok"])
         out = {
             "ok": overall_ok,
             "status": "LOCAL_VERIFIED" if overall_ok else setup_ver["status"],
+            "official_evidence_eligible": overall_ok,
             "installed_apk": apk_ver,
             "imported_game_setup": setup_ver,
             "blockers": setup_ver["blockers"],

@@ -14,7 +14,13 @@ from typing import Any
 
 from .adb import RIMWORLD_DATA_REL, SafeAdbClient
 from .agent_rpc import AgentSession
-from .apk_verify import load_trusted_build_manifest, normalize_sha256_digest, resolve_pinned_sdk_tools
+from .apk_verify import (
+    load_trusted_build_manifest,
+    normalize_sha256_digest,
+    resolve_host_jdk_home,
+    resolve_pinned_sdk_tools,
+    verify_build_manifest_against_lock,
+)
 from .command_runner import CommandRunner, SubprocessRunner
 from .integrity import load_port17_lock, sha256_file
 from .models import (
@@ -43,6 +49,7 @@ from .parsers import (
     parse_scene_set_events,
     parse_smoke_mod_markers,
     parse_startup_ms,
+    parse_trusted_animal_count,
 )
 from .redactor import (
     build_baseline_benchmark_report,
@@ -895,6 +902,7 @@ def run_smoke_workflow(
     sdk_tools = resolve_pinned_sdk_tools(lab_paths.deps_dir)
     eff_apksigner = apksigner_binary or sdk_tools["apksigner"]
     eff_aapt2 = aapt2_binary or sdk_tools["aapt2"]
+    eff_jdk_home = sdk_tools["jdk_home"] or resolve_host_jdk_home(lab_paths.deps_dir)
     if eff_apksigner is None or not eff_apksigner.is_file() or eff_aapt2 is None or not eff_aapt2.is_file():
         detail = "Pinned Android SDK build-tools 34.0.0 binaries (apksigner and aapt2) are required for live APK verification."
         substeps["apk_verification_and_install"] = {"status": "LOCAL_REQUIRED", "detail": detail}
@@ -906,6 +914,55 @@ def run_smoke_workflow(
             "substeps": substeps,
             "missing_local_prerequisites": [detail],
             "blockers": [detail],
+        }
+
+    default_manifest = lab_paths.build_manifest_path(safe_pkg)
+    if not default_manifest.is_file() or default_manifest.is_symlink():
+        detail = (
+            f"Verified local build manifest ({default_manifest.name}) is missing; "
+            "official live smoke/baseline runs require a keystore-bound build manifest matching upstream/port17.lock.json."
+        )
+        substeps["apk_verification_and_install"] = {"status": "BLOCKED", "detail": detail}
+        return {
+            "ok": False,
+            "dry_run": False,
+            "status": "BLOCKED",
+            "official_evidence_eligible": False,
+            "test_package": safe_pkg,
+            "substeps": substeps,
+            "missing_local_prerequisites": [],
+            "blockers": [detail],
+        }
+    try:
+        loaded_manifest = load_trusted_build_manifest(default_manifest)
+    except (FileNotFoundError, ValueError) as exc:
+        detail = f"Invalid build manifest: {exc}"
+        substeps["apk_verification_and_install"] = {"status": "BLOCKED", "detail": detail}
+        return {
+            "ok": False,
+            "dry_run": False,
+            "status": "BLOCKED",
+            "official_evidence_eligible": False,
+            "test_package": safe_pkg,
+            "substeps": substeps,
+            "missing_local_prerequisites": [],
+            "blockers": [detail],
+        }
+    manifest_lock_ok, manifest_lock_errors = verify_build_manifest_against_lock(
+        loaded_manifest, lock, expected_package_id=safe_pkg
+    )
+    if not manifest_lock_ok:
+        detail = "; ".join(manifest_lock_errors)
+        substeps["apk_verification_and_install"] = {"status": "BLOCKED", "detail": detail}
+        return {
+            "ok": False,
+            "dry_run": False,
+            "status": "BLOCKED",
+            "official_evidence_eligible": False,
+            "test_package": safe_pkg,
+            "substeps": substeps,
+            "missing_local_prerequisites": [],
+            "blockers": manifest_lock_errors,
         }
 
     target_serial = selection["serial"]
@@ -948,12 +1005,7 @@ def run_smoke_workflow(
         "detail": f"Verified physical ARM64 device ({profile.model}) within thermal start envelope.",
     }
 
-    default_manifest = lab_paths.build_manifest_path(safe_pkg)
-    manifest_arg = (
-        default_manifest
-        if (default_manifest.is_file() and expected_apk_sha256 is None and trusted_signing_cert_sha256 is None)
-        else None
-    )
+    manifest_arg = default_manifest
 
     if apk_path is not None:
         if not apk_path.is_file():
@@ -978,8 +1030,10 @@ def run_smoke_workflow(
                 trusted_signing_cert_sha256=trusted_signing_cert_sha256,
                 apksigner_binary=eff_apksigner,
                 aapt2_binary=eff_aapt2,
+                jdk_home=eff_jdk_home,
                 require_apksigner=True,
                 require_aapt2=True,
+                require_port_setup_asset=True,
             )
         except (FileNotFoundError, PermissionError, ValueError) as exc:
             substeps["apk_verification_and_install"] = {"status": "BLOCKED", "detail": str(exc)}
@@ -1005,7 +1059,7 @@ def run_smoke_workflow(
                 "blockers": [detail],
             }
 
-    # Read-only verify the ACTUALLY INSTALLED on-device APK (whether just installed or pre-installed)
+    # Read-only verify the ACTUALLY INSTALLED monolithic on-device APK against the verified build manifest
     try:
         installed_apk_info = adb.verify_installed_lab_apk(
             target_serial,
@@ -1015,8 +1069,10 @@ def run_smoke_workflow(
             trusted_signing_cert_sha256=trusted_signing_cert_sha256,
             apksigner_binary=eff_apksigner,
             aapt2_binary=eff_aapt2,
+            jdk_home=eff_jdk_home,
             require_apksigner=True,
             require_aapt2=True,
+            require_port_setup_asset=True,
         )
     except (FileNotFoundError, PermissionError, ValueError) as exc:
         substeps["apk_verification_and_install"] = {"status": "BLOCKED", "detail": str(exc)}
@@ -1034,12 +1090,14 @@ def run_smoke_workflow(
         "detail": f"Cryptographically verified installed on-device APK ({installed_apk_info['apk_sha256']}).",
     }
 
-    # Read-only verify on-device PortSetup game import gate BEFORE any pre-launch config writes
+    # Read-only verify on-device PortSetup game import gate (including APK assets/version.txt rules hash) BEFORE any writes
     try:
         setup_check = adb.verify_imported_game_setup(
             target_serial,
             safe_pkg,
             expected_rimworld_version_full=expected_rw_full,
+            expected_port_setup_rules_hash=installed_apk_info["port_setup_rules_hash"],
+            require_expected_rules_hash=True,
         )
     except (PermissionError, RuntimeError, ValueError) as exc:
         substeps["imported_game_setup_gate"] = {"status": "BLOCKED", "detail": str(exc)}
@@ -1734,6 +1792,7 @@ def run_benchmark_workflow(
     sdk_tools = resolve_pinned_sdk_tools(lab_paths.deps_dir)
     eff_apksigner = apksigner_binary or sdk_tools["apksigner"]
     eff_aapt2 = aapt2_binary or sdk_tools["aapt2"]
+    eff_jdk_home = sdk_tools["jdk_home"] or resolve_host_jdk_home(lab_paths.deps_dir)
     if eff_apksigner is None or not eff_apksigner.is_file() or eff_aapt2 is None or not eff_aapt2.is_file():
         return {
             "ok": False,
@@ -1760,34 +1819,65 @@ def run_benchmark_workflow(
     expected_rw_full = str(
         lock.get("supported_rimworld_versions", {}).get("official_release_revision", "1.7.5028 rev893")
     ).strip()
-    pinned_upstream_commit = str(lock.get("pinned_commit_sha", ""))
-    pinned_dotnet_version = str(lock.get("runtime_target", {}).get("dotnet_version", "10.0.12"))
-    pinned_modprep_version = int(lock.get("runtime_target", {}).get("modprep_rules_version", 16))
     ca_git_info = _resolve_verified_ca_commit(repo_root, runner=adb.runner)
 
     default_manifest = lab_paths.build_manifest_path(safe_pkg)
-    manifest_arg = (
-        default_manifest
-        if (default_manifest.is_file() and expected_apk_sha256 is None and trusted_signing_cert_sha256 is None)
-        else None
+    if not default_manifest.is_file() or default_manifest.is_symlink():
+        return {
+            "ok": False,
+            "dry_run": False,
+            "status": "BLOCKED",
+            "official_evidence_eligible": False,
+            "device": profile.to_dict(),
+            "blockers": [
+                f"Verified local build manifest ({default_manifest.name}) is missing; refusing to attribute "
+                "pinned lockfile provenance to an external or unmanifested APK."
+            ],
+        }
+    try:
+        loaded_manifest = load_trusted_build_manifest(default_manifest)
+    except (FileNotFoundError, ValueError) as exc:
+        return {
+            "ok": False,
+            "dry_run": False,
+            "status": "BLOCKED",
+            "official_evidence_eligible": False,
+            "device": profile.to_dict(),
+            "blockers": [f"Invalid local build manifest: {exc}"],
+        }
+    manifest_lock_ok, manifest_lock_errors = verify_build_manifest_against_lock(
+        loaded_manifest, lock, expected_package_id=safe_pkg
     )
+    if not manifest_lock_ok:
+        return {
+            "ok": False,
+            "dry_run": False,
+            "status": "BLOCKED",
+            "official_evidence_eligible": False,
+            "device": profile.to_dict(),
+            "blockers": manifest_lock_errors,
+        }
+
     try:
         installed_apk_info = adb.verify_installed_lab_apk(
             target_serial,
             safe_pkg,
-            build_manifest_path=manifest_arg,
+            build_manifest_path=default_manifest,
             expected_apk_sha256=expected_apk_sha256,
             trusted_signing_cert_sha256=trusted_signing_cert_sha256,
             apksigner_binary=eff_apksigner,
             aapt2_binary=eff_aapt2,
+            jdk_home=eff_jdk_home,
             require_apksigner=True,
             require_aapt2=True,
+            require_port_setup_asset=True,
         )
     except (FileNotFoundError, PermissionError, ValueError) as exc:
         return {
             "ok": False,
             "dry_run": False,
             "status": "BLOCKED",
+            "official_evidence_eligible": False,
             "device": profile.to_dict(),
             "blockers": [str(exc)],
         }
@@ -1797,12 +1887,15 @@ def run_benchmark_workflow(
             target_serial,
             safe_pkg,
             expected_rimworld_version_full=expected_rw_full,
+            expected_port_setup_rules_hash=installed_apk_info["port_setup_rules_hash"],
+            require_expected_rules_hash=True,
         )
     except (PermissionError, RuntimeError, ValueError) as exc:
         return {
             "ok": False,
             "dry_run": False,
             "status": "BLOCKED",
+            "official_evidence_eligible": False,
             "device": profile.to_dict(),
             "blockers": [str(exc)],
         }
@@ -1811,6 +1904,7 @@ def run_benchmark_workflow(
             "ok": False,
             "dry_run": False,
             "status": setup_check["status"],
+            "official_evidence_eligible": False,
             "device": profile.to_dict(),
             "blockers": setup_check["blockers"],
         }
@@ -1819,6 +1913,11 @@ def run_benchmark_workflow(
     verified_rw_build = str(setup_check["imported_rimworld_build"])
     verified_artifact_sha = str(installed_apk_info["apk_sha256"])
     verified_signing_cert_sha = str(installed_apk_info["signing_cert_sha256"])
+    verified_port_setup_rules_hash = str(installed_apk_info["port_setup_rules_hash"])
+    verified_upstream_commit = str(loaded_manifest["upstream_commit"])
+    verified_upstream_tree = str(loaded_manifest["upstream_tree"])
+    verified_dotnet_version = str(loaded_manifest["dotnet_runtime_version"])
+    verified_modprep_version = int(loaded_manifest["modprep_rules_version"])
 
     lab_paths.ensure_dirs()
     run_id = f"bench-{scenario_id}-t{population_tier}-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{run_nonce}"
@@ -2252,14 +2351,25 @@ def run_benchmark_workflow(
 
                 trial_ok = len(validation_errors) == 0
                 scene_first = scene_events[0] if len(scene_events) == 1 else None
-                observed_animal_count = (
+                observed_non_colonist_pawns = (
                     max(0, scene_first.all_pawns_spawned - scene_first.colonists_spawned)
                     if scene_first is not None
                     else None
                 )
+                if scene_first is not None:
+                    observed_animal_count, animal_count_source = parse_trusted_animal_count(
+                        raw_log,
+                        expected_pid=run_pid,
+                        expected_all_pawns=scene_first.all_pawns_spawned,
+                        expected_colonists=scene_first.colonists_spawned,
+                    )
+                else:
+                    observed_animal_count, animal_count_source = None, "missing_scene"
 
                 captured_evidence = {
                     "run_ok": trial_ok,
+                    "official_evidence_eligible": True,
+                    "manifest_provenance_verified": True,
                     "aborted": aborted_reason is not None,
                     "aborted_for_thermal": aborted_for_thermal,
                     "abort_reason": aborted_reason,
@@ -2276,13 +2386,15 @@ def run_benchmark_workflow(
                     "apk_verified_on_device": True,
                     "artifact_sha256": verified_artifact_sha,
                     "signing_cert_sha256": verified_signing_cert_sha,
-                    "upstream_commit": pinned_upstream_commit,
+                    "port_setup_rules_hash": verified_port_setup_rules_hash,
+                    "upstream_commit": verified_upstream_commit,
+                    "upstream_tree": verified_upstream_tree,
                     "ca_commit": ca_git_info["ca_commit"],
                     "ca_worktree_clean": ca_git_info["worktree_clean"],
                     "rimworld_version": verified_rw_build,
                     "rimworld_version_full": verified_rw_full,
-                    "dotnet_runtime_version": pinned_dotnet_version,
-                    "modprep_rules_version": pinned_modprep_version,
+                    "dotnet_runtime_version": verified_dotnet_version,
+                    "modprep_rules_version": verified_modprep_version,
                     "verified_active_dlcs": live_mods_parsed["active_dlcs"] if live_mods_parsed else None,
                     "verified_active_mods": live_mods_parsed["non_core_mods"] if live_mods_parsed else None,
                     "scenario_id": scenario_id,
@@ -2298,7 +2410,9 @@ def run_benchmark_workflow(
                     "repeat_index": repeat_idx,
                     "repeat_count": repeats,
                     "observed_scene": scene_first.to_dict() if scene_first else None,
+                    "observed_non_colonist_pawns_spawned": observed_non_colonist_pawns,
                     "observed_animal_count": observed_animal_count,
+                    "observed_animal_count_source": animal_count_source,
                     "observed_graphics": observed_graphics,
                     "stderr_pulled": stderr_pulled,
                     "startup_ms": startup_ms,
@@ -2494,6 +2608,11 @@ def redact_private_bundle_to_public_report(
             errors.append("Refused LOCAL_VERIFIED export when thermal monitoring was unavailable or invalid.")
         if evidence.get("apk_verified_on_device") is not True:
             errors.append("Refused LOCAL_VERIFIED export without cryptographic verification of the installed on-device APK.")
+        if evidence.get("official_evidence_eligible") is not True or evidence.get("manifest_provenance_verified") is not True:
+            errors.append(
+                "Refused LOCAL_VERIFIED export without verified keystore-bound build manifest provenance "
+                "(dirty checkouts and external/unmanifested APKs are ineligible for official baseline qualification)."
+            )
 
     # Require verified evidence provenance fields (never fall back to caller meta.json!)
     required_evidence_scalars = (
@@ -2647,7 +2766,13 @@ def redact_private_bundle_to_public_report(
 
     observed_animal_count = evidence.get("observed_animal_count")
     if not isinstance(observed_animal_count, int) or isinstance(observed_animal_count, bool) or observed_animal_count < 0:
-        errors.append("Captured evidence is missing verified non-negative observed_animal_count.")
+        non_col = evidence.get("observed_non_colonist_pawns_spawned")
+        errors.append(
+            f"Captured evidence lacks a measured animal_count (observed_non_colonist_pawns_spawned={non_col!r}); "
+            "`all_pawns_spawned - colonists_spawned` includes non-colonist humans/mechanoids/entities and is never "
+            "labeled animal_count. Measure animals with bounded trusted game-side telemetry or use a zero-non-colonist "
+            "baseline fixture where all_pawns_spawned == colonists_spawned."
+        )
 
     if errors:
         return {

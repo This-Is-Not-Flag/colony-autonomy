@@ -9,7 +9,9 @@ import shutil
 from typing import Any
 
 from .apk_verify import (
+    build_java_tool_env,
     extract_keystore_cert_sha256,
+    resolve_host_jdk_home,
     resolve_pinned_sdk_tools,
     verify_apk_before_install,
 )
@@ -121,7 +123,13 @@ def build_port17_test_apk(
             "ok": True,
             "dry_run": True,
             "status": "NOT_TESTED",
+            "official_evidence_eligible": bool(
+                port17_check.get("official_evidence_eligible")
+                and not port17_check.get("dirty", False)
+                and game_check["ok"]
+            ),
             "upstream_commit": lock["pinned_commit_sha"],
+            "upstream_dirty": bool(port17_check.get("dirty", False)),
             "modprep_rules_version": modprep_rules_version,
             "test_package": safe_pkg,
             "test_label": policy.test_label,
@@ -164,6 +172,7 @@ def build_port17_test_apk(
     eff_apksigner = apksigner_binary or sdk_tools["apksigner"]
     eff_aapt2 = aapt2_binary or sdk_tools["aapt2"]
     eff_keytool = keytool_binary or sdk_tools["keytool"]
+    eff_jdk_home = sdk_tools["jdk_home"] or resolve_host_jdk_home(lab_paths.deps_dir)
 
     blockers: list[str] = []
     if not port17_check["ok"]:
@@ -242,6 +251,7 @@ def build_port17_test_apk(
                 "CN=port17-calab",
             ],
             timeout=30.0,
+            env=build_java_tool_env(eff_jdk_home),
         )
         if gen_res.returncode != 0 or not lab_paths.keystore_path.is_file():
             _cleanup_build_outputs(lab_paths.keystore_path)
@@ -265,6 +275,7 @@ def build_port17_test_apk(
         expected_keystore_cert_sha256 = extract_keystore_cert_sha256(
             lab_paths.keystore_path,
             keytool_binary=eff_keytool,
+            jdk_home=eff_jdk_home,
             runner=cmd_runner,
         )
     except (FileNotFoundError, PermissionError, ValueError) as exc:
@@ -284,6 +295,8 @@ def build_port17_test_apk(
         }
 
     base_env = dict(os.environ)
+    if eff_jdk_home is not None:
+        base_env["JAVA_HOME"] = str(eff_jdk_home)
     base_env["DEPS_DIR"] = lab_paths.deps_dir.as_posix()
     base_env["RIMWORLD_DIR"] = rimworld_dir.resolve().as_posix()
     base_env["HARMONY_DLL"] = harmony_dll.resolve().as_posix()
@@ -367,8 +380,10 @@ def build_port17_test_apk(
             trusted_signing_cert_sha256=expected_keystore_cert_sha256,
             apksigner_binary=eff_apksigner,
             aapt2_binary=eff_aapt2,
+            jdk_home=eff_jdk_home,
             require_apksigner=True,
             require_aapt2=True,
+            require_port_setup_asset=True,
             runner=cmd_runner,
         )
     except (FileNotFoundError, PermissionError, ValueError) as exc:
@@ -377,6 +392,7 @@ def build_port17_test_apk(
             "ok": False,
             "dry_run": False,
             "status": "BLOCKED",
+            "official_evidence_eligible": False,
             "upstream_commit": lock["pinned_commit_sha"],
             "modprep_rules_version": modprep_rules_version,
             "test_package": safe_pkg,
@@ -388,14 +404,27 @@ def build_port17_test_apk(
             "blockers": [f"Built APK failed cryptographic/manifest verification against lab keystore: {exc}"],
         }
 
+    official_eligible = bool(
+        port17_check.get("official_evidence_eligible")
+        and not port17_check.get("dirty", False)
+        and game_check["ok"]
+    )
+    dotnet_runtime_version = str(lock.get("runtime_target", {}).get("dotnet_version", "10.0.12"))
     manifest = {
-        "upstream_commit": lock["pinned_commit_sha"],
+        "manifest_schema_version": "1.1.0",
+        "official_evidence_eligible": official_eligible,
+        "upstream_commit": port17_check.get("actual_commit_sha") or lock["pinned_commit_sha"],
+        "upstream_tree": port17_check.get("actual_tree_sha") or lock.get("pinned_tree_sha"),
+        "upstream_dirty": bool(port17_check.get("dirty", False)),
+        "dotnet_runtime_version": dotnet_runtime_version,
         "modprep_rules_version": modprep_rules_version,
         "test_package": safe_pkg,
         "manifest_package_verified": verified_apk["package_id"],
         "apk_name": staged_apk_path.name,
         "apk_sha256": apk_digest,
         "signing_cert_sha256": expected_keystore_cert_sha256,
+        "port_setup_rules_hash": verified_apk["port_setup_rules_hash"],
+        "port_setup_target_build": verified_apk["port_setup_target_build"],
         "keystore_fingerprint_bound": True,
         "apksigner_verified": True,
         "aapt2_verified": True,
@@ -403,6 +432,8 @@ def build_port17_test_apk(
         "rimworld_version": game_check["detected_version"],
         "rimworld_version_full": game_check["detected_version_full"],
         "harmony_version": game_check["harmony_version"],
+        "harmony_assembly_name": game_check.get("harmony_assembly_name"),
+        "harmony_assembly_version": game_check.get("harmony_assembly_version"),
         "lawful_provenance_attested": True,
         "input_digests": game_check["input_digests"],
         "step_results": step_results,
@@ -411,16 +442,21 @@ def build_port17_test_apk(
     return {
         "ok": True,
         "dry_run": False,
-        "status": "LOCAL_VERIFIED",
-        "upstream_commit": lock["pinned_commit_sha"],
+        "status": "LOCAL_VERIFIED" if official_eligible else "NOT_TESTED",
+        "official_evidence_eligible": official_eligible,
+        "upstream_dirty": bool(port17_check.get("dirty", False)),
+        "upstream_commit": manifest["upstream_commit"],
+        "upstream_tree": manifest["upstream_tree"],
         "modprep_rules_version": modprep_rules_version,
         "test_package": safe_pkg,
         "test_label": policy.test_label,
         "apk_built": True,
         "apk_sha256": apk_digest,
         "signing_cert_sha256": expected_keystore_cert_sha256,
+        "port_setup_rules_hash": verified_apk["port_setup_rules_hash"],
         "apk_size_bytes": staged_apk_path.stat().st_size,
         "step_results": step_results,
+        "warnings": list(port17_check.get("warnings", [])),
         "blockers": [],
     }
 
@@ -510,6 +546,44 @@ def stage_smoke_test_mod(
 
     cmd_runner = runner or SubprocessRunner()
     res = cmd_runner.run(cmd, timeout=180.0)
+    if (res.returncode != 0 or not out_dll.is_file()) and dotnet_bin and rimworld_dir is not None:
+        # Fallback for Windows hosts with .NET 8/9 runtime + pinned Port17 Roslyn 4.11.0 & .NET 10.0.12 reference pack
+        roslyn_csc = lab_paths.deps_dir / "roslyn" / "pkg" / "tools" / "net8.0" / "any" / "csc.dll"
+        rt_dir = (
+            lab_paths.deps_dir
+            / "dotnet-android-coreclr"
+            / "runtimes"
+            / "android-arm64"
+            / "lib"
+            / "net10.0"
+        )
+        src_cs = mod_src_root / "Source" / "SmokeTestMod.cs"
+        if roslyn_csc.is_file() and (rt_dir / "System.Runtime.dll").is_file() and src_cs.is_file():
+            refs = [
+                rt_dir / "System.Runtime.dll",
+                rt_dir / "System.Private.CoreLib.dll",
+                rt_dir / "System.Collections.dll",
+                rt_dir / "netstandard.dll",
+                rimworld_dir.resolve() / "Assembly-CSharp.dll",
+            ]
+            for opt_rw in ("UnityStubs.dll", "Waylith.UnityCompat.dll"):
+                cand_rw = rimworld_dir.resolve() / opt_rw
+                if cand_rw.is_file():
+                    refs.append(cand_rw)
+            csc_cmd = [
+                dotnet_bin,
+                str(roslyn_csc),
+                "-nologo",
+                "-target:library",
+                "-optimize+",
+                "-deterministic+",
+                "-nostdlib+",
+                "-noconfig",
+                f"-out:{out_dll}",
+                *[f"-r:{r}" for r in refs if r.is_file()],
+                str(src_cs),
+            ]
+            res = cmd_runner.run(csc_cmd, timeout=120.0)
     if res.returncode != 0 or not out_dll.is_file():
         _cleanup_build_outputs(out_dll)
         return {

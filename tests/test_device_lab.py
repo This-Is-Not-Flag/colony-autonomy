@@ -45,19 +45,26 @@ from tools.device_lab.apk_verify import (
     APK_SIG_BLOCK_MAGIC,
     APK_SIG_SCHEME_V2_ID,
     APK_SIG_SCHEME_V3_ID,
+    build_java_tool_env,
     extract_apk_manifest_package,
+    extract_apk_port_setup_version,
     extract_apk_signing_cert_sha256s,
     extract_keystore_cert_sha256,
+    load_trusted_build_manifest,
+    resolve_host_jdk_home,
     verify_apk_before_install,
+    verify_build_manifest_against_lock,
 )
 from tools.device_lab.builder import PORT17_BUILD_STEPS, build_port17_test_apk, stage_smoke_test_mod
 from tools.device_lab.cli import main as cli_main
 from tools.device_lab.command_runner import SubprocessRunner
 from tools.device_lab.integrity import (
+    NATIVE_ONLY_RIMWORLD_DLLS,
     REQUIRED_RIMWORLD_17_BASE_FILES,
     REQUIRED_RIMWORLD_DATA_MARKER,
     WINDOWING_ASSEMBLY_NAME,
     load_port17_lock,
+    read_managed_assembly_metadata,
     sha256_file,
     verify_harmony_assembly,
     verify_port17_checkout,
@@ -87,6 +94,7 @@ from tools.device_lab.parsers import (
     parse_scene_set_events,
     parse_smoke_mod_markers,
     parse_startup_ms,
+    parse_trusted_animal_count,
 )
 from tools.device_lab.redactor import (
     build_baseline_benchmark_report,
@@ -114,7 +122,7 @@ VALID_MINIMAL_RWS_XML = (
 
 
 def _build_minimal_pe_dll_bytes(extra_ascii: bytes = b"") -> bytes:
-    """Build a minimal non-executable PE (`MZ` + `PE\\0\\0`) stub for deterministic input checks."""
+    """Build a minimal non-executable native PE (`MZ` + `PE\\0\\0`) stub without an ECMA-335 CLI header."""
     pe_offset = 0x40
     header = b"MZ" + (b"\x00" * (0x3C - 2)) + struct.pack("<I", pe_offset)
     body = b"PE\x00\x00" + (b"\x00" * 64) + extra_ascii
@@ -123,11 +131,222 @@ def _build_minimal_pe_dll_bytes(extra_ascii: bytes = b"") -> bytes:
     return header + body
 
 
-def _write_valid_harmony_304_dll(path: Path, *, version_text: str = "3.0.4") -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    marker = f"0Harmony HarmonyLib {version_text}".encode("ascii")
-    path.write_bytes(_build_minimal_pe_dll_bytes(marker))
-    return path
+def _encode_ecma335_compressed_uint(val: int) -> bytes:
+    if val < 0x80:
+        return bytes([val])
+    if val < 0x4000:
+        return bytes([0x80 | (val >> 8), val & 0xFF])
+    return bytes([0xC0 | (val >> 24), (val >> 16) & 0xFF, (val >> 8) & 0xFF, val & 0xFF])
+
+
+def _build_minimal_ecma335_assembly_bytes(
+    assembly_name: str,
+    *,
+    version: tuple[int, int, int, int] = (1, 0, 0, 0),
+    defined_types: tuple[tuple[str, str], ...] = (),
+    file_version: str | None = None,
+    informational_version: str | None = None,
+    trailing_bytes: bytes = b"",
+) -> bytes:
+    """Build a valid non-executable PE32 ECMA-335 CLI assembly (`BSJB`, `#~`, `#Strings`, `#GUID`, `#Blob`)."""
+    strings_buf = bytearray(b"\x00")
+    str_offsets: dict[str, int] = {"": 0}
+
+    def _add_str(text: str) -> int:
+        if not text:
+            return 0
+        if text in str_offsets:
+            return str_offsets[text]
+        off = len(strings_buf)
+        strings_buf.extend(text.encode("utf-8") + b"\x00")
+        str_offsets[text] = off
+        return off
+
+    blob_buf = bytearray(b"\x00")
+
+    def _add_blob(payload: bytes) -> int:
+        if not payload:
+            return 0
+        off = len(blob_buf)
+        blob_buf.extend(_encode_ecma335_compressed_uint(len(payload)) + payload)
+        return off
+
+    mod_name_idx = _add_str(f"{assembly_name}.dll")
+    lt_mod_idx = _add_str("<Module>")
+    asm_name_idx = _add_str(assembly_name)
+
+    attr_specs: list[tuple[str, str]] = []
+    if file_version is not None:
+        attr_specs.append(("AssemblyFileVersionAttribute", file_version))
+    if informational_version is not None:
+        attr_specs.append(("AssemblyInformationalVersionAttribute", informational_version))
+
+    typeref_rows: list[bytes] = []
+    memberref_rows: list[bytes] = []
+    customattr_rows: list[bytes] = []
+    if attr_specs:
+        ns_idx = _add_str("System.Reflection")
+        ctor_idx = _add_str(".ctor")
+        ctor_sig_idx = _add_blob(b"\x20\x01\x01\x0e")
+        for r_idx, (attr_type_name, attr_val) in enumerate(attr_specs, start=1):
+            tn_idx = _add_str(attr_type_name)
+            typeref_rows.append(struct.pack("<HHH", 0, tn_idx, ns_idx))
+            memberref_rows.append(struct.pack("<HHH", (r_idx << 3) | 1, ctor_idx, ctor_sig_idx))
+            v_utf8 = attr_val.encode("utf-8")
+            ca_blob = struct.pack("<H", 0x0001) + _encode_ecma335_compressed_uint(len(v_utf8)) + v_utf8 + b"\x00\x00"
+            val_blob_idx = _add_blob(ca_blob)
+            # Parent = Assembly row 1 -> (1 << 5) | 14 == 46; Type = MemberRef row r_idx -> (r_idx << 3) | 3
+            customattr_rows.append(struct.pack("<HHH", (1 << 5) | 14, (r_idx << 3) | 3, val_blob_idx))
+
+    typedef_rows: list[bytes] = [struct.pack("<IHHHHH", 0, lt_mod_idx, 0, 0, 1, 1)]
+    for ns_val, nm_val in defined_types:
+        typedef_rows.append(
+            struct.pack("<IHHHHH", 0x00100001, _add_str(nm_val), _add_str(ns_val), 0, 1, 1)
+        )
+
+    module_row = struct.pack("<HHHHH", 0, mod_name_idx, 1, 0, 0)
+    maj, min_v, bld, rev = version
+    assembly_row = struct.pack("<IHHHHIHHH", 0x8004, maj, min_v, bld, rev, 0, 0, asm_name_idx, 0)
+
+    while len(strings_buf) % 4 != 0:
+        strings_buf.append(0)
+    while len(blob_buf) % 4 != 0:
+        blob_buf.append(0)
+    guid_bytes = b"\x00" * 16
+
+    populated_tables: list[tuple[int, int, bytes]] = [(0x00, 1, module_row)]
+    if typeref_rows:
+        populated_tables.append((0x01, len(typeref_rows), b"".join(typeref_rows)))
+    populated_tables.append((0x02, len(typedef_rows), b"".join(typedef_rows)))
+    if memberref_rows:
+        populated_tables.append((0x0A, len(memberref_rows), b"".join(memberref_rows)))
+    if customattr_rows:
+        populated_tables.append((0x0C, len(customattr_rows), b"".join(customattr_rows)))
+    populated_tables.append((0x20, 1, assembly_row))
+
+    valid_mask = 0
+    for tid, _cnt, _payload in populated_tables:
+        valid_mask |= 1 << tid
+
+    t_stream = bytearray(struct.pack("<IBBBBQQ", 0, 2, 0, 0, 1, valid_mask, 0))
+    for _tid, cnt, _payload in populated_tables:
+        t_stream.extend(struct.pack("<I", cnt))
+    for _tid, _cnt, payload in populated_tables:
+        t_stream.extend(payload)
+    while len(t_stream) % 4 != 0:
+        t_stream.append(0)
+
+    ver_str = b"v4.0.30319\x00\x00"  # 12 bytes
+    # 16 (BSJB root) + 12 (ver_str) + 4 (flags/streams) + (12 + 20 + 16 + 16 stream headers) == 96 bytes
+    off_tilde = 96
+    off_strings = off_tilde + len(t_stream)
+    off_guid = off_strings + len(strings_buf)
+    off_blob = off_guid + len(guid_bytes)
+
+    meta_root = (
+        struct.pack("<IHHII", 0x424A5342, 1, 1, 0, len(ver_str))
+        + ver_str
+        + struct.pack("<HH", 0, 4)
+        + struct.pack("<II", off_tilde, len(t_stream))
+        + b"#~\x00\x00"
+        + struct.pack("<II", off_strings, len(strings_buf))
+        + b"#Strings\x00\x00\x00\x00"
+        + struct.pack("<II", off_guid, len(guid_bytes))
+        + b"#GUID\x00\x00\x00"
+        + struct.pack("<II", off_blob, len(blob_buf))
+        + b"#Blob\x00\x00\x00"
+        + bytes(t_stream)
+        + bytes(strings_buf)
+        + guid_bytes
+        + bytes(blob_buf)
+    )
+
+    cor20_header = struct.pack("<IHHIII", 72, 2, 5, 0x2000 + 72, len(meta_root), 1) + (b"\x00" * 52)
+    sec_payload = cor20_header + meta_root + trailing_bytes
+    raw_sec_size = ((len(sec_payload) + 0x1FF) // 0x200) * 0x200
+    padded_sec = sec_payload + (b"\x00" * (raw_sec_size - len(sec_payload)))
+
+    dos_hdr = b"MZ" + (b"\x00" * (0x3C - 2)) + struct.pack("<I", 0x80) + (b"\x00" * (0x80 - 0x40))
+    coff_hdr = b"PE\x00\x00" + struct.pack("<HHIIIHH", 0x014C, 1, 0, 0, 0, 0xE0, 0x2002)
+    opt_hdr = bytearray(0xE0)
+    struct.pack_into("<H", opt_hdr, 0, 0x010B)
+    struct.pack_into("<I", opt_hdr, 92, 16)
+    struct.pack_into("<II", opt_hdr, 96 + 14 * 8, 0x2000, 72)
+
+    sec_hdr = struct.pack(
+        "<8sIIIIIIHHI",
+        b".text\x00\x00\x00",
+        len(sec_payload),
+        0x2000,
+        raw_sec_size,
+        0x200,
+        0,
+        0,
+        0,
+        0,
+        0x60000020,
+    )
+    headers = dos_hdr + coff_hdr + bytes(opt_hdr) + sec_hdr
+    padded_headers = headers + (b"\x00" * (0x200 - len(headers)))
+    return padded_headers + padded_sec
+
+
+def _write_valid_harmony_304_dll(
+    path: Path,
+    *,
+    version_text: str = "3.0.4",
+    package_id: str = "brrainz.harmony",
+) -> Path:
+    """Create an official `brrainz.harmony` Workshop 2009463077 mod layout with real ECMA-335 CLI assemblies."""
+    # Place inside `<mod_root>/1.7/Assemblies/0Harmony.dll` so official source layout checks succeed
+    if path.parent.name.lower() == "assemblies" and path.parent.parent.name == "1.7":
+        mod_root = path.parent.parent.parent
+        dll_target = path
+    else:
+        mod_root = path.parent / f"{path.stem}_workshop_2009463077"
+        dll_target = mod_root / "1.7" / "Assemblies" / "0Harmony.dll"
+
+    (mod_root / "About").mkdir(parents=True, exist_ok=True)
+    (mod_root / "About" / "About.xml").write_text(
+        f"<ModMetaData><name>Harmony</name><packageId>{package_id}</packageId></ModMetaData>\n",
+        encoding="utf-8",
+    )
+    asm_dir = dll_target.parent
+    asm_dir.mkdir(parents=True, exist_ok=True)
+
+    v_parts = [int(p) if p.isdigit() else 0 for p in version_text.split(".")]
+    while len(v_parts) < 4:
+        v_parts.append(0)
+    mod_ver_tuple = (v_parts[0], v_parts[1], v_parts[2], v_parts[3])
+    harmony_core_ver = (v_parts[0], 0, 0, 0) if version_text == "3.0.4" else mod_ver_tuple
+    harmony_info_ver = "3.0.0-rc.7" if version_text == "3.0.4" else version_text
+
+    dll_target.write_bytes(
+        _build_minimal_ecma335_assembly_bytes(
+            "0Harmony",
+            version=harmony_core_ver,
+            defined_types=(("HarmonyLib", "Harmony"),),
+            file_version=f"{harmony_core_ver[0]}.{harmony_core_ver[1]}.{harmony_core_ver[2]}.{harmony_core_ver[3]}",
+            informational_version=harmony_info_ver,
+        )
+    )
+    (asm_dir / "HarmonyMod.dll").write_bytes(
+        _build_minimal_ecma335_assembly_bytes(
+            "HarmonyMod",
+            version=mod_ver_tuple,
+            defined_types=(("HarmonyMod", "HarmonyMain"),),
+            file_version=f"{mod_ver_tuple[0]}.{mod_ver_tuple[1]}.{mod_ver_tuple[2]}.{mod_ver_tuple[3]}",
+            informational_version=version_text,
+        )
+    )
+    (asm_dir / "HarmonyMod.RuntimeIL.dll").write_bytes(
+        _build_minimal_ecma335_assembly_bytes(
+            "HarmonyMod.RuntimeIL",
+            version=mod_ver_tuple,
+            defined_types=(("HarmonyMod", "RuntimeIL"),),
+        )
+    )
+    return dll_target
 
 
 def _populate_valid_rimworld_5028_dir(
@@ -151,7 +370,10 @@ def _populate_valid_rimworld_5028_dir(
                 zf.writestr("placeholder.txt", "clean-room-test")
             target.write_bytes(zbuf.getvalue())
         elif rel_name.endswith(".dll"):
-            target.write_bytes(_build_minimal_pe_dll_bytes(rel_name.encode("ascii")))
+            if rel_name in NATIVE_ONLY_RIMWORLD_DLLS:
+                target.write_bytes(_build_minimal_pe_dll_bytes(rel_name.encode("ascii")))
+            else:
+                target.write_bytes(_build_minimal_ecma335_assembly_bytes(Path(rel_name).stem))
     about_xml = rw_dir / REQUIRED_RIMWORLD_DATA_MARKER
     about_xml.parent.mkdir(parents=True, exist_ok=True)
     about_xml.write_text(
@@ -250,13 +472,17 @@ def _build_synthetic_apk_bytes(
     *,
     signed_v2_cert_seed: bytes | None = b"ca-device-lab-unit-test-signing-cert-v1",
     signed_v3_cert_seed: bytes | None = None,
+    port_setup_rules_hash: str | None = "0123456789abcdef",
+    port_setup_target_build: str = "1.7.5028",
 ) -> tuple[bytes, str | None]:
-    """Create an in-memory ZIP APK with binary AXML `AndroidManifest.xml` and optional APK Sig Block v2/v3."""
+    """Create an in-memory ZIP APK with binary AXML `AndroidManifest.xml`, `assets/version.txt`, and optional v2/v3 SigBlock."""
     axml = _encode_minimal_axml_manifest(package_name)
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
         zf.writestr("AndroidManifest.xml", axml)
         zf.writestr("classes.dex", b"dex\n035\x00" + b"\x00" * 32)
+        if port_setup_rules_hash is not None:
+            zf.writestr("assets/version.txt", f"{port_setup_rules_hash}\n{port_setup_target_build}\n")
     raw_zip = buf.getvalue()
 
     if signed_v2_cert_seed is None and signed_v3_cert_seed is None:
@@ -319,8 +545,9 @@ def _stage_verified_lab_apk_and_sdk_tools(
     *,
     package_name: str = DEFAULT_TEST_PACKAGE,
     cert_seed: bytes = b"ca-device-lab-keystore-cert-v1",
+    port_setup_rules_hash: str = "0123456789abcdef",
 ) -> dict[str, object]:
-    """Create stub pinned SDK/JDK binaries and a verified lab APK + build manifest inside `lab_paths`."""
+    """Create stub pinned SDK/JDK binaries and a verified lock-bound lab APK + build manifest inside `lab_paths`."""
     lab_paths.ensure_dirs()
     bt_dir = lab_paths.deps_dir / "android-sdk" / "build-tools" / "34.0.0"
     jdk_bin = lab_paths.deps_dir / "jdk-11.0.14.1+1" / "bin"
@@ -333,23 +560,46 @@ def _stage_verified_lab_apk_and_sdk_tools(
         bt_dir / "apksigner.bat",
         bt_dir / "aapt2",
         bt_dir / "aapt2.exe",
+        jdk_bin / "java",
+        jdk_bin / "java.exe",
         jdk_bin / "keytool",
         jdk_bin / "keytool.exe",
     ):
         tool_path.write_text("stub-binary\n", encoding="utf-8")
 
-    apk_bytes, cert_sha = _build_synthetic_apk_bytes(package_name, signed_v2_cert_seed=cert_seed)
+    apk_bytes, cert_sha = _build_synthetic_apk_bytes(
+        package_name,
+        signed_v2_cert_seed=cert_seed,
+        port_setup_rules_hash=port_setup_rules_hash,
+    )
     assert cert_sha is not None
     apk_path = lab_paths.staged_apk_path(package_name)
     apk_path.write_bytes(apk_bytes)
     apk_sha = f"sha256:{sha256_file(apk_path)}"
+    lock = load_port17_lock(REPO_ROOT)
     manifest_path = lab_paths.build_manifest_path(package_name)
     manifest_path.write_text(
         json.dumps(
             {
+                "manifest_schema_version": "1.1.0",
+                "official_evidence_eligible": True,
+                "upstream_commit": lock["pinned_commit_sha"],
+                "upstream_tree": lock["pinned_tree_sha"],
+                "upstream_dirty": False,
+                "dotnet_runtime_version": lock["runtime_target"]["dotnet_version"],
+                "modprep_rules_version": lock["runtime_target"]["modprep_rules_version"],
                 "test_package": package_name,
                 "apk_sha256": apk_sha,
                 "signing_cert_sha256": cert_sha,
+                "port_setup_rules_hash": port_setup_rules_hash,
+                "port_setup_target_build": "1.7.5028",
+                "rimworld_version": "1.7.5028",
+                "rimworld_version_full": "1.7.5028 rev893",
+                "harmony_version": "3.0.4",
+                "lawful_provenance_attested": True,
+                "keystore_fingerprint_bound": True,
+                "apksigner_verified": True,
+                "aapt2_verified": True,
             },
             indent=2,
         )
@@ -593,8 +843,9 @@ def _render_stock_benchmark_log(
     *,
     save_name: str = "ca_lab_baseline_10p",
     colonists: int = 10,
-    all_pawns: int = 12,
+    all_pawns: int = 10,
     include_graphics_logs: bool = True,
+    trusted_animal_count: int | None = None,
     elapsed_points: tuple[float, ...] = (15.0, 35.0, 40.0, 45.0, 210.0),
 ) -> str:
     """Render realistic PID-scoped Port17 benchmark logcat lines (plus a contaminating PID 999 line)."""
@@ -616,6 +867,11 @@ def _render_stock_benchmark_log(
             f"12-24 12:00:22.100  {pid}  4215 I port17  : [mobile] perf: scene set (map 250x250, {all_pawns} pawns spawned, {colonists} colonists, speed Superfast)",
         ]
     )
+    if trusted_animal_count is not None:
+        lines.append(
+            f"12-24 12:00:22.200  {pid}  4215 I port17  : "
+            f"[CA-Telemetry] map_pawns all={all_pawns} colonists={colonists} animals={trusted_animal_count}"
+        )
     sample_specs = [
         (58.2, 345, 16.8, 21.4, 28),
         (59.4, 358, 16.6, 19.2, 24),
@@ -1729,7 +1985,7 @@ class TestBenchmarkDataIntegrityAndRedactedExport(unittest.TestCase):
                 "scenario_category": "normal_operation",
                 "population_tier": 10,
                 "pawn_count": 10,
-                "animal_count": 2,
+                "animal_count": 0,
                 "map_size": "250x250",
                 "save_id_hash": suite["save_id_hash"],
                 "simulation_speed": "3x",
@@ -3270,6 +3526,515 @@ class TestCa002R2GameInputsHarmonyAndProvenanceAttestation(unittest.TestCase):
             self.assertTrue(res_attested["lawful_provenance_attested"])
             self.assertTrue(res_attested["ok"], msg=f"Unexpected errors: {res_attested['errors']}")
             self.assertEqual(len(res_attested["input_digests"]), 19)  # 18 RimWorld files + 0Harmony.dll
+
+
+# ==============================================================================
+# CA-002-R3 Focused Regression Test Suites (Provenance, Animal Accuracy & Host Toolchain)
+# ==============================================================================
+
+
+class TestCa002R3ProvenanceAnimalAccuracyAndHostToolchain(unittest.TestCase):
+    """CA-002-R3 conditional review fixes: dirty-checkout non-certification, manifest-to-lock binding, PortSetup rules hash, split-APK rejection, non-colonist vs animal_count, ECMA-335 CLI metadata, and Windows JAVA_HOME."""
+
+    def test_dirty_upstream_build_is_never_marked_official_or_accepted_for_live_qualification(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            lab_paths = LabPaths(lab_home=base / "lab")
+            staged = _stage_verified_lab_apk_and_sdk_tools(lab_paths, cert_seed=b"dirty-build-key-v1")
+            expected_cert_sha = str(staged["cert_sha256"])
+            good_apk_bytes = bytes(staged["apk_bytes"])  # type: ignore[arg-type]
+
+            rw_dir = _populate_valid_rimworld_5028_dir(base / "rw5028")
+            harmony = _write_valid_harmony_304_dll(base / "0Harmony.dll")
+            fake_bash = base / "bash.exe"
+            fake_bash.write_text("stub", encoding="utf-8")
+            lab_paths.upstream_port17.mkdir(parents=True, exist_ok=True)
+            lab_paths.keystore_path.write_bytes(b"dedicated-calab-jks")
+
+            lock = load_port17_lock(REPO_ROOT)
+            dirty_p17_stub = {
+                "ok": True,
+                "status": "NOT_TESTED",
+                "official_evidence_eligible": False,
+                "pinned_commit_sha": lock["pinned_commit_sha"],
+                "actual_commit_sha": lock["pinned_commit_sha"],
+                "pinned_tree_sha": lock["pinned_tree_sha"],
+                "actual_tree_sha": lock["pinned_tree_sha"],
+                "dirty": True,
+                "errors": [],
+                "warnings": ["Port17 checkout is dirty (--allow-local-dirty enabled)."],
+            }
+
+            def _dirty_build_handler(cmd: list[str]) -> CommandResult | None:
+                if "-list" in cmd and "-keystore" in cmd:
+                    return CommandResult(cmd, 0, _format_keytool_sha256(expected_cert_sha), "", 0.01)
+                if cmd[-1] == "host/build.sh":
+                    out_apk = lab_paths.upstream_port17 / "build" / "port17-tester-test.apk"
+                    out_apk.parent.mkdir(parents=True, exist_ok=True)
+                    out_apk.write_bytes(good_apk_bytes)
+                    return CommandResult(cmd, 0, "built\n", "", 0.05)
+                if "dump" in cmd and "badging" in cmd:
+                    return CommandResult(cmd, 0, f"package: name='{DEFAULT_TEST_PACKAGE}'\n", "", 0.01)
+                if "verify" in cmd and "--print-certs" in cmd:
+                    raw_ok = expected_cert_sha.split(":", 1)[1]
+                    return CommandResult(cmd, 0, f"Signer #1 certificate SHA-256 digest: {raw_ok}\n", "", 0.01)
+                return None
+
+            policy_dirty = SafetyPolicy(authorize_key_creation=True, allow_local_dirty=True, authorize_device_writes=True)
+            with (
+                mock.patch("tools.device_lab.builder.verify_port17_checkout", return_value=dirty_p17_stub),
+                mock.patch.dict(os.environ, {"PORT17_KS_PASS": "secret-ks-pass"}),
+            ):
+                dirty_build = build_port17_test_apk(
+                    lab_paths=lab_paths,
+                    policy=policy_dirty,
+                    rimworld_dir=rw_dir,
+                    harmony_dll=harmony,
+                    provenance_attested=True,
+                    bash_binary=str(fake_bash),
+                    repo_root=REPO_ROOT,
+                    dry_run=False,
+                    runner=FakeCommandRunner(handler=_dirty_build_handler),
+                )
+
+            self.assertTrue(dirty_build["ok"])
+            # MUST NOT label dirty checkout build as LOCAL_VERIFIED or official_evidence_eligible!
+            self.assertEqual(dirty_build["status"], "NOT_TESTED")
+            self.assertFalse(dirty_build["official_evidence_eligible"])
+            self.assertTrue(dirty_build["upstream_dirty"])
+
+            manifest_data = load_trusted_build_manifest(lab_paths.build_manifest_path(DEFAULT_TEST_PACKAGE))
+            self.assertFalse(manifest_data["official_evidence_eligible"])
+            self.assertTrue(manifest_data["upstream_dirty"])
+            lock_ok, lock_errs = verify_build_manifest_against_lock(
+                manifest_data, lock, expected_package_id=DEFAULT_TEST_PACKAGE
+            )
+            self.assertFalse(lock_ok)
+            self.assertTrue(any("official_evidence_eligible" in e for e in lock_errs))
+
+            # Attempting live benchmark or smoke against this dirty build manifest MUST block before device writes!
+            save_file = base / "ca_lab_t10.rws"
+            save_file.write_text(VALID_MINIMAL_RWS_XML, encoding="utf-8")
+            fr = FakeCommandRunner(
+                _physical_device_adb_responses("PHYS_DIRTY_01"),
+                installed_apk_bytes=good_apk_bytes,
+                installed_cert_sha256=expected_cert_sha,
+            )
+            adb = SafeAdbClient("adb", policy=policy_dirty, runner=fr)
+            bench_dirty = run_benchmark_workflow(
+                adb,
+                lab_paths=lab_paths,
+                policy=policy_dirty,
+                serial="PHYS_DIRTY_01",
+                scenario_id="ca002-dirty-reject",
+                scenario_category="normal_operation",
+                population_tier=10,
+                save_name="ca_lab_t10",
+                save_file=save_file,
+                repo_root=REPO_ROOT,
+            )
+            self.assertFalse(bench_dirty["ok"])
+            self.assertEqual(bench_dirty["status"], "BLOCKED")
+            self.assertFalse(bench_dirty["official_evidence_eligible"])
+            self.assertEqual(sum(1 for c in fr.calls if "push" in c or "start" in c), 0)
+
+    def test_live_runs_reject_missing_or_lock_mismatched_manifest_even_with_explicit_digest_and_cert(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            lab_paths = LabPaths(lab_home=base / "lab")
+            staged = _stage_verified_lab_apk_and_sdk_tools(lab_paths)
+            apk_sha = str(staged["apk_sha256"])
+            cert_sha = str(staged["cert_sha256"])
+            manifest_path = Path(staged["manifest_path"])  # type: ignore[arg-type]
+            orig_manifest_txt = manifest_path.read_text(encoding="utf-8")
+
+            save_file = base / "ca_lab_t10.rws"
+            save_file.write_text(VALID_MINIMAL_RWS_XML, encoding="utf-8")
+            policy = SafetyPolicy(authorize_device_writes=True)
+            props = {
+                **_physical_device_adb_responses("PHYS_PROV_01"),
+                "dumpsys thermalservice": CommandResult([], 0, "Current Status: 0\n", "", 0.01),
+                "dumpsys battery": CommandResult([], 0, "  USB powered: true\n  temperature: 305\n", "", 0.01),
+            }
+
+            # 1. Missing build manifest + explicit digest/cert MUST still block official live run!
+            manifest_path.unlink()
+            fr_no_man = FakeCommandRunner(
+                props,
+                installed_apk_bytes=bytes(staged["apk_bytes"]),  # type: ignore[arg-type]
+                installed_cert_sha256=cert_sha,
+            )
+            res_no_man = run_benchmark_workflow(
+                SafeAdbClient("adb", policy=policy, runner=fr_no_man),
+                lab_paths=lab_paths,
+                policy=policy,
+                serial="PHYS_PROV_01",
+                expected_apk_sha256=apk_sha,
+                trusted_signing_cert_sha256=cert_sha,
+                scenario_id="ca002-unmanifested",
+                scenario_category="normal_operation",
+                population_tier=10,
+                save_name="ca_lab_t10",
+                save_file=save_file,
+                repo_root=REPO_ROOT,
+            )
+            self.assertFalse(res_no_man["ok"])
+            self.assertEqual(res_no_man["status"], "BLOCKED")
+            self.assertFalse(res_no_man["official_evidence_eligible"])
+
+            # 2. Manifest mismatching pinned lock on upstream_commit, rimworld_version_full, dotnet_runtime_version, or modprep_rules_version MUST block!
+            for tamper_key, tamper_val in (
+                ("upstream_commit", "26f3d5876eccc6f9ebf00a38dc9ed9f41ce2e3ac"),
+                ("rimworld_version_full", "1.7.4998 rev312"),
+                ("dotnet_runtime_version", "10.0.1"),
+                ("modprep_rules_version", 14),
+            ):
+                tampered = json.loads(orig_manifest_txt)
+                tampered[tamper_key] = tamper_val
+                manifest_path.write_text(json.dumps(tampered), encoding="utf-8")
+                fr_tampered = FakeCommandRunner(
+                    props,
+                    installed_apk_bytes=bytes(staged["apk_bytes"]),  # type: ignore[arg-type]
+                    installed_cert_sha256=cert_sha,
+                )
+                res_t = run_benchmark_workflow(
+                    SafeAdbClient("adb", policy=policy, runner=fr_tampered),
+                    lab_paths=lab_paths,
+                    policy=policy,
+                    serial="PHYS_PROV_01",
+                    scenario_id=f"ca002-mismatch-{tamper_key}",
+                    scenario_category="normal_operation",
+                    population_tier=10,
+                    save_name="ca_lab_t10",
+                    save_file=save_file,
+                    repo_root=REPO_ROOT,
+                )
+                self.assertFalse(res_t["ok"], msg=f"Manifest tamper {tamper_key}={tamper_val!r} should block!")
+                self.assertEqual(res_t["status"], "BLOCKED")
+                self.assertEqual(sum(1 for c in fr_tampered.calls if "push" in c or "start" in c), 0)
+
+    def test_port_setup_rules_hash_matches_apk_assets_version_and_split_apks_are_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            lab_paths = LabPaths(lab_home=base / "lab")
+            # Build APK + manifest with rules hash `fedcba9876543210`
+            staged = _stage_verified_lab_apk_and_sdk_tools(
+                lab_paths, port_setup_rules_hash="fedcba9876543210"
+            )
+            apk_path = Path(staged["apk_path"])  # type: ignore[arg-type]
+            self.assertEqual(extract_apk_port_setup_version(apk_path)["rules_hash"], "fedcba9876543210")
+
+            save_file = base / "ca_lab_seed.rws"
+            save_file.write_text(VALID_MINIMAL_RWS_XML, encoding="utf-8")
+            policy = SafetyPolicy(authorize_device_writes=True)
+            props = {
+                **_physical_device_adb_responses("PHYS_SPLIT_01"),
+                "dumpsys thermalservice": CommandResult([], 0, "Current Status: 0\n", "", 0.01),
+                "dumpsys battery": CommandResult([], 0, "  USB powered: true\n  temperature: 300\n", "", 0.01),
+            }
+
+            # 1. On-device `game/port-setup.txt` has stale rules hash `0123456789abcdef` != APK `fedcba9876543210` -> BLOCKED / LOCAL_REQUIRED!
+            stale_rules_runner = FakeCommandRunner(
+                props,
+                remote_fs=_default_imported_remote_fs(),  # has `0123456789abcdef`
+                installed_apk_bytes=bytes(staged["apk_bytes"]),  # type: ignore[arg-type]
+                installed_cert_sha256=str(staged["cert_sha256"]),
+            )
+            res_stale_rules = run_smoke_workflow(
+                SafeAdbClient("adb", policy=policy, runner=stale_rules_runner),
+                lab_paths=lab_paths,
+                policy=policy,
+                serial="PHYS_SPLIT_01",
+                seed_save_file=save_file,
+                repo_root=REPO_ROOT,
+            )
+            self.assertFalse(res_stale_rules["ok"])
+            self.assertEqual(res_stale_rules["status"], "LOCAL_REQUIRED")
+            self.assertTrue(any("fedcba9876543210" in b for b in res_stale_rules["blockers"]))
+            self.assertEqual(sum(1 for c in stale_rules_runner.calls if "push" in c or "start" in c), 0)
+
+            # 2. Unexpected split APK returned by `pm path` MUST be rejected with PermissionError / BLOCKED!
+            split_props = {
+                **props,
+                f"pm path {DEFAULT_TEST_PACKAGE}": CommandResult(
+                    [],
+                    0,
+                    f"package:/data/app/~~{DEFAULT_TEST_PACKAGE}~~/base.apk\n"
+                    f"package:/data/app/~~{DEFAULT_TEST_PACKAGE}~~/split_unverified.apk\n",
+                    "",
+                    0.01,
+                ),
+            }
+            split_runner = FakeCommandRunner(
+                split_props,
+                installed_apk_bytes=bytes(staged["apk_bytes"]),  # type: ignore[arg-type]
+                installed_cert_sha256=str(staged["cert_sha256"]),
+            )
+            split_adb = SafeAdbClient("adb", policy=policy, runner=split_runner)
+            with self.assertRaises(PermissionError):
+                split_adb.verify_installed_lab_apk(
+                    "PHYS_SPLIT_01",
+                    DEFAULT_TEST_PACKAGE,
+                    build_manifest_path=Path(staged["manifest_path"]),  # type: ignore[arg-type]
+                    apksigner_binary=Path(staged["apksigner_path"]),  # type: ignore[arg-type]
+                    aapt2_binary=Path(staged["aapt2_path"]),  # type: ignore[arg-type]
+                )
+            res_split_smoke = run_smoke_workflow(
+                split_adb,
+                lab_paths=lab_paths,
+                policy=policy,
+                serial="PHYS_SPLIT_01",
+                seed_save_file=save_file,
+                repo_root=REPO_ROOT,
+            )
+            self.assertFalse(res_split_smoke["ok"])
+            self.assertEqual(res_split_smoke["status"], "BLOCKED")
+            self.assertTrue(any("split" in b.lower() for b in res_split_smoke["blockers"]))
+
+    def test_non_colonist_pawns_are_never_labeled_animal_count_and_unmeasured_animals_block_public_export(self) -> None:
+        # 1. Unit check on `parse_trusted_animal_count`
+        stock_12_10 = _render_stock_benchmark_log(4200, colonists=10, all_pawns=12)
+        cnt_unknown, src_unknown = parse_trusted_animal_count(
+            stock_12_10, expected_pid=4200, expected_all_pawns=12, expected_colonists=10
+        )
+        self.assertIsNone(cnt_unknown)
+        self.assertEqual(src_unknown, "unknown_unmeasured_non_colonist_pawns")
+
+        # Bounded trusted game-side telemetry distinguishes 1 prisoner + 1 animal (`animals=1`, NOT `2`)
+        telem_12_10_1 = _render_stock_benchmark_log(4200, colonists=10, all_pawns=12, trusted_animal_count=1)
+        cnt_telem, src_telem = parse_trusted_animal_count(
+            telem_12_10_1, expected_pid=4200, expected_all_pawns=12, expected_colonists=10
+        )
+        self.assertEqual(cnt_telem, 1)
+        self.assertEqual(src_telem, "game_side_telemetry")
+
+        # Inconsistent telemetry (`animals=5 > 12 - 10`) is rejected -> falls back to `None`
+        bad_telem = _render_stock_benchmark_log(4200, colonists=10, all_pawns=12, trusted_animal_count=5)
+        cnt_bad, _ = parse_trusted_animal_count(
+            bad_telem, expected_pid=4200, expected_all_pawns=12, expected_colonists=10
+        )
+        self.assertIsNone(cnt_bad)
+
+        # 2. End-to-end benchmark run with `all_pawns=12, colonists=10` and NO game-side animal taxonomy
+        #    keeps `observed_animal_count = None` and BLOCKS `redact-report` public export!
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            lab_paths = LabPaths(lab_home=base / "lab")
+            staged = _stage_verified_lab_apk_and_sdk_tools(lab_paths)
+            save_file = base / "ca_lab_t10_mixed.rws"
+            save_file.write_text(VALID_MINIMAL_RWS_XML, encoding="utf-8")
+            base_props = _physical_device_adb_responses("PHYS_ANIM_01")
+            st = {"running": False, "pid": 6401, "save": "ca_lab_t10_mixed"}
+
+            def _mixed_pawns_handler(cmd: list[str]) -> CommandResult | None:
+                joined = " ".join(cmd)
+                if "dumpsys thermalservice" in joined:
+                    return CommandResult(cmd, 0, "Current Status: 0\n", "", 0.01)
+                if "dumpsys battery" in joined:
+                    return CommandResult(cmd, 0, "  USB powered: true\n  temperature: 312\n", "", 0.01)
+                if len(cmd) >= 6 and cmd[3] == "push" and cmd[5].endswith("/game/perftest.txt"):
+                    for ln in Path(cmd[4]).read_text(encoding="utf-8").splitlines():
+                        if ln.startswith("load "):
+                            st["save"] = ln.split(" ", 1)[1].strip()
+                    return None
+                if "am start -n" in joined:
+                    st["running"] = True
+                    return CommandResult(cmd, 0, "Starting: Intent\n", "", 0.01)
+                if "am force-stop" in joined:
+                    st["running"] = False
+                    return CommandResult(cmd, 0, "", "", 0.01)
+                if "shell pidof" in joined:
+                    return CommandResult(cmd, 0, f"{st['pid']}\n" if st["running"] else "", "", 0.01)
+                if "dumpsys meminfo" in joined:
+                    return CommandResult(
+                        cmd,
+                        0,
+                        f"** MEMINFO in pid {st['pid']} [{DEFAULT_TEST_PACKAGE}] **\n"
+                        "  Native Heap   512000\n  Graphics   262144\nTOTAL PSS:   2048000   TOTAL RSS:   2560000\n",
+                        "",
+                        0.01,
+                    )
+                if "dumpsys gfxinfo" in joined:
+                    return CommandResult(cmd, 0, "---PROFILEDATA---\n---PROFILEDATA---\n", "", 0.01)
+                if "logcat" in joined and f"--pid={st['pid']}" in joined:
+                    return CommandResult(
+                        cmd,
+                        0,
+                        _render_stock_benchmark_log(
+                            int(st["pid"]),  # type: ignore[arg-type]
+                            save_name=str(st["save"]),
+                            colonists=10,
+                            all_pawns=12,  # 2 non-colonist pawns (could be prisoners/visitors/mechs/animals!)
+                        ),
+                        "",
+                        0.01,
+                    )
+                if "dumpsys activity exit-info" in joined:
+                    return CommandResult(
+                        cmd,
+                        0,
+                        f"  ApplicationExitInfo #0:\n"
+                        f"    timestamp=2026-12-24 12:05:00.000 pid={st['pid']}\n"
+                        f"    process={DEFAULT_TEST_PACKAGE} reason=10 (USER REQUESTED) status=0\n",
+                        "",
+                        0.01,
+                    )
+                return None
+
+            policy = SafetyPolicy(authorize_device_writes=True)
+            fr = FakeCommandRunner(
+                responses=base_props,
+                handler=_mixed_pawns_handler,
+                installed_apk_bytes=bytes(staged["apk_bytes"]),  # type: ignore[arg-type]
+                installed_cert_sha256=str(staged["cert_sha256"]),
+            )
+            suite = run_benchmark_workflow(
+                SafeAdbClient("adb", policy=policy, runner=fr),
+                lab_paths=lab_paths,
+                policy=policy,
+                serial="PHYS_ANIM_01",
+                scenario_id="ca002-mixed-pawns",
+                scenario_category="normal_operation",
+                population_tier=10,
+                save_name="ca_lab_t10_mixed",
+                save_file=save_file,
+                repeats=1,
+                warmup_seconds=30.0,
+                measurement_seconds=15.0,
+                poll_interval_s=0.05,
+                repo_root=REPO_ROOT,
+                sleep_fn=lambda _s: None,
+            )
+            self.assertTrue(suite["ok"])
+            r1_dir = lab_paths.private_runs_dir / suite["run_id"] / "repeat_01"
+            ev = json.loads((r1_dir / "captured_evidence.json").read_text(encoding="utf-8"))
+            self.assertEqual(ev["observed_non_colonist_pawns_spawned"], 2)
+            self.assertIsNone(ev["observed_animal_count"])
+
+            # Both minimal meta AND caller meta claiming `animal_count: 2` MUST be blocked from public export!
+            for meta_payload in (
+                {"report_id": "ca002-unmeasured-animals-1"},
+                {"report_id": "ca002-unmeasured-animals-2", "animal_count": 2},
+            ):
+                mp = base / "meta_anim.json"
+                mp.write_text(json.dumps(meta_payload), encoding="utf-8")
+                exp = redact_private_bundle_to_public_report(
+                    private_bundle_dir=r1_dir,
+                    metadata_file=mp,
+                    output_path=base / "pub" / "blocked_anim.json",
+                    repo_root=REPO_ROOT,
+                )
+                self.assertFalse(exp["ok"])
+                self.assertFalse((base / "pub" / "blocked_anim.json").exists())
+                self.assertTrue(any("animal_count" in e for e in exp["errors"]))
+
+    def test_non_executing_ecma335_harmony_metadata_official_workshop_layout_and_real_host_java_tools(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+
+            # 1. Native PE stub with raw ASCII `"0Harmony HarmonyLib 3.0.4"` appended MUST be rejected!
+            spoof_pe_dir = base / "spoof_pe" / "1.7" / "Assemblies"
+            spoof_pe_dir.mkdir(parents=True)
+            (base / "spoof_pe" / "About").mkdir(parents=True)
+            (base / "spoof_pe" / "About" / "About.xml").write_text(
+                "<ModMetaData><packageId>brrainz.harmony</packageId></ModMetaData>", encoding="utf-8"
+            )
+            spoof_pe = spoof_pe_dir / "0Harmony.dll"
+            spoof_pe.write_bytes(_build_minimal_pe_dll_bytes(b"0Harmony HarmonyLib 3.0.4"))
+            res_spoof_pe = verify_harmony_assembly(spoof_pe)
+            self.assertFalse(res_spoof_pe["verified"])
+            self.assertTrue(any("ECMA-335" in e for e in res_spoof_pe["errors"]))
+
+            # 2. Managed ECMA-335 Harmony 2.3.3.0 with `"3.0.4"` in trailing bytes MUST be rejected!
+            spoof_v2_dir = base / "spoof_v2" / "1.7" / "Assemblies"
+            spoof_v2_dir.mkdir(parents=True)
+            (base / "spoof_v2" / "About").mkdir(parents=True)
+            (base / "spoof_v2" / "About" / "About.xml").write_text(
+                "<ModMetaData><packageId>brrainz.harmony</packageId></ModMetaData>", encoding="utf-8"
+            )
+            spoof_v2 = spoof_v2_dir / "0Harmony.dll"
+            spoof_v2.write_bytes(
+                _build_minimal_ecma335_assembly_bytes(
+                    "0Harmony",
+                    version=(2, 3, 3, 0),
+                    defined_types=(("HarmonyLib", "Harmony"),),
+                    file_version="2.3.3.0",
+                    informational_version="2.3.3",
+                    trailing_bytes=b"3.0.4",
+                )
+            )
+            res_spoof_v2 = verify_harmony_assembly(spoof_v2)
+            self.assertFalse(res_spoof_v2["verified"])
+
+            # 3. Loose `0Harmony.dll` outside official `brrainz.harmony` 1.7 mod layout MUST be rejected!
+            loose_dll = base / "loose" / "0Harmony.dll"
+            loose_dll.parent.mkdir(parents=True)
+            loose_dll.write_bytes(
+                _build_minimal_ecma335_assembly_bytes(
+                    "0Harmony",
+                    version=(3, 0, 4, 0),
+                    defined_types=(("HarmonyLib", "Harmony"),),
+                    file_version="3.0.4.0",
+                    informational_version="3.0.4",
+                )
+            )
+            res_loose = verify_harmony_assembly(loose_dll)
+            self.assertFalse(res_loose["verified"])
+            self.assertFalse(res_loose["official_source_verified"])
+
+            # 4. Official `brrainz.harmony` Workshop 2009463077 v3.0.4 layout passes ECMA-335 inspection,
+            #    while older v3.0.3 Workshop layout is rejected!
+            official_304 = _write_valid_harmony_304_dll(base / "ws_304" / "0Harmony.dll", version_text="3.0.4")
+            res_304 = verify_harmony_assembly(official_304)
+            self.assertTrue(res_304["verified"], msg=f"Unexpected Harmony 3.0.4 errors: {res_304['errors']}")
+            self.assertTrue(res_304["official_source_verified"])
+            self.assertEqual(res_304["assembly_name"], "0Harmony")
+            self.assertEqual(res_304["detected_version"], "3.0.4")
+
+            official_303 = _write_valid_harmony_304_dll(base / "ws_303" / "0Harmony.dll", version_text="3.0.3")
+            self.assertFalse(verify_harmony_assembly(official_303)["verified"])
+
+            # 5. Verify `JAVA_HOME` environment propagation to `apksigner` and `keytool`
+            fake_jdk = base / "jdk-11.0.14.1+1"
+            (fake_jdk / "bin").mkdir(parents=True)
+            (fake_jdk / "bin" / ("java.exe" if os.name == "nt" else "java")).write_text("stub", encoding="utf-8")
+            fake_kt = fake_jdk / "bin" / ("keytool.exe" if os.name == "nt" else "keytool")
+            fake_kt.write_text("stub", encoding="utf-8")
+            ks_file = base / "calab.keystore"
+            ks_file.write_bytes(b"jks")
+            seen_envs: list[dict[str, str] | None] = []
+
+            class _EnvCapturingRunner(FakeCommandRunner):
+                def run(self, cmd, *, timeout=30.0, cwd=None, env=None) -> CommandResult:
+                    seen_envs.append(env)
+                    return CommandResult(list(map(str, cmd)), 0, _format_keytool_sha256("a" * 64), "", 0.01)
+
+            with mock.patch.dict(os.environ, {"PORT17_KS_PASS": "ephemeral-pass", "JAVA_HOME": ""}):
+                cert_out = extract_keystore_cert_sha256(
+                    ks_file, keytool_binary=fake_kt, jdk_home=fake_jdk, runner=_EnvCapturingRunner()
+                )
+            self.assertEqual(cert_out, "sha256:" + ("a" * 64))
+            self.assertEqual(len(seen_envs), 1)
+            assert seen_envs[0] is not None
+            self.assertEqual(seen_envs[0]["JAVA_HOME"], str(fake_jdk))
+            self.assertIn(str(fake_jdk / "bin"), seen_envs[0]["PATH"])
+
+            # 6. Execute non-executing ECMA-335 reader against genuine installed .NET runtime assembly when present on host
+            dotnet_roots = [
+                Path(r"C:\Program Files\dotnet\shared\Microsoft.NETCore.App"),
+                Path("/usr/share/dotnet/shared/Microsoft.NETCore.App"),
+            ]
+            for dr in dotnet_roots:
+                if dr.is_dir():
+                    versions = sorted(p for p in dr.iterdir() if p.is_dir())
+                    if versions:
+                        real_dll = versions[-1] / "System.Text.Json.dll"
+                        if real_dll.is_file():
+                            real_meta = read_managed_assembly_metadata(real_dll)
+                            self.assertEqual(real_meta["assembly_name"], "System.Text.Json")
+                            self.assertGreaterEqual(int(real_meta["major_version"]), 8)
+                            self.assertIsNotNone(real_meta["public_key_token"])
+                            break
 
 
 if __name__ == "__main__":

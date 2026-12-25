@@ -48,6 +48,8 @@ AAPT2_BADGING_PKG_RE = re.compile(r"package:\s+name='([^']+)'")
 KEYTOOL_CERT_SHA256_RE = re.compile(
     r"\bSHA256:\s*((?:[0-9A-Fa-f]{2}:){31}[0-9A-Fa-f]{2})\b"
 )
+PORT_SETUP_RULES_HASH_RE = re.compile(r"^[0-9a-f]{16}$")
+PORT_SETUP_TARGET_BUILD_RE = re.compile(r"^1\.7\.[0-9]+$")
 
 # Known default Android SDK debug certificate CN=Android Debug common test marker check
 UNTRUSTED_CERT_DIGESTS: frozenset[str] = frozenset(
@@ -337,7 +339,8 @@ def extract_apk_signing_cert_sha256s(apk_path: Path) -> list[str]:
 def resolve_pinned_sdk_tools(deps_dir: Path) -> dict[str, Path | None]:
     """Locate pinned Port17 SDK build-tools (`34.0.0`) and Temurin JDK (`11.0.14.1+1`) binaries."""
     bt_dir = deps_dir / "android-sdk" / "build-tools" / "34.0.0"
-    jdk_bin = deps_dir / "jdk-11.0.14.1+1" / "bin"
+    pinned_jdk_home = deps_dir / "jdk-11.0.14.1+1"
+    jdk_bin = pinned_jdk_home / "bin"
     apksigner_candidates = [bt_dir / ("apksigner.bat" if os.name == "nt" else "apksigner"), bt_dir / "apksigner"]
     aapt2_candidates = [bt_dir / ("aapt2.exe" if os.name == "nt" else "aapt2"), bt_dir / "aapt2"]
     keytool_candidates = [jdk_bin / ("keytool.exe" if os.name == "nt" else "keytool"), jdk_bin / "keytool"]
@@ -352,6 +355,77 @@ def resolve_pinned_sdk_tools(deps_dir: Path) -> dict[str, Path | None]:
         "apksigner": _first_file(apksigner_candidates),
         "aapt2": _first_file(aapt2_candidates),
         "keytool": _first_file(keytool_candidates),
+        "jdk_home": pinned_jdk_home if (pinned_jdk_home.is_dir() and not pinned_jdk_home.is_symlink()) else None,
+    }
+
+
+def resolve_host_jdk_home(deps_dir: Path | None = None) -> Path | None:
+    """Resolve `JAVA_HOME` for running Windows `apksigner.bat` / `keytool.exe` without requiring global PATH changes."""
+    candidates: list[Path] = []
+    if deps_dir is not None:
+        candidates.append(deps_dir / "jdk-11.0.14.1+1")
+    env_jh = os.environ.get("JAVA_HOME", "").strip()
+    if env_jh:
+        candidates.append(Path(env_jh))
+    if os.name == "nt":
+        candidates.extend(
+            [
+                Path(r"C:\Program Files (x86)\Android\openjdk\jdk-17.0.14"),
+                Path(r"C:\Program Files\Android\jdk\jdk-8.0.302.8-hotspot"),
+            ]
+        )
+    java_exe_name = "java.exe" if os.name == "nt" else "java"
+    for cand in candidates:
+        if cand.is_dir() and not cand.is_symlink() and (cand / "bin" / java_exe_name).is_file():
+            return cand
+    return None
+
+
+def build_java_tool_env(
+    jdk_home: Path | None,
+    base_env: dict[str, str] | None = None,
+) -> dict[str, str] | None:
+    """Construct a subprocess environment with `JAVA_HOME` and `<JAVA_HOME>/bin` prepended to `PATH`."""
+    if jdk_home is None:
+        return dict(base_env) if base_env is not None else None
+    env = dict(base_env if base_env is not None else os.environ)
+    env["JAVA_HOME"] = str(jdk_home)
+    bin_dir = str(jdk_home / "bin")
+    cur_path = env.get("PATH", "")
+    env["PATH"] = f"{bin_dir}{os.pathsep}{cur_path}" if cur_path else bin_dir
+    return env
+
+
+def extract_apk_port_setup_version(apk_path: Path) -> dict[str, str]:
+    """Extract Port17 `assets/version.txt` (`<16-hex rules_hash>\\n<1.7.x build>`) from a `PAYLOAD=port` APK."""
+    if not apk_path.is_file() or apk_path.is_symlink():
+        raise ValueError("APK path must be an existing non-symlink file.")
+    try:
+        with zipfile.ZipFile(apk_path, "r") as zf:
+            if "assets/version.txt" not in zf.namelist():
+                raise ValueError(
+                    "APK archive is missing 'assets/version.txt' (expected Port17 PAYLOAD=port setup rules marker)."
+                )
+            info = zf.getinfo("assets/version.txt")
+            if info.file_size <= 0 or info.file_size > 4096:
+                raise ValueError(f"Unexpected assets/version.txt size ({info.file_size} bytes).")
+            raw_text = zf.read("assets/version.txt").decode("utf-8", errors="strict")
+    except zipfile.BadZipFile as exc:
+        raise ValueError(f"APK is not a valid ZIP archive: {exc}") from exc
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"APK assets/version.txt is not valid UTF-8: {exc}") from exc
+
+    lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
+    if len(lines) < 2:
+        raise ValueError("APK assets/version.txt must contain both rules hash (line 1) and target build (line 2).")
+    rules_hash, target_build = lines[0].lower(), lines[1]
+    if not PORT_SETUP_RULES_HASH_RE.fullmatch(rules_hash):
+        raise ValueError(f"Invalid PortSetup rules hash '{lines[0]}' in APK assets/version.txt (expected 16-hex).")
+    if not PORT_SETUP_TARGET_BUILD_RE.fullmatch(target_build):
+        raise ValueError(f"Invalid target RimWorld build '{target_build}' in APK assets/version.txt.")
+    return {
+        "rules_hash": rules_hash,
+        "target_build": target_build,
     }
 
 
@@ -359,6 +433,7 @@ def extract_keystore_cert_sha256(
     keystore_path: Path,
     *,
     keytool_binary: Path,
+    jdk_home: Path | None = None,
     ks_pass_env: str = "PORT17_KS_PASS",
     alias: str = "port",
     runner: CommandRunner | None = None,
@@ -374,6 +449,7 @@ def extract_keystore_cert_sha256(
     if not os.environ.get(ks_pass_env):
         raise PermissionError(f"{ks_pass_env} environment variable must be set to inspect lab keystore certificate.")
 
+    eff_jdk = jdk_home or (keytool_binary.parent.parent if keytool_binary.parent.name.lower() == "bin" else None)
     cmd_runner = runner or SubprocessRunner()
     res = cmd_runner.run(
         [
@@ -388,6 +464,7 @@ def extract_keystore_cert_sha256(
             ks_pass_env,
         ],
         timeout=20.0,
+        env=build_java_tool_env(eff_jdk),
     )
     if res.returncode != 0 or getattr(res, "timed_out", False):
         raise PermissionError(f"keytool failed to inspect dedicated lab keystore (exit {res.returncode}).")
@@ -410,17 +487,104 @@ def load_trusted_build_manifest(manifest_path: Path) -> dict[str, Any]:
     cert_sha = normalize_sha256_digest(
         str(raw.get("signing_cert_sha256", "")), label="build manifest signing_cert_sha256"
     )
+    rules_hash_raw = raw.get("port_setup_rules_hash")
+    rules_hash = str(rules_hash_raw).strip().lower() if isinstance(rules_hash_raw, str) and rules_hash_raw.strip() else None
+    if rules_hash is not None and not PORT_SETUP_RULES_HASH_RE.fullmatch(rules_hash):
+        raise ValueError(f"Invalid port_setup_rules_hash '{rules_hash_raw}' in build manifest.")
+
     return {
         "test_package": pkg,
         "apk_sha256": apk_sha,
         "signing_cert_sha256": cert_sha,
+        "official_evidence_eligible": raw.get("official_evidence_eligible"),
         "upstream_commit": raw.get("upstream_commit"),
+        "upstream_tree": raw.get("upstream_tree"),
+        "upstream_dirty": raw.get("upstream_dirty"),
         "rimworld_version": raw.get("rimworld_version"),
         "rimworld_version_full": raw.get("rimworld_version_full"),
+        "dotnet_runtime_version": raw.get("dotnet_runtime_version"),
         "modprep_rules_version": raw.get("modprep_rules_version"),
+        "harmony_version": raw.get("harmony_version"),
+        "port_setup_rules_hash": rules_hash,
+        "port_setup_target_build": raw.get("port_setup_target_build"),
         "apk_name": raw.get("apk_name"),
+        "lawful_provenance_attested": raw.get("lawful_provenance_attested"),
         "keystore_fingerprint_bound": bool(raw.get("keystore_fingerprint_bound", False)),
+        "apksigner_verified": bool(raw.get("apksigner_verified", False)),
+        "aapt2_verified": bool(raw.get("aapt2_verified", False)),
     }
+
+
+def verify_build_manifest_against_lock(
+    manifest: dict[str, Any],
+    lock: dict[str, Any],
+    *,
+    expected_package_id: str,
+) -> tuple[bool, list[str]]:
+    """Verify a local APK build manifest is eligible for official qualification under the current pinned lockfile."""
+    safe_pkg = validate_test_package(expected_package_id)
+    errors: list[str] = []
+
+    if manifest.get("test_package") != safe_pkg:
+        errors.append(
+            f"Build manifest test_package '{manifest.get('test_package')}' does not match '{safe_pkg}'."
+        )
+    if manifest.get("official_evidence_eligible") is not True:
+        errors.append(
+            "Build manifest is not eligible for official qualification (official_evidence_eligible != True; "
+            "dirty or unverified upstream checkouts cannot produce official baselines)."
+        )
+    if manifest.get("upstream_dirty") is not False:
+        errors.append("Build manifest indicates a dirty or unverified upstream Port17 checkout (upstream_dirty != False).")
+    if manifest.get("keystore_fingerprint_bound") is not True:
+        errors.append("Build manifest is not cryptographically bound to the dedicated lab keystore.")
+    if manifest.get("lawful_provenance_attested") is not True:
+        errors.append("Build manifest lacks explicit owner lawful-provenance attestation.")
+    if manifest.get("apksigner_verified") is not True or manifest.get("aapt2_verified") is not True:
+        errors.append("Build manifest lacks mandatory apksigner/aapt2 build-time verification flags.")
+
+    expected_commit = str(lock.get("pinned_commit_sha", ""))
+    expected_tree = str(lock.get("pinned_tree_sha", ""))
+    supported_rw = lock.get("supported_rimworld_versions", {})
+    expected_rw_build = str(supported_rw.get("latest_adapted_build", "1.7.5028"))
+    expected_rw_full = str(supported_rw.get("official_release_revision", "1.7.5028 rev893")).strip()
+    rt = lock.get("runtime_target", {})
+    expected_dotnet = str(rt.get("dotnet_version", "10.0.12"))
+    expected_modprep = int(rt.get("modprep_rules_version", 16))
+    expected_harmony = str(rt.get("harmony_version", "3.0.4"))
+
+    if manifest.get("upstream_commit") != expected_commit:
+        errors.append(
+            f"Build manifest upstream_commit '{manifest.get('upstream_commit')}' does not match pinned lock '{expected_commit}'."
+        )
+    if expected_tree and manifest.get("upstream_tree") != expected_tree:
+        errors.append(
+            f"Build manifest upstream_tree '{manifest.get('upstream_tree')}' does not match pinned lock '{expected_tree}'."
+        )
+    if manifest.get("rimworld_version_full") != expected_rw_full or manifest.get("rimworld_version") != expected_rw_build:
+        errors.append(
+            f"Build manifest RimWorld version ({manifest.get('rimworld_version_full')!r}) does not match pinned "
+            f"'{expected_rw_full}'."
+        )
+    if manifest.get("dotnet_runtime_version") != expected_dotnet:
+        errors.append(
+            f"Build manifest dotnet_runtime_version '{manifest.get('dotnet_runtime_version')}' does not match "
+            f"pinned '{expected_dotnet}'."
+        )
+    if manifest.get("modprep_rules_version") != expected_modprep:
+        errors.append(
+            f"Build manifest modprep_rules_version '{manifest.get('modprep_rules_version')}' does not match "
+            f"pinned '{expected_modprep}'."
+        )
+    if manifest.get("harmony_version") != expected_harmony:
+        errors.append(
+            f"Build manifest harmony_version '{manifest.get('harmony_version')}' does not match pinned '{expected_harmony}'."
+        )
+    rules_hash = manifest.get("port_setup_rules_hash")
+    if not isinstance(rules_hash, str) or not PORT_SETUP_RULES_HASH_RE.fullmatch(rules_hash):
+        errors.append("Build manifest is missing a valid 16-hex port_setup_rules_hash from APK assets/version.txt.")
+
+    return len(errors) == 0, errors
 
 
 def verify_apk_before_install(
@@ -432,21 +596,13 @@ def verify_apk_before_install(
     trusted_signing_cert_sha256: str | None = None,
     apksigner_binary: Path | None = None,
     aapt2_binary: Path | None = None,
+    jdk_home: Path | None = None,
     require_apksigner: bool = True,
     require_aapt2: bool = True,
+    require_port_setup_asset: bool = True,
     runner: CommandRunner | None = None,
 ) -> dict[str, Any]:
-    """Fail-closed verification of APK package ID, artifact digest, and lab signing identity.
-
-    Raises ValueError or PermissionError before any `adb install` can run if:
-    - `expected_package_id` is not an isolated CA Device Lab package,
-    - `apk_path` is missing, a symlink, or fails ZIP/AXML/SigBlock parsing,
-    - neither a trusted `build_manifest_path` nor explicit (`expected_apk_sha256` +
-      `trusted_signing_cert_sha256`) provenance is supplied,
-    - the APK's actual `AndroidManifest.xml` package ID does not match `expected_package_id`,
-    - the APK's SHA-256 digest does not match the trusted artifact digest, or
-    - the APK's signer certificate SHA-256 does not match the trusted lab signing certificate.
-    """
+    """Fail-closed verification of APK package ID, artifact digest, PortSetup rules marker, and lab signing identity."""
     safe_pkg = validate_test_package(expected_package_id)
     if not apk_path.exists():
         raise FileNotFoundError("APK file does not exist.")
@@ -455,15 +611,16 @@ def verify_apk_before_install(
 
     trusted_apk_sha: str | None = None
     trusted_cert_sha: str | None = None
+    loaded_manifest: dict[str, Any] | None = None
 
     if build_manifest_path is not None:
-        manifest = load_trusted_build_manifest(build_manifest_path)
-        if manifest["test_package"] != safe_pkg:
+        loaded_manifest = load_trusted_build_manifest(build_manifest_path)
+        if loaded_manifest["test_package"] != safe_pkg:
             raise PermissionError(
-                f"Build manifest package '{manifest['test_package']}' does not match requested '{safe_pkg}'."
+                f"Build manifest package '{loaded_manifest['test_package']}' does not match requested '{safe_pkg}'."
             )
-        trusted_apk_sha = manifest["apk_sha256"]
-        trusted_cert_sha = manifest["signing_cert_sha256"]
+        trusted_apk_sha = loaded_manifest["apk_sha256"]
+        trusted_cert_sha = loaded_manifest["signing_cert_sha256"]
 
     if expected_apk_sha256 is not None:
         norm_expected = normalize_sha256_digest(expected_apk_sha256, label="expected_apk_sha256")
@@ -496,7 +653,6 @@ def verify_apk_before_install(
         )
 
     actual_manifest_pkg = extract_apk_manifest_package(apk_path)
-    # Validate actual manifest package against lab package policy first, then exact match
     validate_test_package(actual_manifest_pkg)
     if actual_manifest_pkg != safe_pkg:
         raise PermissionError(
@@ -507,6 +663,26 @@ def verify_apk_before_install(
     if len(sig_certs) != 1 or sig_certs[0] != trusted_cert_sha:
         raise PermissionError(
             f"APK signing identity mismatch: APK signer(s) {sig_certs} do not match trusted lab key {trusted_cert_sha}."
+        )
+
+    port_setup_rules_hash: str | None = None
+    port_setup_target_build: str | None = None
+    try:
+        ps_ver = extract_apk_port_setup_version(apk_path)
+        port_setup_rules_hash = ps_ver["rules_hash"]
+        port_setup_target_build = ps_ver["target_build"]
+    except ValueError as exc:
+        if require_port_setup_asset:
+            raise PermissionError(f"APK PortSetup rules marker check failed: {exc}") from exc
+
+    if (
+        loaded_manifest is not None
+        and loaded_manifest.get("port_setup_rules_hash") is not None
+        and port_setup_rules_hash != loaded_manifest["port_setup_rules_hash"]
+    ):
+        raise PermissionError(
+            f"APK assets/version.txt rules hash '{port_setup_rules_hash}' disagrees with build manifest "
+            f"'{loaded_manifest['port_setup_rules_hash']}'."
         )
 
     cmd_runner = runner or SubprocessRunner()
@@ -526,11 +702,13 @@ def verify_apk_before_install(
             "Pinned Android SDK aapt2 binary is required for manifest verification before live install or run."
         )
 
+    eff_jdk_home = jdk_home or resolve_host_jdk_home()
     apksigner_verified = False
     if apksigner_binary is not None and apksigner_binary.is_file() and not apksigner_binary.is_symlink():
         sig_res = cmd_runner.run(
             [str(apksigner_binary), "verify", "--print-certs", str(apk_path)],
             timeout=30.0,
+            env=build_java_tool_env(eff_jdk_home),
         )
         if sig_res.returncode != 0 or getattr(sig_res, "timed_out", False):
             raise PermissionError(
@@ -552,6 +730,9 @@ def verify_apk_before_install(
         "package_id": actual_manifest_pkg,
         "apk_sha256": actual_apk_sha,
         "signing_cert_sha256": sig_certs[0],
+        "port_setup_rules_hash": port_setup_rules_hash,
+        "port_setup_target_build": port_setup_target_build,
         "aapt2_verified": aapt2_verified,
         "apksigner_verified": apksigner_verified,
+        "manifest": loaded_manifest,
     }

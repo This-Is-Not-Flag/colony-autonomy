@@ -84,6 +84,10 @@ SMOKE_MOD_LOADED_RE = re.compile(
 SMOKE_MOD_INIT_RE = re.compile(
     r"\[CA-SmokeTest\]\s+game_finalize_init\s+program=(?P<program>[^\s]+)"
 )
+TRUSTED_MAP_PAWNS_RE = re.compile(
+    r"\[CA-(?:Telemetry|SmokeTest)\]\s+map_pawns\s+"
+    r"all=(?P<all>\d+)\s+colonists=(?P<colonists>\d+)\s+animals=(?P<animals>\d+)"
+)
 
 PREFS_UISCALE_RE = re.compile(r"<uiScale>\s*([0-9]+(?:\.[0-9]+)?)\s*</uiScale>", re.IGNORECASE)
 PREFS_WIND_SWAY_RE = re.compile(r"<plantWindSway>\s*(true|false)\s*</plantWindSway>", re.IGNORECASE)
@@ -631,3 +635,45 @@ def aggregate_steady_state_samples(
         },
         "unmeasured_reasons": unmeasured_reasons,
     }
+
+
+def parse_trusted_animal_count(
+    log_text: str,
+    *,
+    expected_pid: int | None,
+    expected_all_pawns: int,
+    expected_colonists: int,
+) -> tuple[int | None, str]:
+    """Derive a truthful `animal_count` without equating `all_pawns_spawned - colonists_spawned` to animals.
+
+    RimWorld's `mapPawns.AllPawnsSpawnedCount` includes prisoners, guests, raiders, mechanoids, Anomaly
+    entities, and wildlife alongside colonists. Therefore:
+    1. If a bounded trusted game-side marker (`[CA-Telemetry]` or `[CA-SmokeTest] map_pawns ...`) is
+       present in this PID and consistent with `expected_all_pawns` and `expected_colonists`, return its
+       measured `RaceProps.Animal` count (`"game_side_telemetry"`).
+    2. Else if `expected_all_pawns == expected_colonists` (`0` non-colonist pawns of any category on map),
+       `animal_count` is provably `0` (`"zero_non_colonist_pawns_exact"`).
+    3. Otherwise (`expected_all_pawns > expected_colonists` with no game-side animal taxonomy), return
+       `(None, "unknown_unmeasured_non_colonist_pawns")` so public qualification fails closed instead of
+       mislabeling non-colonist humanlikes/entities as animals.
+    """
+    non_colonists = expected_all_pawns - expected_colonists
+    if non_colonists < 0:
+        return None, "invalid_scene_pawn_counts"
+
+    matched_counts: list[int] = []
+    for _pid, line in _iter_pid_filtered_lines(log_text, expected_pid):
+        m = TRUSTED_MAP_PAWNS_RE.search(line)
+        if not m:
+            continue
+        all_p = int(m.group("all"))
+        col_p = int(m.group("colonists"))
+        ani_p = int(m.group("animals"))
+        if all_p == expected_all_pawns and col_p == expected_colonists and 0 <= ani_p <= non_colonists:
+            matched_counts.append(ani_p)
+
+    if matched_counts:
+        return matched_counts[-1], "game_side_telemetry"
+    if non_colonists == 0:
+        return 0, "zero_non_colonist_pawns_exact"
+    return None, "unknown_unmeasured_non_colonist_pawns"

@@ -48,6 +48,49 @@ namespace ColonyAutonomy.SmokeTest
         {
             base.FinalizeInit();
             Log.Message($"[CA-SmokeTest] game_finalize_init program={Current.ProgramState}");
+            TryLogBoundedMapPawnTaxonomy();
+        }
+
+        private static void TryLogBoundedMapPawnTaxonomy()
+        {
+            const int MaxInspectedPawns = 4096;
+            try
+            {
+                Map? map = Find.CurrentMap;
+                if (map?.mapPawns?.AllPawnsSpawned == null)
+                {
+                    return;
+                }
+
+                var spawned = map.mapPawns.AllPawnsSpawned;
+                int allCount = map.mapPawns.AllPawnsSpawnedCount;
+                int colonistCount = map.mapPawns.FreeColonistsSpawnedCount;
+                if (spawned.Count > MaxInspectedPawns)
+                {
+                    Log.Message(
+                        $"[CA-SmokeTest] map_pawns_overflow all={allCount} colonists={colonistCount} cap={MaxInspectedPawns}"
+                    );
+                    return;
+                }
+
+                int animalCount = 0;
+                for (int i = 0; i < spawned.Count; i++)
+                {
+                    Pawn? pawn = spawned[i];
+                    if (pawn?.RaceProps != null && pawn.RaceProps.Animal)
+                    {
+                        animalCount++;
+                    }
+                }
+
+                Log.Message(
+                    $"[CA-SmokeTest] map_pawns all={allCount} colonists={colonistCount} animals={animalCount}"
+                );
+            }
+            catch (Exception)
+            {
+                // Keep smoke diagnostic strictly read-only and non-fatal across map transitions.
+            }
         }
 
         public override void ExposeData()
