@@ -357,11 +357,6 @@ public static class SyntheticScenarioHarness
         PreconditionValidationStatus validation = engine.TryConsumeProposalForExecution(in cmd, in snapshot);
         if (validation != PreconditionValidationStatus.ValidForExecution)
         {
-            engine.RecordCommandFeedback(new ActionExecutionFeedback(
-                cmd.Id,
-                cmd.Signature,
-                ActionFeedbackOutcome.FailedStalePrecondition,
-                tick));
             return;
         }
 

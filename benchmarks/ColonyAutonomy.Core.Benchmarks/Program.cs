@@ -810,7 +810,6 @@ public static class Program
         PreconditionValidationStatus execCheck = engine.TryConsumeProposalForExecution(in cmd, in snapshot);
         if (execCheck != PreconditionValidationStatus.ValidForExecution)
         {
-            engine.RecordCommandFeedback(new ActionExecutionFeedback(cmd.Id, cmd.Signature, ActionFeedbackOutcome.FailedStalePrecondition, tick));
             return false;
         }
 

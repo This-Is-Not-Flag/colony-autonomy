@@ -46,19 +46,39 @@ public readonly record struct SocialAnalyticsSummary(
 /// </summary>
 public sealed class ColonyPlannerEngine
 {
-    private const int ProposalAuditRingSize = 64;
+    public const int DefaultProposalLedgerCapacity = 64;
+    public const long DefaultMaxFeedbackLatencyTicks = 600L;
 
-    private readonly record struct IssuedProposalAuditEntry(
-        ulong Sequence,
-        ActionSignatureKey Signature,
-        AuthorityEpoch Epoch,
-        CommandDeliverySemantics DeliveryMode);
+    private enum ProposalLifecycleState : byte
+    {
+        Empty = 0,
+        Issued = 1,
+        ConsumedAwaitingFeedback = 2,
+        TerminalFeedbackRecorded = 3,
+    }
 
-    private readonly record struct FeedbackAuditEntry(
-        ulong Sequence,
-        ActionFeedbackOutcome Outcome,
-        long ReportedAtTick,
-        FailureBackoffEntry ResultEntry);
+    private struct ProposalLedgerEntry
+    {
+        public ulong Sequence;
+        public WorldId WorldId;
+        public MapId MapId;
+        public AuthorityEpoch Epoch;
+        public ActionSignatureKey Signature;
+        public DirectiveDomain SourceDirective;
+        public CommandKind Kind;
+        public WorkFocusTarget WorkFocus;
+        public int TargetQuantity;
+        public MutationCostClass CostClass;
+        public CommandDeliverySemantics DeliveryMode;
+        public PermissionCategory RequiredPermissions;
+        public ColonyCapabilityFlags RequiredCapabilities;
+        public bool IsIrreversibleEndgameAction;
+        public float ActionRiskLevel;
+        public bool IsExperimentalSessionTagged;
+        public CommandPrecondition Precondition;
+        public long ConsumedAtTick;
+        public ProposalLifecycleState State;
+    }
 
     private readonly IMonotonicClock _clock;
     private readonly UtilityScorer _scorer;
@@ -70,17 +90,14 @@ public sealed class ColonyPlannerEngine
     private readonly BoundedRingBuffer<DecisionRecord> _decisionLedger;
     private readonly BoundedRingBuffer<HistoricalMilestoneRecord> _milestoneLedger;
 
-    // Preallocated scratch and replay-audit buffers ensuring 0 steady-state per-tick heap allocations
+    // Preallocated scratch and authoritative proposal-lifecycle buffers ensuring 0 steady-state per-tick heap allocations
     private readonly ScoredDirectiveCandidate[] _scoredScratch = new ScoredDirectiveCandidate[UtilityScorer.DirectiveCount];
     private readonly ProposedCommand[] _htnProposalScratch = new ProposedCommand[16];
     private readonly ProposedCommand[] _emittedProposalsBuffer = new ProposedCommand[16];
-    private readonly IssuedProposalAuditEntry[] _issuedProposalsRing = new IssuedProposalAuditEntry[ProposalAuditRingSize];
-    private readonly ulong[] _consumedCommandIds = new ulong[ProposalAuditRingSize];
-    private readonly FeedbackAuditEntry[] _feedbackAuditRing = new FeedbackAuditEntry[ProposalAuditRingSize];
+    private readonly ProposalLedgerEntry[] _proposalLedger;
 
-    private int _issuedProposalsCursor;
-    private int _consumedCursor;
-    private int _feedbackCursor;
+    private int _proposalLedgerCursor;
+    private ulong _highestEvictedIssuedSequence;
 
     private ColonyPolicyConfig _policy;
     private ManualOverrideState _manualOverride = ManualOverrideState.None;
@@ -111,6 +128,17 @@ public sealed class ColonyPlannerEngine
 
     private long _currentFrameId = -1L;
     private double _frameCumulativeMicroseconds;
+
+    // Per-game-tick accumulated budget counters retained across repeated same-tick calls and frameId changes;
+    // reset strictly at validated tick transitions, BindNewWorldOrMap, or RestorePersistentState.
+    private long _budgetedGameTick = -1L;
+    private int _tickEventsDrained;
+    private int _tickLightweightMutations;
+    private int _tickSpatialMutations;
+    private int _tickHtnNodesExpanded;
+    private int _tickProposalsEmitted;
+    private double _tickCumulativeMicroseconds;
+
     private int _emittedCountThisTick;
     private bool _contradictionLoggedForCurrentPolicy;
 
@@ -123,6 +151,16 @@ public sealed class ColonyPlannerEngine
     public WorldId BoundWorldId => _boundWorldId;
     public MapId BoundMapId => _boundMapId;
     public SnapshotGeneration LastAcceptedGeneration => _lastAcceptedGeneration;
+    public int ProposalLedgerCapacity => _proposalLedger.Length;
+    public long MaxFeedbackLatencyTicks => DefaultMaxFeedbackLatencyTicks;
+
+    public long CurrentBudgetedTick => _budgetedGameTick;
+    public int CurrentTickEventsDrained => _tickEventsDrained;
+    public int CurrentTickLightweightMutations => _tickLightweightMutations;
+    public int CurrentTickSpatialMutations => _tickSpatialMutations;
+    public int CurrentTickHtnNodesExpanded => _tickHtnNodesExpanded;
+    public int CurrentTickProposalsEmitted => _tickProposalsEmitted;
+    public double CurrentTickCumulativeMicroseconds => _tickCumulativeMicroseconds;
 
     public CriticalEventQueue EventQueue => _eventQueue;
     public FailureBackoffTable BackoffTable => _backoffTable;
@@ -155,8 +193,14 @@ public sealed class ColonyPlannerEngine
         int eventQueueCapacity = 32,
         int backoffTableCapacity = 64,
         int decisionLedgerCapacity = 256,
-        int milestoneLedgerCapacity = 128)
+        int milestoneLedgerCapacity = 128,
+        int proposalLedgerCapacity = DefaultProposalLedgerCapacity)
     {
+        if (proposalLedgerCapacity < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(proposalLedgerCapacity), "Proposal ledger capacity must be >= 1.");
+        }
+
         _policy = (initialPolicy ?? ColonyPolicyConfig.CreateClassicDefaults()).ValidateAndClamp();
         _schedule = (schedule ?? PlannerScheduleConfig.CreateDefault()).Validate();
         _budget = (budget ?? PlannerBudgetConfig.CreateCooperativeRuntimeDefault()).Validate();
@@ -166,6 +210,7 @@ public sealed class ColonyPlannerEngine
         _decomposer = new BoundedHtnDecomposer(customHtnNetwork);
         _customWeightProvider = customWeightProvider;
 
+        _proposalLedger = new ProposalLedgerEntry[proposalLedgerCapacity];
         _eventQueue = new CriticalEventQueue(eventQueueCapacity);
         _backoffTable = new FailureBackoffTable(backoffTableCapacity);
         _decisionLedger = new BoundedRingBuffer<DecisionRecord>(decisionLedgerCapacity);
@@ -299,141 +344,148 @@ public sealed class ColonyPlannerEngine
     }
 
     /// <summary>
-    /// Validates an emitted <see cref="ProposedCommand"/> against the engine's live authority epoch,
-    /// bound world/map/generation, single-consumption ledger, and canonical policy/risk gates without mutating consumption state.
+    /// Validates an emitted <see cref="ProposedCommand"/> against the engine's authoritative bounded proposal table,
+    /// live authority epoch, bound world/map/generation, single-consumption state, and canonical policy/risk gates
+    /// without mutating consumption state. Unissued or evicted proposals fail closed.
     /// </summary>
     public PreconditionValidationStatus ValidateProposalForExecution(
         in ProposedCommand proposal,
-        in ColonyStateSnapshot liveSnapshot)
-    {
-        if (!CommandPolicyRegistry.ValidateProposalEnvelope(in proposal, out _))
-        {
-            return PreconditionValidationStatus.MalformedProposalOrPolicy;
-        }
-
-        if (proposal.DeliveryMode == CommandDeliverySemantics.AdvisorySuggestionOnly)
-        {
-            return PreconditionValidationStatus.AdvisoryOnlyNotExecutable;
-        }
-
-        if (proposal.Id.Sequence > _nextCommandSequence)
-        {
-            return PreconditionValidationStatus.MalformedProposalOrPolicy;
-        }
-
-        if (IsCommandConsumed(proposal.Id.Sequence))
-        {
-            return PreconditionValidationStatus.AlreadyConsumedOrSuperseded;
-        }
-
-        if (proposal.Precondition.ExpectedAuthorityEpoch != _authorityEpoch)
-        {
-            return PreconditionValidationStatus.StaleAuthorityEpoch;
-        }
-
-        if (proposal.Id.Sequence < _minimumValidCommandSequence)
-        {
-            return PreconditionValidationStatus.StaleAuthorityEpoch;
-        }
-
-        if (TryFindIssuedProposalAudit(proposal.Id.Sequence, out IssuedProposalAuditEntry audit))
-        {
-            if (audit.Signature != proposal.Signature ||
-                audit.DeliveryMode != proposal.DeliveryMode)
-            {
-                return PreconditionValidationStatus.MalformedProposalOrPolicy;
-            }
-
-            if (audit.Epoch != _authorityEpoch)
-            {
-                return PreconditionValidationStatus.StaleAuthorityEpoch;
-            }
-        }
-
-        if (!liveSnapshot.HasValidIdentity)
-        {
-            return PreconditionValidationStatus.InvalidSnapshotIdentity;
-        }
-
-        if (_boundWorldId.IsValid && liveSnapshot.Header.WorldId != _boundWorldId)
-        {
-            return PreconditionValidationStatus.WorldMismatch;
-        }
-
-        if (_boundMapId.IsValid && liveSnapshot.Header.MapId != _boundMapId)
-        {
-            return PreconditionValidationStatus.MapMismatch;
-        }
-
-        if (_lastAcceptedGeneration.IsValid && liveSnapshot.Header.Generation.Value < _lastAcceptedGeneration.Value)
-        {
-            return PreconditionValidationStatus.StaleSnapshotGeneration;
-        }
-
-        return proposal.Precondition.ValidateAtExecutionBoundary(
-            in proposal,
-            in liveSnapshot,
-            in _policy,
-            in _manualOverride,
-            _authorityEpoch);
-    }
+        in ColonyStateSnapshot liveSnapshot) =>
+        ValidateProposalForExecutionCore(in proposal, in liveSnapshot, out _);
 
     /// <summary>
     /// Atomically validates and consumes a <see cref="ProposedCommand"/> for single-use main-thread execution,
-    /// preventing same-tick duplicate execution and stale proposal replay.
+    /// preventing same-tick duplicate execution, unissued ID forgery, and stale or evicted proposal replay.
     /// </summary>
     public PreconditionValidationStatus TryConsumeProposalForExecution(
         in ProposedCommand proposal,
         in ColonyStateSnapshot liveSnapshot)
     {
-        PreconditionValidationStatus status = ValidateProposalForExecution(in proposal, in liveSnapshot);
+        PreconditionValidationStatus status = ValidateProposalForExecutionCore(in proposal, in liveSnapshot, out int ledgerSlot);
         if (status == PreconditionValidationStatus.ValidForExecution)
         {
-            MarkCommandConsumed(proposal.Id.Sequence);
+            ref ProposalLedgerEntry entry = ref _proposalLedger[ledgerSlot];
+            entry.State = ProposalLifecycleState.ConsumedAwaitingFeedback;
+            entry.ConsumedAtTick = liveSnapshot.Header.GameTick;
         }
 
         return status;
     }
 
-    public FailureBackoffEntry RecordCommandFeedback(in ActionExecutionFeedback feedback, int successCooldownTicks = 250)
+    /// <summary>
+    /// Attempts to record terminal execution feedback at most once for a legitimately consumed current-world,
+    /// current-map, current-epoch proposal still resident in the authoritative bounded proposal ledger and within
+    /// <see cref="DefaultMaxFeedbackLatencyTicks"/> of consumption. Zero managed heap allocations.
+    /// </summary>
+    public bool TryRecordCommandFeedback(
+        in ActionExecutionFeedback feedback,
+        out FailureBackoffEntry resultEntry,
+        out FeedbackRejectionReason rejectionReason,
+        int successCooldownTicks = 250)
     {
-        if (!feedback.CommandId.IsValid || feedback.CommandId.Sequence > _nextCommandSequence)
+        resultEntry = default;
+
+        if (!feedback.CommandId.IsValid ||
+            feedback.CommandId.Sequence > _nextCommandSequence ||
+            !ActionExecutionFeedback.IsDefinedOutcome(feedback.Outcome) ||
+            feedback.ReportedAtTick < 0 ||
+            successCooldownTicks < 0)
         {
-            throw new ArgumentOutOfRangeException(nameof(feedback), "Feedback CommandId must reference an issued non-zero CommandId.");
+            rejectionReason = FeedbackRejectionReason.MalformedFeedback;
+            return false;
         }
 
-        if (TryFindIssuedProposalAudit(feedback.CommandId.Sequence, out IssuedProposalAuditEntry audit) &&
-            audit.Signature != feedback.Signature)
+        if (_policy.Mode == AutonomyOperatingMode.Classic ||
+            _manualOverride.IsEmergencyStopped ||
+            !_boundWorldId.IsValid ||
+            !_boundMapId.IsValid)
         {
-            throw new ArgumentException("Feedback ActionSignatureKey does not match the emitted ProposedCommand signature.", nameof(feedback));
+            rejectionReason = FeedbackRejectionReason.PlannerInactiveOrStopped;
+            return false;
         }
 
-        // Idempotency guard: suppress accidental duplicate feedback delivery for the exact same (CommandId, Outcome, ReportedAtTick)
-        for (int i = 0; i < _feedbackAuditRing.Length; i++)
+        if (feedback.CommandId.Sequence < _minimumValidCommandSequence)
         {
-            ref readonly FeedbackAuditEntry prev = ref _feedbackAuditRing[i];
-            if (prev.Sequence == feedback.CommandId.Sequence &&
-                prev.Outcome == feedback.Outcome &&
-                prev.ReportedAtTick == feedback.ReportedAtTick)
-            {
-                return prev.ResultEntry;
-            }
+            rejectionReason = FeedbackRejectionReason.StaleAuthorityOrWorld;
+            return false;
         }
 
-        MarkCommandConsumed(feedback.CommandId.Sequence);
-        FailureBackoffEntry entry = _backoffTable.RecordFeedback(in feedback, successCooldownTicks);
-        _feedbackAuditRing[_feedbackCursor] = new FeedbackAuditEntry(
-            feedback.CommandId.Sequence,
-            feedback.Outcome,
-            feedback.ReportedAtTick,
-            entry);
-        _feedbackCursor = (_feedbackCursor + 1) % _feedbackAuditRing.Length;
-        return entry;
+        if (!TryFindProposalLedgerSlot(feedback.CommandId.Sequence, out int slotIndex))
+        {
+            rejectionReason = feedback.CommandId.Sequence <= _highestEvictedIssuedSequence
+                ? FeedbackRejectionReason.EvictedFromBoundedLedger
+                : FeedbackRejectionReason.UnknownOrUnissuedCommand;
+            return false;
+        }
+
+        ref ProposalLedgerEntry entry = ref _proposalLedger[slotIndex];
+        if (entry.Epoch != _authorityEpoch ||
+            entry.WorldId != _boundWorldId ||
+            entry.MapId != _boundMapId)
+        {
+            rejectionReason = FeedbackRejectionReason.StaleAuthorityOrWorld;
+            return false;
+        }
+
+        if (entry.Signature != feedback.Signature)
+        {
+            rejectionReason = FeedbackRejectionReason.SignatureMismatch;
+            return false;
+        }
+
+        if (entry.State == ProposalLifecycleState.Issued)
+        {
+            rejectionReason = FeedbackRejectionReason.CommandNotConsumed;
+            return false;
+        }
+
+        if (entry.State == ProposalLifecycleState.TerminalFeedbackRecorded)
+        {
+            rejectionReason = FeedbackRejectionReason.DuplicateTerminalFeedback;
+            return false;
+        }
+
+        long maxFeedbackTick = checked(entry.ConsumedAtTick + DefaultMaxFeedbackLatencyTicks);
+        if (feedback.ReportedAtTick < entry.ConsumedAtTick ||
+            feedback.ReportedAtTick > maxFeedbackTick ||
+            (_lastProcessedTick >= 0 && _lastProcessedTick > maxFeedbackTick) ||
+            (_lastProcessedTick >= 0 && feedback.ReportedAtTick > checked(_lastProcessedTick + DefaultMaxFeedbackLatencyTicks)))
+        {
+            rejectionReason = FeedbackRejectionReason.ExpiredFeedbackWindow;
+            return false;
+        }
+
+        entry.State = ProposalLifecycleState.TerminalFeedbackRecorded;
+        resultEntry = _backoffTable.RecordFeedback(in feedback, successCooldownTicks);
+        rejectionReason = FeedbackRejectionReason.None;
+        return true;
     }
 
     /// <summary>
-    /// Advances the colony planner by one game tick.
-    /// Emitted proposals are exposed via <see cref="LastStepProposals"/> with zero steady-state heap allocations.
+    /// Records terminal execution feedback at most once for a legitimately consumed current-world,
+    /// current-epoch proposal, throwing fail-closed on malformed, unissued, evicted, stale-epoch,
+    /// unconsumed, expired, or duplicate feedback.
+    /// </summary>
+    public FailureBackoffEntry RecordCommandFeedback(in ActionExecutionFeedback feedback, int successCooldownTicks = 250)
+    {
+        if (TryRecordCommandFeedback(in feedback, out FailureBackoffEntry entry, out FeedbackRejectionReason reason, successCooldownTicks))
+        {
+            return entry;
+        }
+
+        throw reason switch
+        {
+            FeedbackRejectionReason.MalformedFeedback =>
+                new ArgumentOutOfRangeException(nameof(feedback), "Feedback CommandId, Outcome, ReportedAtTick, or cooldown is out of valid issued range."),
+            FeedbackRejectionReason.SignatureMismatch =>
+                new ArgumentException("Feedback ActionSignatureKey does not match the emitted ProposedCommand signature.", nameof(feedback)),
+            _ => new InvalidOperationException($"Command feedback rejected fail-closed ({reason})."),
+        };
+    }
+
+    /// <summary>
+    /// Advances the colony planner by one game tick (or services mid-tick critical events within the current tick's remaining budget).
+    /// Emitted proposals for this invocation are exposed via <see cref="LastStepProposals"/> with zero steady-state heap allocations.
     /// </summary>
     public TickStepSummary StepTick(
         in ColonyStateSnapshot snapshot,
@@ -455,8 +507,7 @@ public sealed class ColonyPlannerEngine
         if (cancellationToken.IsCancellationRequested)
         {
             bool hadPending = _eventQueue.Count > 0 || _htnResumeCursor.IsActive || _pendingDeferredPlanningRetry;
-            double elapsedCancel = _clock.ElapsedMicroseconds(startStamp, _clock.GetTimestampTicks());
-            _frameCumulativeMicroseconds += elapsedCancel;
+            double elapsedCancel = RecordUnvalidatedStepElapsed(startStamp, in snapshot);
             return new TickStepSummary(
                 tick, frameId, false, 0, 0, 0, 0, 0, 0, hadPending, false, true,
                 elapsedCancel, _frameCumulativeMicroseconds, DecisionOutcome.DeferredByBudget);
@@ -465,8 +516,7 @@ public sealed class ColonyPlannerEngine
         // Classic Mode fast-exit: zero proposals, zero scoring, zero mutations
         if (_policy.Mode == AutonomyOperatingMode.Classic)
         {
-            double elapsedClassic = _clock.ElapsedMicroseconds(startStamp, _clock.GetTimestampTicks());
-            _frameCumulativeMicroseconds += elapsedClassic;
+            double elapsedClassic = RecordUnvalidatedStepElapsed(startStamp, in snapshot);
             return new TickStepSummary(
                 tick, frameId, false, 0, 0, 0, 0, 0, 0, false, false, false,
                 elapsedClassic, _frameCumulativeMicroseconds, DecisionOutcome.NoOpHoldSteady);
@@ -475,8 +525,7 @@ public sealed class ColonyPlannerEngine
         // Manual pause or emergency stop fast-exit
         if (_manualOverride.IsPausedByPlayer || _manualOverride.IsEmergencyStopped)
         {
-            double elapsedPaused = _clock.ElapsedMicroseconds(startStamp, _clock.GetTimestampTicks());
-            _frameCumulativeMicroseconds += elapsedPaused;
+            double elapsedPaused = RecordUnvalidatedStepElapsed(startStamp, in snapshot);
             return new TickStepSummary(
                 tick, frameId, false, 0, 0, 0, 0, 0, 0, false, false, false,
                 elapsedPaused, _frameCumulativeMicroseconds, DecisionOutcome.BlockedByManualOverride);
@@ -497,11 +546,16 @@ public sealed class ColonyPlannerEngine
                 DecisionOutcome.BlockedByStaleOrUnknownState,
                 "CA.Explain.Reason.StaleOrMismatchedSnapshotIdentity");
 
-            double elapsedBadSnap = _clock.ElapsedMicroseconds(startStamp, _clock.GetTimestampTicks());
-            _frameCumulativeMicroseconds += elapsedBadSnap;
+            double elapsedBadSnap = RecordUnvalidatedStepElapsed(startStamp, in snapshot);
             return new TickStepSummary(
                 tick, frameId, true, 0, 0, 0, 0, 0, 0, false, false, false,
                 elapsedBadSnap, _frameCumulativeMicroseconds, DecisionOutcome.BlockedByStaleOrUnknownState);
+        }
+
+        // Reset per-game-tick accumulated operation & wall-clock counters ONLY when advancing to a newly validated tick
+        if (_budgetedGameTick != tick)
+        {
+            ResetPerTickBudgetState(tick);
         }
 
         bool t0HeartbeatDue = _schedule.IsTierDue(ScheduleTier.T0CriticalEvents, tick) && (_lastCompletedT0HeartbeatTick != tick);
@@ -513,8 +567,7 @@ public sealed class ColonyPlannerEngine
         // Idempotent guard on repeated same-tick calls when no new T0 events or uncompleted tiers remain
         if (isRepeatSameTick && _eventQueue.Count == 0 && !t0HeartbeatDue && !t1Scheduled && !t2Scheduled && !t3Due)
         {
-            double elapsedDup = _clock.ElapsedMicroseconds(startStamp, _clock.GetTimestampTicks());
-            _frameCumulativeMicroseconds += elapsedDup;
+            double elapsedDup = RecordValidatedTickStepElapsed(startStamp);
             return new TickStepSummary(
                 tick, frameId, false, 0, 0, 0, 0, 0, 0,
                 _htnResumeCursor.IsActive || _pendingDeferredPlanningRetry,
@@ -536,8 +589,7 @@ public sealed class ColonyPlannerEngine
         {
             if (cancellationToken.IsCancellationRequested)
             {
-                double elapsedHbCancel = _clock.ElapsedMicroseconds(startStamp, _clock.GetTimestampTicks());
-                _frameCumulativeMicroseconds += elapsedHbCancel;
+                double elapsedHbCancel = RecordValidatedTickStepElapsed(startStamp);
                 return new TickStepSummary(
                     tick, frameId, executedAnyTier, eventsDrained, directivesEvaluated, htnNodesExpanded,
                     _emittedCountThisTick, lightMutations, spatialMutations, true, deferredByWallClock, true,
@@ -571,8 +623,7 @@ public sealed class ColonyPlannerEngine
             {
                 if (cancellationToken.IsCancellationRequested)
                 {
-                    double elapsedC = _clock.ElapsedMicroseconds(startStamp, _clock.GetTimestampTicks());
-                    _frameCumulativeMicroseconds += elapsedC;
+                    double elapsedC = RecordValidatedTickStepElapsed(startStamp);
                     return new TickStepSummary(
                         tick, frameId, executedAnyTier, eventsDrained, directivesEvaluated, htnNodesExpanded,
                         _emittedCountThisTick, lightMutations, spatialMutations, true, deferredByWallClock, true,
@@ -592,7 +643,7 @@ public sealed class ColonyPlannerEngine
                     break;
                 }
 
-                if (eventsDrained >= _budget.MaxEventsProcessedPerTick)
+                if (_tickEventsDrained >= _budget.MaxEventsProcessedPerTick)
                 {
                     deferredByBudget = true;
                     TotalOperationCapDeferrals++;
@@ -624,6 +675,7 @@ public sealed class ColonyPlannerEngine
                 }
 
                 _ = _eventQueue.TryDequeue(out _);
+                _tickEventsDrained++;
                 eventsDrained++;
                 executedAnyTier = true;
 
@@ -650,8 +702,7 @@ public sealed class ColonyPlannerEngine
             {
                 _pendingDeferredPlanningRetry = true;
                 _pendingDeferredAllowSpatial |= allowSpatial;
-                double elapsedPlanCancel = _clock.ElapsedMicroseconds(startStamp, _clock.GetTimestampTicks());
-                _frameCumulativeMicroseconds += elapsedPlanCancel;
+                double elapsedPlanCancel = RecordValidatedTickStepElapsed(startStamp);
                 return new TickStepSummary(
                     tick, frameId, executedAnyTier, eventsDrained, directivesEvaluated, htnNodesExpanded,
                     _emittedCountThisTick, lightMutations, spatialMutations, true, deferredByWallClock, true,
@@ -706,8 +757,7 @@ public sealed class ColonyPlannerEngine
         {
             if (cancellationToken.IsCancellationRequested)
             {
-                double elapsedT3Cancel = _clock.ElapsedMicroseconds(startStamp, _clock.GetTimestampTicks());
-                _frameCumulativeMicroseconds += elapsedT3Cancel;
+                double elapsedT3Cancel = RecordValidatedTickStepElapsed(startStamp);
                 return new TickStepSummary(
                     tick, frameId, executedAnyTier, eventsDrained, directivesEvaluated, htnNodesExpanded,
                     _emittedCountThisTick, lightMutations, spatialMutations, true, deferredByWallClock, true,
@@ -732,8 +782,7 @@ public sealed class ColonyPlannerEngine
             }
         }
 
-        double totalElapsedUs = _clock.ElapsedMicroseconds(startStamp, _clock.GetTimestampTicks());
-        _frameCumulativeMicroseconds += totalElapsedUs;
+        double totalElapsedUs = RecordValidatedTickStepElapsed(startStamp);
 
         return new TickStepSummary(
             GameTick: tick,
@@ -788,14 +837,15 @@ public sealed class ColonyPlannerEngine
         state.ValidateForRestore();
 
         // Advance authority epoch past both the live engine's current epoch AND the persisted epoch
-        // so NO proposal captured prior to RestorePersistentState can ever validate after restoration!
+        // so NO proposal captured prior to RestorePersistentState can ever validate or accept feedback after restoration!
         ulong nextEpoch = Math.Max(
             checked(_authorityEpoch.Value + 1UL),
             checked(state.AuthorityEpoch.Value + 1UL));
         _authorityEpoch = new AuthorityEpoch(nextEpoch);
 
         InvalidateOutstandingProposals(advanceAuthorityEpoch: false);
-        ClearAuditRings();
+        ClearProposalLedger(state.NextCommandSequence);
+        ResetPerTickBudgetState(-1L);
 
         _eventQueue.ClearAll();
         _decisionLedger.Clear();
@@ -843,7 +893,8 @@ public sealed class ColonyPlannerEngine
         }
 
         InvalidateOutstandingProposals(advanceAuthorityEpoch: true);
-        ClearAuditRings();
+        ClearProposalLedger(_nextCommandSequence);
+        ResetPerTickBudgetState(-1L);
 
         _boundWorldId = worldId;
         _boundMapId = mapId;
@@ -863,6 +914,112 @@ public sealed class ColonyPlannerEngine
         _backoffTable.Clear();
     }
 
+    private PreconditionValidationStatus ValidateProposalForExecutionCore(
+        in ProposedCommand proposal,
+        in ColonyStateSnapshot liveSnapshot,
+        out int ledgerSlot)
+    {
+        ledgerSlot = -1;
+
+        if (!CommandPolicyRegistry.ValidateProposalEnvelope(in proposal, out _))
+        {
+            return PreconditionValidationStatus.MalformedProposalOrPolicy;
+        }
+
+        if (proposal.DeliveryMode == CommandDeliverySemantics.AdvisorySuggestionOnly)
+        {
+            return PreconditionValidationStatus.AdvisoryOnlyNotExecutable;
+        }
+
+        if (!proposal.Id.IsValid || proposal.Id.Sequence > _nextCommandSequence)
+        {
+            return PreconditionValidationStatus.MalformedProposalOrPolicy;
+        }
+
+        if (proposal.Precondition.ExpectedAuthorityEpoch != _authorityEpoch ||
+            proposal.Id.Sequence < _minimumValidCommandSequence)
+        {
+            return PreconditionValidationStatus.StaleAuthorityEpoch;
+        }
+
+        // Fail closed when proposal.Id is absent from the fixed-capacity authoritative ledger:
+        // - sequences <= _highestEvictedIssuedSequence aged out of the bounded 64-entry table (never resurrected);
+        // - sequences > _highestEvictedIssuedSequence were never emitted (e.g. skipped HTN candidate sequences).
+        if (!TryFindProposalLedgerSlot(proposal.Id.Sequence, out int foundSlot))
+        {
+            return proposal.Id.Sequence <= _highestEvictedIssuedSequence
+                ? PreconditionValidationStatus.AlreadyConsumedOrSuperseded
+                : PreconditionValidationStatus.MalformedProposalOrPolicy;
+        }
+
+        ref readonly ProposalLedgerEntry entry = ref _proposalLedger[foundSlot];
+        if (entry.Epoch != _authorityEpoch)
+        {
+            return PreconditionValidationStatus.StaleAuthorityEpoch;
+        }
+
+        if (!MatchesEmittedProposalIdentity(in entry, in proposal))
+        {
+            return PreconditionValidationStatus.MalformedProposalOrPolicy;
+        }
+
+        if (entry.State != ProposalLifecycleState.Issued)
+        {
+            return PreconditionValidationStatus.AlreadyConsumedOrSuperseded;
+        }
+
+        if (!liveSnapshot.HasValidIdentity)
+        {
+            return PreconditionValidationStatus.InvalidSnapshotIdentity;
+        }
+
+        if (_boundWorldId.IsValid &&
+            (liveSnapshot.Header.WorldId != _boundWorldId || entry.WorldId != _boundWorldId))
+        {
+            return PreconditionValidationStatus.WorldMismatch;
+        }
+
+        if (_boundMapId.IsValid &&
+            (liveSnapshot.Header.MapId != _boundMapId || entry.MapId != _boundMapId))
+        {
+            return PreconditionValidationStatus.MapMismatch;
+        }
+
+        if (_lastAcceptedGeneration.IsValid && liveSnapshot.Header.Generation.Value < _lastAcceptedGeneration.Value)
+        {
+            return PreconditionValidationStatus.StaleSnapshotGeneration;
+        }
+
+        PreconditionValidationStatus status = proposal.Precondition.ValidateAtExecutionBoundary(
+            in proposal,
+            in liveSnapshot,
+            in _policy,
+            in _manualOverride,
+            _authorityEpoch);
+
+        if (status == PreconditionValidationStatus.ValidForExecution)
+        {
+            ledgerSlot = foundSlot;
+        }
+
+        return status;
+    }
+
+    private static bool MatchesEmittedProposalIdentity(in ProposalLedgerEntry entry, in ProposedCommand proposal) =>
+        entry.Signature == proposal.Signature &&
+        entry.SourceDirective == proposal.SourceDirective &&
+        entry.Kind == proposal.Kind &&
+        entry.WorkFocus == proposal.WorkFocus &&
+        entry.TargetQuantity == proposal.TargetQuantity &&
+        entry.CostClass == proposal.CostClass &&
+        entry.DeliveryMode == proposal.DeliveryMode &&
+        entry.RequiredPermissions == proposal.RequiredPermissions &&
+        entry.RequiredCapabilities == proposal.RequiredCapabilities &&
+        entry.IsIrreversibleEndgameAction == proposal.IsIrreversibleEndgameAction &&
+        entry.ActionRiskLevel.Equals(proposal.ActionRiskLevel) &&
+        entry.IsExperimentalSessionTagged == proposal.IsExperimentalSessionTagged &&
+        entry.Precondition == proposal.Precondition;
+
     private void ClearStepOutputBuffer()
     {
         if (_emittedCountThisTick > 0)
@@ -870,6 +1027,41 @@ public sealed class ColonyPlannerEngine
             Array.Clear(_emittedProposalsBuffer, 0, _emittedCountThisTick);
             _emittedCountThisTick = 0;
         }
+    }
+
+    private void ResetPerTickBudgetState(long gameTick)
+    {
+        _budgetedGameTick = gameTick;
+        _tickEventsDrained = 0;
+        _tickLightweightMutations = 0;
+        _tickSpatialMutations = 0;
+        _tickHtnNodesExpanded = 0;
+        _tickProposalsEmitted = 0;
+        _tickCumulativeMicroseconds = 0.0;
+    }
+
+    private double RecordUnvalidatedStepElapsed(long startStamp, in ColonyStateSnapshot snapshot)
+    {
+        double elapsed = _clock.ElapsedMicroseconds(startStamp, _clock.GetTimestampTicks());
+        _frameCumulativeMicroseconds += elapsed;
+        if (_budgetedGameTick >= 0 &&
+            snapshot.Header.GameTick == _budgetedGameTick &&
+            snapshot.HasValidIdentity &&
+            snapshot.Header.WorldId == _boundWorldId &&
+            snapshot.Header.MapId == _boundMapId)
+        {
+            _tickCumulativeMicroseconds += elapsed;
+        }
+
+        return elapsed;
+    }
+
+    private double RecordValidatedTickStepElapsed(long startStamp)
+    {
+        double elapsed = _clock.ElapsedMicroseconds(startStamp, _clock.GetTimestampTicks());
+        _frameCumulativeMicroseconds += elapsed;
+        _tickCumulativeMicroseconds += elapsed;
+        return elapsed;
     }
 
     private void InvalidateOutstandingProposals(bool advanceAuthorityEpoch)
@@ -882,63 +1074,60 @@ public sealed class ColonyPlannerEngine
         }
     }
 
-    private void ClearAuditRings()
+    private void ClearProposalLedger(ulong highestPriorSequence)
     {
-        Array.Clear(_issuedProposalsRing, 0, _issuedProposalsRing.Length);
-        Array.Clear(_consumedCommandIds, 0, _consumedCommandIds.Length);
-        Array.Clear(_feedbackAuditRing, 0, _feedbackAuditRing.Length);
-        _issuedProposalsCursor = 0;
-        _consumedCursor = 0;
-        _feedbackCursor = 0;
+        Array.Clear(_proposalLedger, 0, _proposalLedger.Length);
+        _proposalLedgerCursor = 0;
+        _highestEvictedIssuedSequence = highestPriorSequence;
     }
 
-    private void RecordIssuedProposalAudit(in ProposedCommand proposal)
+    private void RecordIssuedProposalInLedger(in ProposedCommand proposal)
     {
-        _issuedProposalsRing[_issuedProposalsCursor] = new IssuedProposalAuditEntry(
-            proposal.Id.Sequence,
-            proposal.Signature,
-            _authorityEpoch,
-            proposal.DeliveryMode);
-        _issuedProposalsCursor = (_issuedProposalsCursor + 1) % _issuedProposalsRing.Length;
-    }
-
-    private bool TryFindIssuedProposalAudit(ulong sequence, out IssuedProposalAuditEntry entry)
-    {
-        for (int i = 0; i < _issuedProposalsRing.Length; i++)
+        ref ProposalLedgerEntry slot = ref _proposalLedger[_proposalLedgerCursor];
+        if (slot.State != ProposalLifecycleState.Empty && slot.Sequence > _highestEvictedIssuedSequence)
         {
-            if (_issuedProposalsRing[i].Sequence == sequence)
+            _highestEvictedIssuedSequence = slot.Sequence;
+        }
+
+        slot = new ProposalLedgerEntry
+        {
+            Sequence = proposal.Id.Sequence,
+            WorldId = proposal.Precondition.ExpectedWorldId,
+            MapId = proposal.Precondition.ExpectedMapId,
+            Epoch = _authorityEpoch,
+            Signature = proposal.Signature,
+            SourceDirective = proposal.SourceDirective,
+            Kind = proposal.Kind,
+            WorkFocus = proposal.WorkFocus,
+            TargetQuantity = proposal.TargetQuantity,
+            CostClass = proposal.CostClass,
+            DeliveryMode = proposal.DeliveryMode,
+            RequiredPermissions = proposal.RequiredPermissions,
+            RequiredCapabilities = proposal.RequiredCapabilities,
+            IsIrreversibleEndgameAction = proposal.IsIrreversibleEndgameAction,
+            ActionRiskLevel = proposal.ActionRiskLevel,
+            IsExperimentalSessionTagged = proposal.IsExperimentalSessionTagged,
+            Precondition = proposal.Precondition,
+            ConsumedAtTick = -1L,
+            State = ProposalLifecycleState.Issued,
+        };
+        _proposalLedgerCursor = (_proposalLedgerCursor + 1) % _proposalLedger.Length;
+    }
+
+    private bool TryFindProposalLedgerSlot(ulong sequence, out int slotIndex)
+    {
+        for (int i = 0; i < _proposalLedger.Length; i++)
+        {
+            if (_proposalLedger[i].State != ProposalLifecycleState.Empty &&
+                _proposalLedger[i].Sequence == sequence)
             {
-                entry = _issuedProposalsRing[i];
+                slotIndex = i;
                 return true;
             }
         }
 
-        entry = default;
+        slotIndex = -1;
         return false;
-    }
-
-    private bool IsCommandConsumed(ulong sequence)
-    {
-        for (int i = 0; i < _consumedCommandIds.Length; i++)
-        {
-            if (_consumedCommandIds[i] == sequence)
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private void MarkCommandConsumed(ulong sequence)
-    {
-        if (sequence == 0UL || IsCommandConsumed(sequence))
-        {
-            return;
-        }
-
-        _consumedCommandIds[_consumedCursor] = sequence;
-        _consumedCursor = (_consumedCursor + 1) % _consumedCommandIds.Length;
     }
 
     private bool HasQueuedKind(CriticalEventKind kind)
@@ -1134,8 +1323,9 @@ public sealed class ColonyPlannerEngine
             return;
         }
 
-        // Preserve actionable T0 event in queue when per-tick mutation cap is exhausted rather than dropping it!
-        if (lightMutations >= _budget.MaxLightweightMutationsPerTick ||
+        // Preserve actionable T0 event in queue when per-tick mutation or proposal cap is exhausted rather than dropping it!
+        if (_tickLightweightMutations >= _budget.MaxLightweightMutationsPerTick ||
+            _tickProposalsEmitted >= _emittedProposalsBuffer.Length ||
             _emittedCountThisTick >= _emittedProposalsBuffer.Length)
         {
             mustPreserveInQueue = true;
@@ -1176,7 +1366,9 @@ public sealed class ColonyPlannerEngine
                 Guard: guard));
 
         _emittedProposalsBuffer[_emittedCountThisTick++] = proposal;
-        RecordIssuedProposalAudit(in proposal);
+        _tickProposalsEmitted++;
+        RecordIssuedProposalInLedger(in proposal);
+        _tickLightweightMutations++;
         lightMutations++;
         if (proposal.IsExecutableMutation)
         {
@@ -1293,7 +1485,18 @@ public sealed class ColonyPlannerEngine
             return;
         }
 
-        int sliceNodeLimit = Math.Min(_htnLimits.MaxExpandedNodesPerSlice, _budget.MaxHtnNodesPerSlice);
+        int remainingTickHtnNodes = _budget.MaxHtnNodesPerSlice - _tickHtnNodesExpanded;
+        if (remainingTickHtnNodes <= 0)
+        {
+            deferredByBudget = true;
+            TotalOperationCapDeferrals++;
+            _pendingDeferredPlanningRetry = true;
+            _pendingDeferredAllowSpatial |= allowSpatialMutations;
+            lastOutcome = DecisionOutcome.DeferredByBudget;
+            return;
+        }
+
+        int sliceNodeLimit = Math.Min(_htnLimits.MaxExpandedNodesPerSlice, remainingTickHtnNodes);
         HtnPlannerLimits effectiveLimits = _htnLimits with { MaxExpandedNodesPerSlice = sliceNodeLimit };
 
         HtnPlanOutcome planOutcome = _decomposer.Decompose(
@@ -1314,6 +1517,7 @@ public sealed class ColonyPlannerEngine
             winner.PrimaryMetricValue,
             allowSpatialMutations);
 
+        _tickHtnNodesExpanded += expanded;
         htnNodesExpanded += expanded;
 
         if (planOutcome != HtnPlanOutcome.PlanFound || planCount == 0)
@@ -1358,7 +1562,8 @@ public sealed class ColonyPlannerEngine
         for (int i = 0; i < planCount; i++)
         {
             ref readonly ProposedCommand candidate = ref _htnProposalScratch[i];
-            if (_emittedCountThisTick >= _emittedProposalsBuffer.Length)
+            if (_emittedCountThisTick >= _emittedProposalsBuffer.Length ||
+                _tickProposalsEmitted >= _emittedProposalsBuffer.Length)
             {
                 deferredByBudget = true;
                 deferredPlanElementByMutationCap = true;
@@ -1368,7 +1573,7 @@ public sealed class ColonyPlannerEngine
 
             if (candidate.CostClass == MutationCostClass.SpatialOrReachabilityQuery)
             {
-                if (!allowSpatialMutations || spatialMutations >= _budget.MaxSpatialMutationsPerTick)
+                if (!allowSpatialMutations || _tickSpatialMutations >= _budget.MaxSpatialMutationsPerTick)
                 {
                     if (allowSpatialMutations)
                     {
@@ -1380,11 +1585,12 @@ public sealed class ColonyPlannerEngine
                     continue;
                 }
 
+                _tickSpatialMutations++;
                 spatialMutations++;
             }
             else if (candidate.CostClass == MutationCostClass.LightweightO1Update)
             {
-                if (lightMutations >= _budget.MaxLightweightMutationsPerTick)
+                if (_tickLightweightMutations >= _budget.MaxLightweightMutationsPerTick)
                 {
                     deferredByBudget = true;
                     deferredPlanElementByMutationCap = true;
@@ -1392,11 +1598,13 @@ public sealed class ColonyPlannerEngine
                     continue;
                 }
 
+                _tickLightweightMutations++;
                 lightMutations++;
             }
 
             _emittedProposalsBuffer[_emittedCountThisTick++] = candidate;
-            RecordIssuedProposalAudit(in candidate);
+            _tickProposalsEmitted++;
+            RecordIssuedProposalInLedger(in candidate);
             acceptedFromPlan++;
             if (primaryChosenCmd == CommandKind.None)
             {
@@ -1586,7 +1794,7 @@ public sealed class ColonyPlannerEngine
         }
 
         double stepElapsed = _clock.ElapsedMicroseconds(stepStartStamp, _clock.GetTimestampTicks());
-        return stepElapsed >= _budget.MaxTickSliceMicroseconds ||
+        return (_tickCumulativeMicroseconds + stepElapsed) >= _budget.MaxTickSliceMicroseconds ||
                (_frameCumulativeMicroseconds + stepElapsed) >= _budget.MaxCumulativeFrameMicroseconds;
     }
 

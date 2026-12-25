@@ -119,6 +119,7 @@ public sealed class SyntheticScenarioMatrixTests
 
         foreach (ProposedCommand cmd in engine.LastStepProposals)
         {
+            Assert.Equal(PreconditionValidationStatus.ValidForExecution, engine.TryConsumeProposalForExecution(in cmd, in captured));
             ActionExecutionFeedback fb = adapter.ValidateAndExecuteOnMainThread(
                 in cmd,
                 in captured,

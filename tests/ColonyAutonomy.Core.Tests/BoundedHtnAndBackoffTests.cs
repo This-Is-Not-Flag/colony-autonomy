@@ -170,7 +170,8 @@ public sealed class BoundedHtnAndBackoffTests
 
         Assert.True(sawBuildBeds);
 
-        // 3. Simulate repeated placement failures -> verify exact 250 -> 1,000 -> 5,000 -> 30,000 exponential backoff!
+        // 3. Simulate repeated placement failures across retry windows -> verify exact 250 -> 1,000 -> 5,000 -> 30,000 exponential backoff!
+        Assert.Equal(PreconditionValidationStatus.ValidForExecution, engine.TryConsumeProposalForExecution(in bedCmd, in withMats));
         FailureBackoffEntry f1 = engine.RecordCommandFeedback(new ActionExecutionFeedback(bedCmd.Id, bedCmd.Signature, ActionFeedbackOutcome.FailedNoValidPlacement, 200));
         Assert.Equal(1, f1.ConsecutiveFailures);
         Assert.Equal(450L, f1.NextRetryTick);
@@ -183,34 +184,47 @@ public sealed class BoundedHtnAndBackoffTests
             Assert.NotEqual(CommandKind.BuildBasicShelterBeds, c.Kind);
         }
 
-        FailureBackoffEntry f2 = engine.RecordCommandFeedback(new ActionExecutionFeedback(bedCmd.Id, bedCmd.Signature, ActionFeedbackOutcome.FailedNoValidPlacement, 500));
+        // Retry #2 at tick 500 (>= 450): consume newly emitted proposal and report failure -> 1,000-tick backoff
+        ColonyStateSnapshot retry500 = SyntheticScenarioHarness.CreateSnapshot(
+            world, map, new SnapshotGeneration(4), gameTick: 500,
+            livingColonists: 10, nutritionDays: 16.0f, enclosedBeds: 5, buildingMaterials: 100);
+        _ = engine.StepTick(in retry500);
+        ProposedCommand bedCmd2 = Assert.Single(engine.LastStepProposals.ToArray(), c => c.Kind == CommandKind.BuildBasicShelterBeds);
+        Assert.Equal(PreconditionValidationStatus.ValidForExecution, engine.TryConsumeProposalForExecution(in bedCmd2, in retry500));
+        FailureBackoffEntry f2 = engine.RecordCommandFeedback(new ActionExecutionFeedback(bedCmd2.Id, bedCmd2.Signature, ActionFeedbackOutcome.FailedNoValidPlacement, 500));
         Assert.Equal(2, f2.ConsecutiveFailures);
         Assert.Equal(1_500L, f2.NextRetryTick);
 
-        FailureBackoffEntry f3 = engine.RecordCommandFeedback(new ActionExecutionFeedback(bedCmd.Id, bedCmd.Signature, ActionFeedbackOutcome.FailedNoValidPlacement, 1_600));
+        // Retry #3 at tick 1,600 (>= 1,500): consume newly emitted proposal and report failure -> 5,000-tick backoff
+        ColonyStateSnapshot retry1600 = SyntheticScenarioHarness.CreateSnapshot(
+            world, map, new SnapshotGeneration(5), gameTick: 1_600,
+            livingColonists: 10, nutritionDays: 16.0f, enclosedBeds: 5, buildingMaterials: 100);
+        _ = engine.StepTick(in retry1600);
+        ProposedCommand bedCmd3 = Assert.Single(engine.LastStepProposals.ToArray(), c => c.Kind == CommandKind.BuildBasicShelterBeds);
+        Assert.Equal(PreconditionValidationStatus.ValidForExecution, engine.TryConsumeProposalForExecution(in bedCmd3, in retry1600));
+        FailureBackoffEntry f3 = engine.RecordCommandFeedback(new ActionExecutionFeedback(bedCmd3.Id, bedCmd3.Signature, ActionFeedbackOutcome.FailedNoValidPlacement, 1_600));
         Assert.Equal(3, f3.ConsecutiveFailures);
         Assert.Equal(6_600L, f3.NextRetryTick);
 
-        FailureBackoffEntry f4 = engine.RecordCommandFeedback(new ActionExecutionFeedback(bedCmd.Id, bedCmd.Signature, ActionFeedbackOutcome.FailedNoValidPlacement, 7_000));
+        // Retry #4 at tick 7,000 (>= 6,600): consume newly emitted proposal and report failure -> 30,000-tick backoff
+        ColonyStateSnapshot retry7000 = SyntheticScenarioHarness.CreateSnapshot(
+            world, map, new SnapshotGeneration(6), gameTick: 7_000,
+            livingColonists: 10, nutritionDays: 16.0f, enclosedBeds: 5, buildingMaterials: 100);
+        _ = engine.StepTick(in retry7000);
+        ProposedCommand bedCmd4 = Assert.Single(engine.LastStepProposals.ToArray(), c => c.Kind == CommandKind.BuildBasicShelterBeds);
+        Assert.Equal(PreconditionValidationStatus.ValidForExecution, engine.TryConsumeProposalForExecution(in bedCmd4, in retry7000));
+        FailureBackoffEntry f4 = engine.RecordCommandFeedback(new ActionExecutionFeedback(bedCmd4.Id, bedCmd4.Signature, ActionFeedbackOutcome.FailedNoValidPlacement, 7_000));
         Assert.Equal(4, f4.ConsecutiveFailures);
         Assert.Equal(37_000L, f4.NextRetryTick);
 
         // 4. Recovery after NextRetryTick (tick 37,500) with fresh observations + Succeeded resets ConsecutiveFailures to 0!
         ColonyStateSnapshot recoveredSnap = SyntheticScenarioHarness.CreateSnapshot(
-            world, map, new SnapshotGeneration(4), gameTick: 37_500,
+            world, map, new SnapshotGeneration(7), gameTick: 37_500,
             livingColonists: 10, nutritionDays: 16.0f, enclosedBeds: 5, buildingMaterials: 100);
         _ = engine.StepTick(in recoveredSnap);
-        bool retriedBeds = false;
-        foreach (ProposedCommand c in engine.LastStepProposals)
-        {
-            if (c.Kind == CommandKind.BuildBasicShelterBeds)
-            {
-                retriedBeds = true;
-            }
-        }
-
-        Assert.True(retriedBeds);
-        FailureBackoffEntry ok = engine.RecordCommandFeedback(new ActionExecutionFeedback(bedCmd.Id, bedCmd.Signature, ActionFeedbackOutcome.Succeeded, 37_500));
+        ProposedCommand bedCmd5 = Assert.Single(engine.LastStepProposals.ToArray(), c => c.Kind == CommandKind.BuildBasicShelterBeds);
+        Assert.Equal(PreconditionValidationStatus.ValidForExecution, engine.TryConsumeProposalForExecution(in bedCmd5, in recoveredSnap));
+        FailureBackoffEntry ok = engine.RecordCommandFeedback(new ActionExecutionFeedback(bedCmd5.Id, bedCmd5.Signature, ActionFeedbackOutcome.Succeeded, 37_500));
         Assert.Equal(0, ok.ConsecutiveFailures);
     }
 

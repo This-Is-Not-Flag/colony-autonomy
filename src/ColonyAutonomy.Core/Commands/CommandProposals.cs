@@ -491,8 +491,27 @@ public enum ActionFeedbackOutcome : byte
     FailedRejectedByEngine = 6,
 }
 
+/// <summary>Fail-closed rejection codes returned by <see cref="Engine.ColonyPlannerEngine.TryRecordCommandFeedback"/>.</summary>
+public enum FeedbackRejectionReason : byte
+{
+    None = 0,
+    MalformedFeedback = 1,
+    PlannerInactiveOrStopped = 2,
+    UnknownOrUnissuedCommand = 3,
+    EvictedFromBoundedLedger = 4,
+    StaleAuthorityOrWorld = 5,
+    SignatureMismatch = 6,
+    CommandNotConsumed = 7,
+    DuplicateTerminalFeedback = 8,
+    ExpiredFeedbackWindow = 9,
+}
+
 public readonly record struct ActionExecutionFeedback(
     CommandId CommandId,
     ActionSignatureKey Signature,
     ActionFeedbackOutcome Outcome,
-    long ReportedAtTick);
+    long ReportedAtTick)
+{
+    public static bool IsDefinedOutcome(ActionFeedbackOutcome outcome) =>
+        (byte)outcome <= (byte)ActionFeedbackOutcome.FailedRejectedByEngine;
+}
